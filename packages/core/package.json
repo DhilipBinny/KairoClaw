@@ -35,7 +35,7 @@
     "@fastify/rate-limit": "^10.3.0",
     "@fastify/static": "^9.3.0",
     "@fastify/websocket": "^11.2.0",
-    "baileys": "7.0.0-rc14",
+    "baileys": "7.0.2",
     "better-sqlite3": "^11.10.0",
     "dockerode": "^4.0.7",
     "dotenv": "^17.3.1",
