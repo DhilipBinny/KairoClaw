@@ -78,3 +78,7 @@ export const ALERT_HISTORY_RETENTION_DAYS = 30;
 export const ALERT_MAX_INSTANCES = 200;
 export const ALERT_WEBHOOK_TIMEOUT_MS = 10_000;
 export const ALERT_WEBHOOK_MAX_RETRIES = 3;
+
+// ── WhatsApp ─────────────────────────────────────────────
+/** Upper bound for fetching the live WA Web client revision before falling back to the library default. */
+export const WHATSAPP_VERSION_FETCH_TIMEOUT_MS = 10_000;

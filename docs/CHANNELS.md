@@ -130,6 +130,7 @@ No setup needed. Available at `http://localhost:18181` after starting the server
 | **No separate bot account** | Unlike Telegram, there's no isolated bot identity. All messages to your number are intercepted. |
 | **Concurrent usage** | Your phone app still works, but bot may respond before you do. Causes confusion with double replies. |
 | **Unofficial protocol** | Baileys is reverse-engineered WhatsApp Web. Can break when WhatsApp updates their protocol. |
+| **Protocol version** | On each connect the client revision is read from `web.whatsapp.com`. If that fails, the Baileys default is used and the log says `could not confirm live protocol version`. A `405: Connection Failure` with no QR code means the revision is outdated. |
 | **Rate limits** | WhatsApp aggressively rate-limits automated messaging. High volume will get your number temporarily banned. |
 | **Session persistence** | Credentials saved in `~/.agw/whatsapp/`. Survives restarts. Must unpair + re-scan QR to reset. |
 | **Linked device expiry** | WhatsApp linked devices expire if the phone is offline for ~14 days. Must re-scan QR. |

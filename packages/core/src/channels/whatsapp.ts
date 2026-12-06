@@ -8,7 +8,7 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
-import { PENDING_SEEN_CAP, PENDING_PENDING_CAP } from '../constants.js';
+import { PENDING_SEEN_CAP, PENDING_PENDING_CAP, WHATSAPP_VERSION_FETCH_TIMEOUT_MS } from '../constants.js';
 
 /** WhatsApp image size limit — larger images sent as documents to avoid upload failures. */
 const IMAGE_SIZE_LIMIT = 10 * 1024 * 1024;
@@ -18,7 +18,7 @@ import type { MediaAttachment } from '@agw/types';
 import {
   makeWASocket,
   useMultiFileAuthState,
-  fetchLatestBaileysVersion,
+  fetchLatestWaWebVersion,
   DisconnectReason,
   downloadMediaMessage,
   getContentType,
@@ -27,6 +27,7 @@ import {
   jidNormalizedUser,
   type WASocket,
   type WAMessage,
+  type WAVersion,
 } from 'baileys';
 import type { GatewayConfig, InboundMessage } from '@agw/types';
 import { ALERT_TYPES } from '@agw/types';
@@ -36,6 +37,7 @@ import type { Channel, AgentRunner } from './types.js';
 import { AgentQueue } from '../queue/index.js';
 import { splitMessage, appendModelIndicator, shouldShowModelIndicator } from './utils.js';
 import { markdownToWhatsAppFmt } from './markdown.js';
+import { resolveWaWebVersion } from './whatsapp-version.js';
 import { createModuleLogger, withTraceIdAsync } from '../observability/logger.js';
 import { sanitizeInput, detectPromptInjection, prefixInjectionWarning } from '@agw/security';
 
@@ -156,13 +158,15 @@ class WhatsAppChannel implements Channel {
 
     const { state, saveCreds } = await useMultiFileAuthState(this.authDir);
 
-    let version: [number, number, number] | undefined;
-    try {
-      const fetched = await fetchLatestBaileysVersion();
-      version = fetched.version;
-      log.info({ version }, 'WhatsApp: using protocol version');
-    } catch (e: unknown) {
-      log.warn({ err: e instanceof Error ? e.message : String(e) }, 'WhatsApp: failed to fetch latest version, using Baileys default');
+    const resolved = await resolveWaWebVersion(() =>
+      fetchLatestWaWebVersion({ signal: AbortSignal.timeout(WHATSAPP_VERSION_FETCH_TIMEOUT_MS) }),
+    );
+    let version: WAVersion | undefined;
+    if (resolved.source === 'live') {
+      version = resolved.version;
+      log.info({ version }, 'WhatsApp: using live WA Web protocol version');
+    } else {
+      log.warn({ reason: resolved.reason }, 'WhatsApp: could not confirm live protocol version, using Baileys default');
     }
 
     this.sock = makeWASocket({
