@@ -400,6 +400,8 @@
 
   function toggleCredForm(providerId: string) {
     showCredForm[providerId] = !showCredForm[providerId];
+    removeMsg[providerId] = undefined;
+    confirmRemove = '';
     // Start from the saved settings each time the form opens.
     if (showCredForm[providerId]) {
       if (ENDPOINT_PROVIDERS.has(providerId)) {

@@ -381,6 +381,7 @@ export const registerConfigRoutes: FastifyPluginAsync<{
 
     // Remove internal fields
     delete merged._stateDir;
+    delete merged._configPath;
 
     // Validate against schema
     const parseResult = configSchema.safeParse(merged);

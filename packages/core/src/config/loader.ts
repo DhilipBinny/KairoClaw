@@ -111,7 +111,7 @@ export function loadConfig(configPath?: string): GatewayConfig {
 
   // First run: seed config.json with defaults
   if (!fs.existsSync(cfgPath)) {
-    console.log(`[config] First run — creating ${cfgPath}`);
+    console.info(`[config] First run — creating ${cfgPath}`);
     const initial = JSON.stringify(configDefaults, null, 2);
     fs.writeFileSync(cfgPath, initial, { mode: 0o600 });
   }
@@ -155,7 +155,7 @@ export function loadConfig(configPath?: string): GatewayConfig {
   if (JSON.stringify(migrated) !== JSON.stringify(rawConfig)) {
     try {
       fs.writeFileSync(cfgPath, JSON.stringify(migrated, null, 2), { mode: 0o600 });
-      console.log(`[config] Migrated config with new fields`);
+      console.info(`[config] Migrated config with new fields`);
     } catch {
       /* non-fatal */
     }
@@ -169,6 +169,7 @@ export function loadConfig(configPath?: string): GatewayConfig {
 
   // Set internal state dir
   config._stateDir = stateDir;
+  config._configPath = cfgPath;
 
   return config;
 }
