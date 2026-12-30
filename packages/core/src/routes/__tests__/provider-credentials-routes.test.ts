@@ -96,7 +96,7 @@ function fetchedHosts(): string[] {
 
 afterEach(() => { vi.unstubAllGlobals(); vi.unstubAllEnvs(); });
 
-const send = (method: 'GET' | 'POST' | 'PATCH' | 'PUT', url: string, payload?: object) =>
+const send = (method: 'GET' | 'POST' | 'PATCH' | 'PUT' | 'DELETE', url: string, payload?: object) =>
   app.inject({ method, url, payload, headers: { authorization: `Bearer ${adminKey}` } });
 
 describe('provider credential saves', () => {
@@ -231,5 +231,47 @@ describe('provider connection test', () => {
     const res = await send('POST', '/api/v1/admin/providers/test', { provider: 'openai', useExisting: true, baseUrl: '' });
     expect(res.statusCode).toBe(400);
     expect(fetch).not.toHaveBeenCalled();
+  });
+});
+
+describe('provider credential removal', () => {
+  const removeUrl = (id: string) => `/api/v1/admin/providers/${id}/credentials`;
+
+  it('removes the saved key and address', async () => {
+    const res = await send('DELETE', removeUrl('openai'));
+    expect(res.statusCode).toBe(200);
+    expect([saved.get('providers.openai.apiKey'), saved.get('providers.openai.baseUrl')]).toEqual([undefined, undefined]);
+  });
+
+  it('removes the address from config.json so it does not return on restart', async () => {
+    await send('DELETE', removeUrl('openai'));
+    const file = JSON.parse(fs.readFileSync(path.join(stateDir, 'config.json'), 'utf8'));
+    expect(file.providers.openai).toEqual({});
+  });
+
+  it('shows the provider as not configured afterwards', async () => {
+    await send('DELETE', removeUrl('openai'));
+    const status = (await send('GET', '/api/v1/admin/providers/status')).json();
+    expect(status.openai.hasApiKey).toBe(false);
+  });
+
+  it('refuses while the default model uses the provider, keeping the key', async () => {
+    saved.set('providers.anthropic.apiKey', OLD_KEY);
+    const res = await send('DELETE', removeUrl('anthropic'));
+    expect(res.statusCode).toBe(409);
+    expect(saved.get('providers.anthropic.apiKey')).toBe(OLD_KEY);
+  });
+
+  it('refuses while the image model uses the provider', async () => {
+    const before = config.model;
+    config.model = { ...before, image: 'openai/gpt-image-2' } as typeof before;
+    const res = await send('DELETE', removeUrl('openai'));
+    config.model = before;
+    expect(res.statusCode).toBe(409);
+  });
+
+  it('refuses providers without a removable key', async () => {
+    const res = await send('DELETE', removeUrl('kairo-premium'));
+    expect(res.statusCode).toBe(400);
   });
 });

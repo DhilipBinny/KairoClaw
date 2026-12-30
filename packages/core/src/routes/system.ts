@@ -6,7 +6,9 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import type { FastifyPluginAsync } from 'fastify';
+import type { GatewayConfig } from '@agw/types';
 import { requireRole } from '../auth/middleware.js';
+import { createModuleLogger } from '../observability/logger.js';
 import { getConfig, atomicWriteJson } from './utils.js';
 import { getModelCapabilities, isOpenAIImageModelId } from '@agw/provider-bridge';
 import type { ProviderRegistry } from '../providers/registry.js';
@@ -43,6 +45,38 @@ async function listingNeedsKey(url: string, headersWithoutKey: Record<string, st
     return resp.status === 401 || resp.status === 403;
   } catch {
     return false;
+  }
+}
+
+const log = createModuleLogger('system');
+
+const MODEL_ROLE_LABELS = { primary: 'default', fallback: 'fallback', image: 'image' } as const;
+
+/** Model roles (default, fallback, image) whose model ref points at this provider. */
+function modelRolesUsing(id: KeyedProviderId, config: GatewayConfig): string[] {
+  const model = config.model ?? {};
+  const uses = (ref: string | undefined) => !!ref && ref.startsWith(`${id}/`);
+  const roles: string[] = [];
+  if (uses(model.primary)) roles.push(MODEL_ROLE_LABELS.primary);
+  if (uses(model.fallback) || (model.fallbackChain ?? []).some(uses)) roles.push(MODEL_ROLE_LABELS.fallback);
+  if (uses(model.image)) roles.push(MODEL_ROLE_LABELS.image);
+  return roles;
+}
+
+/** Drop a provider's key and address from config.json so they do not return on restart. */
+function removeProviderCredentialsFromFile(stateDir: string | undefined, id: KeyedProviderId): void {
+  if (!stateDir) return;
+  const configPath = path.join(stateDir, 'config.json');
+  try {
+    if (!fs.existsSync(configPath)) return;
+    const raw = JSON.parse(fs.readFileSync(configPath, 'utf8')) as { providers?: Record<string, Record<string, unknown>> };
+    const entry = raw.providers?.[id];
+    if (!entry || (!('apiKey' in entry) && !('baseUrl' in entry))) return;
+    delete entry.apiKey;
+    delete entry.baseUrl;
+    atomicWriteJson(configPath, raw);
+  } catch (e) {
+    log.error({ provider: id, err: e instanceof Error ? e.message : String(e) }, 'Failed to remove provider credentials from config.json');
   }
 }
 
@@ -611,6 +645,30 @@ export const registerSystemRoutes: FastifyPluginAsync<{ providerRegistry?: Provi
       refreshModelCapabilities(config, secretsStore).catch(() => { /* non-critical */ })
     );
 
+    return { success: true };
+  });
+
+  // DELETE /api/v1/admin/providers/:id/credentials — remove a saved key and its address
+  app.delete('/api/v1/admin/providers/:id/credentials', { preHandler: [requireRole('admin')] }, async (request, reply) => {
+    const config = getConfig(request);
+    const { id } = request.params as { id: string };
+    if (id !== 'openai' && id !== 'anthropic') {
+      return reply.code(400).send({ error: `Credentials cannot be removed for provider: ${id}` });
+    }
+    if (!secretsStore) {
+      return reply.code(500).send({ error: 'Secrets store not available' });
+    }
+    const roles = modelRolesUsing(id, config);
+    if (roles.length > 0) {
+      return reply.code(409).send({ error: `Choose another ${roles.join(' and ')} model first; it uses this provider.` });
+    }
+
+    secretsStore.setAll(`providers.${id}`, { apiKey: '', baseUrl: '' });
+    config.providers[id].apiKey = '';
+    config.providers[id].baseUrl = '';
+    removeProviderCredentialsFromFile(config._stateDir, id);
+
+    if (providerRegistry) await providerRegistry.reinitProviders();
     return { success: true };
   });
 

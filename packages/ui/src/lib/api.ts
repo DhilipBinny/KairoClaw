@@ -286,6 +286,11 @@ export async function saveProviderCredentials(
   return request(`/admin/providers/${providerId}/credentials`, { method: 'PATCH', body: credentials });
 }
 
+/** Remove a provider's saved key and Base URL (OpenAI and Anthropic only). */
+export async function removeProviderCredentials(providerId: string): Promise<{ success: boolean }> {
+  return request(`/admin/providers/${providerId}/credentials`, { method: 'DELETE' });
+}
+
 export async function saveModelCapabilities(
   modelId: string,
   capabilities: Record<string, unknown>,
