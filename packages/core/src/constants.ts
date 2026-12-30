@@ -92,6 +92,12 @@ export const IMAGE_GEN_DEFAULTS = {
   perUserDailyLimit: 25,
   maxPerUserDailyLimit: 1_000,
 } as const;
+/** usage_records.provider for image calls is `<provider>:image`, keeping them apart from chat usage. */
+export const IMAGE_USAGE_PROVIDER_SUFFIX = ':image';
+/** Image generations allowed to run at once in this process; large inputs and responses are held in memory. */
+export const IMAGE_GEN_MAX_CONCURRENT = 3;
+/** Total bytes of input images (references plus mask) one call may send. */
+export const IMAGE_GEN_MAX_TOTAL_INPUT_BYTES = 50_000_000;
 /** Name of the agent tool; also the tool-permission pattern seeded as power_user. */
 export const IMAGE_GEN_TOOL_NAME = 'image_generate';
 /** Most input images (references plus the image being edited) one call may send. */

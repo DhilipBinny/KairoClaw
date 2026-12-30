@@ -8,11 +8,12 @@
  * API reference: https://developers.openai.com/api/reference/resources/images
  */
 import {
-  OPENAI_DEFAULT_BASE_URL, OPENAI_IMAGE_MODEL_PREFIX, OPENAI_MAX_INPUT_IMAGES,
+  OPENAI_DEFAULT_BASE_URL, OPENAI_MAX_INPUT_IMAGES,
   IMAGE_MAX_PROMPT_CHARS, IMAGE_MAX_INPUT_BYTES, IMAGE_MAX_RESPONSE_BYTES,
-  IMAGE_REQUEST_TIMEOUT_MS, IMAGE_LIST_MODELS_TIMEOUT_MS,
+  IMAGE_REQUEST_TIMEOUT_MS, IMAGE_LIST_MODELS_TIMEOUT_MS, IMAGE_LOOPBACK_HOSTS,
 } from './constants.js';
 import { sniffImageMime } from './mime.js';
+import { isOpenAIImageModelId } from './models.js';
 import {
   ImageProviderError,
   type ImageCapabilities, type ImageInput, type ImageProvider, type ImageProviderCredentials,
@@ -31,6 +32,13 @@ const CAPABILITIES: ImageCapabilities = {
 const TRANSPARENT_FORMATS = new Set(['png', 'webp']);
 
 const MODERATION_CODES = new Set(['moderation_blocked', 'content_policy_violation']);
+
+/** Network errors raised before the request left this machine, so nothing can have been billed. */
+const PRE_SEND_NETWORK_CODES = new Set([
+  'ECONNREFUSED', 'ENOTFOUND', 'EAI_AGAIN', 'EHOSTUNREACH', 'ENETUNREACH', 'UND_ERR_CONNECT_TIMEOUT',
+  'CERT_HAS_EXPIRED', 'DEPTH_ZERO_SELF_SIGNED_CERT', 'SELF_SIGNED_CERT_IN_CHAIN', 'UNABLE_TO_VERIFY_LEAF_SIGNATURE',
+  'ERR_TLS_CERT_ALTNAME_INVALID',
+]);
 
 interface OpenAIImageResponse {
   data?: Array<{ b64_json?: string }>;
@@ -86,6 +94,8 @@ function buildBody(req: ImageRequest): Record<string, unknown> {
   if (images.length > 0) {
     body.images = images.map(image => ({ image_url: toDataUrl(image) }));
     if (req.mask) body.mask = { image_url: toDataUrl(req.mask) };
+    // Some edits are kept by OpenAI for follow-up requests unless told otherwise; user images stay unsaved.
+    body.store = false;
   }
   return body;
 }
@@ -123,6 +133,40 @@ function isAbort(e: unknown): boolean {
   return e instanceof Error && (e.name === 'AbortError' || e.name === 'TimeoutError');
 }
 
+function networkCode(e: unknown): string {
+  const cause = (e as { cause?: { code?: unknown } } | undefined)?.cause;
+  return typeof cause?.code === 'string' ? cause.code : '';
+}
+
+/** A custom endpoint must use HTTPS, except on this machine; the API key and images travel in the request. */
+export function isAllowedImageBaseUrl(baseUrl: string): boolean {
+  try {
+    const url = new URL(baseUrl);
+    return url.protocol === 'https:' || (url.protocol === 'http:' && IMAGE_LOOPBACK_HOSTS.has(url.hostname));
+  } catch {
+    return false;
+  }
+}
+
+/** Read a response body as text, stopping once it passes the size limit instead of buffering it all. */
+async function readCapped(res: Response, limit: number): Promise<string> {
+  if (!res.body) return '';
+  const reader = res.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > limit) {
+      await reader.cancel();
+      throw new Error('response too large');
+    }
+    chunks.push(value);
+  }
+  return Buffer.concat(chunks).toString('utf8');
+}
+
 export class OpenAIImageProvider implements ImageProvider {
   readonly id = 'openai';
   readonly capabilities = CAPABILITIES;
@@ -138,16 +182,16 @@ export class OpenAIImageProvider implements ImageProvider {
     validateRequest(req);
     const endpoint = (req.images?.length ?? 0) > 0 ? 'images/edits' : 'images/generations';
     const res = await this.post(endpoint, buildBody(req), req.signal);
-    const body = await this.readJson<OpenAIImageResponse>(res);
+    const body = await this.readJson<OpenAIImageResponse>(res, true);
     return this.toResult(body, req);
   }
 
   async listModels(signal?: AbortSignal): Promise<string[]> {
-    const res = await this.request('models', { method: 'GET' }, signal, IMAGE_LIST_MODELS_TIMEOUT_MS);
-    const body = await this.readJson<{ data?: Array<{ id?: unknown }> }>(res);
+    const res = await this.request('models', { method: 'GET' }, signal, IMAGE_LIST_MODELS_TIMEOUT_MS, false);
+    const body = await this.readJson<{ data?: Array<{ id?: unknown }> }>(res, false);
     return (body.data ?? [])
       .map(m => (typeof m.id === 'string' ? m.id : ''))
-      .filter(id => id.startsWith(OPENAI_IMAGE_MODEL_PREFIX))
+      .filter(isOpenAIImageModelId)
       .sort();
   }
 
@@ -156,11 +200,16 @@ export class OpenAIImageProvider implements ImageProvider {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body),
-    }, signal, IMAGE_REQUEST_TIMEOUT_MS);
+    }, signal, IMAGE_REQUEST_TIMEOUT_MS, true);
   }
 
-  private async request(endpoint: string, init: RequestInit, signal: AbortSignal | undefined, timeoutMs: number): Promise<Response> {
-    if (!this.apiKey) throw new ImageProviderError('not_configured', MESSAGES.not_configured);
+  /** `billable` marks generation requests: failures after they were sent may still have been charged. */
+  private async request(
+    endpoint: string, init: RequestInit, signal: AbortSignal | undefined, timeoutMs: number, billable: boolean,
+  ): Promise<Response> {
+    if (!this.apiKey || !isAllowedImageBaseUrl(this.baseUrl)) {
+      throw new ImageProviderError('not_configured', MESSAGES.not_configured);
+    }
     const timeout = AbortSignal.timeout(timeoutMs);
     let res: Response;
     try {
@@ -171,8 +220,9 @@ export class OpenAIImageProvider implements ImageProvider {
         redirect: 'error',
       });
     } catch (e) {
-      if (isAbort(e)) throw new ImageProviderError('timeout', MESSAGES.timeout);
-      throw new ImageProviderError('unavailable', MESSAGES.unavailable);
+      const sent = billable && !PRE_SEND_NETWORK_CODES.has(networkCode(e));
+      if (isAbort(e)) throw new ImageProviderError('timeout', MESSAGES.timeout, undefined, sent);
+      throw new ImageProviderError('unavailable', MESSAGES.unavailable, undefined, sent);
     }
     if (!res.ok) {
       const code = codeForStatus(res.status, await readErrorBody(res));
@@ -181,18 +231,16 @@ export class OpenAIImageProvider implements ImageProvider {
     return res;
   }
 
-  private async readJson<T>(res: Response): Promise<T> {
+  private async readJson<T>(res: Response, billable: boolean): Promise<T> {
     const declared = Number(res.headers.get('content-length') || 0);
     if (declared > IMAGE_MAX_RESPONSE_BYTES) {
-      throw new ImageProviderError('unavailable', MESSAGES.unavailable, res.status);
+      throw new ImageProviderError('unavailable', MESSAGES.unavailable, res.status, billable);
     }
     try {
-      const text = await res.text();
-      if (text.length > IMAGE_MAX_RESPONSE_BYTES) throw new Error('response too large');
-      return JSON.parse(text) as T;
+      return JSON.parse(await readCapped(res, IMAGE_MAX_RESPONSE_BYTES)) as T;
     } catch (e) {
-      if (isAbort(e)) throw new ImageProviderError('timeout', MESSAGES.timeout);
-      throw new ImageProviderError('unavailable', MESSAGES.unavailable, res.status);
+      if (isAbort(e)) throw new ImageProviderError('timeout', MESSAGES.timeout, res.status, billable);
+      throw new ImageProviderError('unavailable', MESSAGES.unavailable, res.status, billable);
     }
   }
 
@@ -203,7 +251,8 @@ export class OpenAIImageProvider implements ImageProvider {
       const mimeType = sniffImageMime(data);
       return mimeType ? [{ data, mimeType }] : [];
     });
-    if (images.length === 0) throw new ImageProviderError('unavailable', MESSAGES.unavailable);
+    // A 200 with no usable image was still generated, and billed, by the provider.
+    if (images.length === 0) throw new ImageProviderError('unavailable', MESSAGES.unavailable, undefined, true);
     return {
       images,
       model: typeof body.model === 'string' && body.model ? body.model : req.model,

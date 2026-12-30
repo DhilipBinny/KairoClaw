@@ -25,6 +25,11 @@ export interface UsageSummary {
 
 const MS_PER_DAY = 86_400_000;
 
+/** LIKE pattern (used with ESCAPE '\\') matching providers that end with the given suffix, e.g. `:image`. */
+export function providerSuffixPattern(suffix: string): string {
+  return `%${suffix.replace(/[\\%_]/g, '\\$&')}`;
+}
+
 export class UsageRepository {
   constructor(private db: DatabaseAdapter) {}
 
@@ -67,7 +72,7 @@ export class UsageRepository {
     sinceIso: string,
     userId?: string,
   ): Promise<{ cost: number; count: number }> {
-    const pattern = `%${providerSuffix.replace(/[\\%_]/g, '\\$&')}`;
+    const pattern = providerSuffixPattern(providerSuffix);
     const userClause = userId ? ' AND user_id = ?' : '';
     const params: unknown[] = [tenantId, sinceIso, pattern];
     if (userId) params.push(userId);

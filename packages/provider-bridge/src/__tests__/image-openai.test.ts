@@ -1,8 +1,9 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import {
   OpenAIImageProvider, ImageProviderError, parseImageModelRef, estimateImageCostUsd, recordedImageCostUsd,
-  sniffImageMime, type ImageRequest,
+  sniffImageMime, isAllowedImageBaseUrl, isOpenAIImageModelId, type ImageRequest,
 } from '../index.js';
+import { IMAGE_MAX_RESPONSE_BYTES } from '../images/constants.js';
 
 const PNG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0]);
 const JPEG = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0, 0]);
@@ -72,6 +73,19 @@ describe('OpenAIImageProvider.generate', () => {
     expect(body.mask).toEqual({ image_url: `data:image/png;base64,${PNG.toString('base64')}` });
   });
 
+  it('asks OpenAI not to store edits of user images', async () => {
+    const fetchFn = mockFetch(okImage());
+    await new OpenAIImageProvider({ apiKey: FAKE_KEY }).generate(baseRequest({ images: [{ data: PNG, mimeType: 'image/png' }] }));
+    expect(sentBody(fetchFn).store).toBe(false);
+  });
+
+  it('refuses a plain-HTTP custom endpoint on another machine without sending the key', async () => {
+    const fetchFn = mockFetch(okImage());
+    const provider = new OpenAIImageProvider({ apiKey: FAKE_KEY, baseUrl: 'http://203.0.113.5/v1' });
+    await expect(provider.generate(baseRequest())).rejects.toMatchObject({ code: 'not_configured' });
+    expect(fetchFn).not.toHaveBeenCalled();
+  });
+
   it('honours a custom base URL without a trailing slash', async () => {
     const fetchFn = mockFetch(okImage());
     await new OpenAIImageProvider({ apiKey: FAKE_KEY, baseUrl: 'https://proxy.example/v1/' }).generate(baseRequest());
@@ -110,14 +124,37 @@ describe('OpenAIImageProvider.generate', () => {
     await expect(new OpenAIImageProvider({ apiKey: FAKE_KEY }).generate(baseRequest())).rejects.toMatchObject({ code: 'unavailable' });
   });
 
-  it('maps an aborted request to timeout', async () => {
+  it('marks a generation that timed out after sending as possibly billed', async () => {
     mockFetch(Object.assign(new Error('aborted'), { name: 'TimeoutError' }));
-    await expect(new OpenAIImageProvider({ apiKey: FAKE_KEY }).generate(baseRequest())).rejects.toMatchObject({ code: 'timeout' });
+    await expect(new OpenAIImageProvider({ apiKey: FAKE_KEY }).generate(baseRequest()))
+      .rejects.toMatchObject({ code: 'timeout', maybeBilled: true });
   });
 
-  it('treats a response without image data as unavailable', async () => {
+  it('marks a connection that was refused before sending as not billed', async () => {
+    mockFetch(Object.assign(new TypeError('fetch failed'), { cause: { code: 'ECONNREFUSED' } }));
+    await expect(new OpenAIImageProvider({ apiKey: FAKE_KEY }).generate(baseRequest()))
+      .rejects.toMatchObject({ code: 'unavailable', maybeBilled: false });
+  });
+
+  it('marks an HTTP error status as not billed', async () => {
+    mockFetch(jsonResponse(503, {}));
+    await expect(new OpenAIImageProvider({ apiKey: FAKE_KEY }).generate(baseRequest()))
+      .rejects.toMatchObject({ maybeBilled: false });
+  });
+
+  it('treats a successful response without image data as unavailable and possibly billed', async () => {
     mockFetch(jsonResponse(200, { data: [] }));
-    await expect(new OpenAIImageProvider({ apiKey: FAKE_KEY }).generate(baseRequest())).rejects.toMatchObject({ code: 'unavailable' });
+    await expect(new OpenAIImageProvider({ apiKey: FAKE_KEY }).generate(baseRequest()))
+      .rejects.toMatchObject({ code: 'unavailable', maybeBilled: true });
+  });
+
+  it('stops reading a response body that passes the size limit', async () => {
+    const oversized = new Response(new ReadableStream({
+      pull(controller) { controller.enqueue(new Uint8Array(IMAGE_MAX_RESPONSE_BYTES / 4)); },
+    }), { status: 200 });
+    mockFetch(oversized);
+    await expect(new OpenAIImageProvider({ apiKey: FAKE_KEY }).generate(baseRequest()))
+      .rejects.toMatchObject({ code: 'unavailable', maybeBilled: true });
   });
 
   it('rejects a transparent background with JPEG output before calling the provider', async () => {
@@ -163,16 +200,54 @@ describe('parseImageModelRef', () => {
 });
 
 describe('image pricing', () => {
-  it('estimates more for larger sizes and input images', () => {
-    expect(estimateImageCostUsd('medium', '1536x1024', 2)).toBeCloseTo(0.045 * 1.5 + 0.02, 6);
+  const base = { quality: 'high' as const, inputImageCount: 0, promptChars: 0 };
+
+  it('reserves the published high-quality price of the older, pricier model family', () => {
+    expect(estimateImageCostUsd({ ...base, model: 'gpt-image-2' })).toBeGreaterThanOrEqual(0.21072);
   });
 
-  it('records at least the estimate when usage is missing', () => {
+  it('prices a dated snapshot like its family', () => {
+    expect(estimateImageCostUsd({ ...base, model: 'gpt-image-2-2026-04-21' }))
+      .toBe(estimateImageCostUsd({ ...base, model: 'gpt-image-2' }));
+  });
+
+  it('prices gpt-image-2.6 from its own row, not the gpt-image-2 row', () => {
+    expect(estimateImageCostUsd({ ...base, model: 'gpt-image-2.6-flare' })).toBeCloseTo(1_756 * 30 / 1_000_000 * 1.1, 6);
+  });
+
+  it('assumes the most expensive image for an unknown model', () => {
+    expect(estimateImageCostUsd({ ...base, model: 'custom-model' }))
+      .toBe(estimateImageCostUsd({ ...base, model: 'gpt-image-2' }));
+  });
+
+  it('adds input cost for reference images and the prompt', () => {
+    const plain = estimateImageCostUsd({ ...base, model: 'gpt-image-2.6-flare' });
+    expect(estimateImageCostUsd({ ...base, model: 'gpt-image-2.6-flare', inputImageCount: 2, promptChars: 400 })).toBeGreaterThan(plain);
+  });
+
+  it('records the estimate when the provider reports no usage', () => {
     expect(recordedImageCostUsd(0.05, { inputTokens: 0, outputTokens: 0 })).toBe(0.05);
   });
 
-  it('records the usage-based cost when it exceeds the estimate', () => {
-    expect(recordedImageCostUsd(0.01, { inputTokens: 0, outputTokens: 7024 })).toBeCloseTo(7024 * 30 / 1_000_000, 6);
+  it('records the cost from reported usage when present', () => {
+    expect(recordedImageCostUsd(0.3, { inputTokens: 1_000, outputTokens: 1_449 }))
+      .toBeCloseTo(1_449 * 30 / 1_000_000 + 1_000 * 10 / 1_000_000, 6);
+  });
+});
+
+describe('image endpoint and model rules', () => {
+  it('allows HTTPS and plain HTTP only on this machine', () => {
+    expect([
+      isAllowedImageBaseUrl('https://proxy.example/v1'),
+      isAllowedImageBaseUrl('http://localhost:8080/v1'),
+      isAllowedImageBaseUrl('http://127.0.0.1:8080/v1'),
+      isAllowedImageBaseUrl('http://10.0.0.5/v1'),
+      isAllowedImageBaseUrl('not a url'),
+    ]).toEqual([true, true, true, false, false]);
+  });
+
+  it('identifies GPT image model ids', () => {
+    expect([isOpenAIImageModelId('gpt-image-2.6-flare'), isOpenAIImageModelId('gpt-4o')]).toEqual([true, false]);
   });
 });
 

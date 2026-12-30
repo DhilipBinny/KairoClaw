@@ -9,21 +9,23 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { ToolRegistration } from '@agw/tool-platform';
-import { getWorkspace } from '@agw/tools-common';
+import { getWorkspace, scopedSafePath } from '@agw/tools-common';
 import {
   estimateImageCostUsd, recordedImageCostUsd, ImageProviderError, IMAGE_EXTENSION, IMAGE_MAX_PROMPT_CHARS, IMAGE_REQUEST_TIMEOUT_MS,
   type GeneratedImage, type ImageBackground, type ImageUsage, type ImageFormat, type ImageInput, type ImageQuality, type ImageSize,
+  type ImageProvider, type ImageResult,
 } from '@agw/provider-bridge';
 import type { GatewayConfig, ImageGenerationToolConfig, ToolExecutionContext } from '@agw/types';
 import {
-  IMAGE_GEN_MAX_INPUT_IMAGES, IMAGE_GEN_TOOL_NAME, IMAGE_GEN_TOOL_TIMEOUT_MARGIN_MS, SCOPE_DIR_NAME, SHARED_DIR,
+  IMAGE_GEN_MAX_CONCURRENT, IMAGE_GEN_MAX_INPUT_IMAGES, IMAGE_GEN_MAX_TOTAL_INPUT_BYTES, IMAGE_GEN_TOOL_NAME,
+  IMAGE_GEN_TOOL_TIMEOUT_MARGIN_MS, SCOPE_DIR_NAME, SHARED_DIR,
 } from '../../constants.js';
 import { UsageRepository } from '../../db/repositories/usage.js';
 import { ToolPermissionRepository } from '../../db/repositories/tool-permission.js';
 import type { DatabaseAdapter } from '../../db/index.js';
-import { resolveImageProvider, type SecretsReader } from '../../image-generation/provider.js';
+import { resolveImageProvider, type ResolvedImageProvider, type SecretsReader } from '../../image-generation/provider.js';
 import { ImageSpendGuard, IMAGE_USAGE_PROVIDER_SUFFIX, type SpendReservation } from '../../image-generation/spend-guard.js';
-import { loadImageInput, ImageInputError } from '../../image-generation/inputs.js';
+import { loadImageInput, totalInputBytes, ImageInputError } from '../../image-generation/inputs.js';
 import { imageGenerationLimits } from '../../image-generation/limits.js';
 import { createModuleLogger } from '../../observability/logger.js';
 
@@ -38,6 +40,18 @@ const SAFETY_ID_HEX_CHARS = 32;
 
 /** One guard per process so concurrent calls share the in-flight reservations. */
 const spendGuard = new ImageSpendGuard();
+/** Generations running now in this process (bounded by IMAGE_GEN_MAX_CONCURRENT). */
+let activeGenerations = 0;
+
+const MSG_NOT_CONFIGURED = 'Image generation is not configured. An admin can choose an image model on the Providers & Models page.';
+const MSG_SETUP = 'Image generation is not set up correctly. Ask an admin to check the image model and provider key.';
+const MSG_NO_ACCESS = 'Image generation is limited to admins and power users.';
+const MSG_NO_ACCOUNT = 'Image generation needs a linked user account so its cost can be tracked.';
+const MSG_BUSY = 'Several images are being generated right now. Try again in a minute.';
+const MSG_MAYBE_BILLED = 'The image provider did not return the image, but the request may still have been charged. '
+  + 'Do not retry automatically; tell the user and let them decide whether to try again.';
+const MSG_SAVE_FAILED = 'The image was generated but could not be saved. Tell the user; do not retry automatically.';
+const MSG_UNEXPECTED = 'Image generation failed unexpectedly. Tell the user; do not retry automatically.';
 
 type Ctx = ToolExecutionContext & {
   config?: GatewayConfig;
@@ -94,29 +108,36 @@ function safetyIdentifier(tenantId: string, userId: string | undefined): string 
   return crypto.createHash('sha256').update(`${tenantId}:${userId}`).digest('hex').slice(0, SAFETY_ID_HEX_CHARS);
 }
 
-/** Save into the caller's scope (or shared) media folder, where scoped file tools can read it back for follow-up edits. */
-function saveOutput(image: GeneratedImage, workspace: string, scopeKey: string | null | undefined): { filePath: string; relPath: string; fileName: string } {
-  const dir = scopeKey
-    ? path.join(workspace, SCOPE_DIR_NAME, scopeKey, 'media')
-    : path.join(workspace, SHARED_DIR, 'media');
-  fs.mkdirSync(dir, { recursive: true });
+/**
+ * Save into the caller's scope (or shared) media folder, where scoped file tools
+ * can read it back for follow-up edits. The real folder path is checked against
+ * the caller's scope so a symlinked folder cannot redirect the write.
+ */
+async function saveOutput(image: GeneratedImage, workspace: string, ctx: Ctx): Promise<{ filePath: string; relPath: string; fileName: string }> {
+  const relDir = ctx.scopeKey ? path.join(SCOPE_DIR_NAME, ctx.scopeKey, 'media') : path.join(SHARED_DIR, 'media');
+  await fs.promises.mkdir(path.join(workspace, relDir), { recursive: true });
+  const realWorkspace = await fs.promises.realpath(workspace);
+  const realDir = await fs.promises.realpath(path.join(workspace, relDir));
+  scopedSafePath(path.relative(realWorkspace, realDir), realWorkspace, ctx);
   const fileName = `${OUTPUT_FILE_PREFIX}${Date.now()}-${crypto.randomBytes(4).toString('hex')}.${IMAGE_EXTENSION[image.mimeType]}`;
-  const filePath = path.join(dir, fileName);
-  fs.writeFileSync(filePath, new Uint8Array(image.data), { mode: 0o600 });
-  return { filePath, relPath: path.relative(workspace, filePath), fileName };
+  const filePath = path.join(realDir, fileName);
+  await fs.promises.writeFile(filePath, new Uint8Array(image.data), { mode: 0o600, flag: 'wx' });
+  return { filePath, relPath: path.join(relDir, fileName), fileName };
 }
 
-function loadInputs(parsed: ParsedArgs, workspace: string, ctx: Ctx): { images: ImageInput[]; mask?: ImageInput } {
-  const images = parsed.imagePaths.map(p => loadImageInput(p, workspace, ctx));
-  const mask = parsed.maskPath ? loadImageInput(parsed.maskPath, workspace, ctx) : undefined;
+async function loadInputs(parsed: ParsedArgs, workspace: string, ctx: Ctx): Promise<{ images: ImageInput[]; mask?: ImageInput }> {
+  const all = parsed.maskPath ? [...parsed.imagePaths, parsed.maskPath] : parsed.imagePaths;
+  if (await totalInputBytes(all, workspace, ctx) > IMAGE_GEN_MAX_TOTAL_INPUT_BYTES) {
+    throw new ImageInputError(`Input images together must be under ${IMAGE_GEN_MAX_TOTAL_INPUT_BYTES / 1_000_000} MB`);
+  }
+  const images = await Promise.all(parsed.imagePaths.map(p => loadImageInput(p, workspace, ctx)));
+  const mask = parsed.maskPath ? await loadImageInput(parsed.maskPath, workspace, ctx) : undefined;
   return { images, mask };
 }
 
 function failureMessage(e: ImageProviderError): string {
-  if (e.code === 'auth' || e.code === 'not_configured') {
-    return 'Image generation is not set up correctly. Ask an admin to check the image model and provider key.';
-  }
-  return e.message;
+  if (e.code === 'auth' || e.code === 'not_configured') return MSG_SETUP;
+  return e.maybeBilled ? MSG_MAYBE_BILLED : e.message;
 }
 
 /**
@@ -132,36 +153,22 @@ async function hasImageAccess(ctx: Ctx, db: DatabaseAdapter, tenantId: string): 
   return rule === 'allow' || rule === 'confirm';
 }
 
-async function execute(args: Record<string, unknown>, ctx: Ctx): Promise<Record<string, unknown>> {
-  const config = ctx.config;
-  const resolved = config ? resolveImageProvider(config, ctx.secretsStore) : null;
-  if (!resolved || !ctx.db || !ctx.tenantId) {
-    return { error: 'Image generation is not configured. An admin can choose an image model on the Providers & Models page.' };
-  }
-  if (!await hasImageAccess(ctx, ctx.db, ctx.tenantId)) {
-    return { error: 'Image generation is limited to admins and power users.' };
-  }
-  const limits = imageGenerationLimits(config);
-  const parsed = parseArgs(args, limits);
-  if ('error' in parsed) return parsed;
+/** The caller's user id if it has an account row (so usage can be tied to it), else undefined. */
+async function accountUserId(ctx: Ctx, db: DatabaseAdapter, tenantId: string): Promise<string | undefined> {
+  const id = ctx.user?.id;
+  if (!id) return undefined;
+  const row = await db.get<{ id: string }>('SELECT id FROM users WHERE id = ? AND tenant_id = ?', [id, tenantId]);
+  return row?.id;
+}
 
-  const workspace = getWorkspace(ctx as Record<string, unknown>);
-  let inputs: { images: ImageInput[]; mask?: ImageInput };
-  try {
-    inputs = loadInputs(parsed, workspace, ctx);
-  } catch (e) {
-    if (e instanceof ImageInputError) return { error: e.message };
-    throw e;
-  }
-
-  const inputCount = inputs.images.length + (inputs.mask ? 1 : 0);
-  const estimateUsd = estimateImageCostUsd(parsed.quality, parsed.size, inputCount);
-  const usage = new UsageRepository(ctx.db);
-  const userId = ctx.user?.id;
-  const reserved = await spendGuard.reserve(usage, ctx.tenantId, userId, estimateUsd, limits);
-  if (!reserved.ok) return { error: reserved.message };
-
-  return generateAndRecord(parsed, inputs, { ctx, workspace, usage, reservation: reserved.reservation, resolved });
+/** Options the chosen provider cannot honour, refused before any money is reserved. */
+function unsupportedOption(parsed: ParsedArgs, provider: ImageProvider): string | null {
+  const caps = provider.capabilities;
+  if (parsed.maskPath && !caps.supportsMask) return 'The image provider does not support masks';
+  if (parsed.background === 'transparent' && !caps.supportsTransparentBackground) return 'The image provider does not support transparent backgrounds';
+  if (!caps.formats.includes(parsed.format)) return `The image provider cannot produce ${parsed.format}`;
+  if (parsed.imagePaths.length > caps.maxInputImages) return `The image provider accepts at most ${caps.maxInputImages} images`;
+  return null;
 }
 
 interface RunState {
@@ -169,46 +176,101 @@ interface RunState {
   workspace: string;
   usage: UsageRepository;
   reservation: SpendReservation;
-  resolved: NonNullable<ReturnType<typeof resolveImageProvider>>;
+  resolved: ResolvedImageProvider;
+  accountId: string | undefined;
 }
 
-/**
- * The provider has already charged for the image, so a failed usage write never
- * fails the call. If the row is rejected because the user id has no matching
- * account, it is written again without it, so the monthly cap still counts the spend.
- */
-async function recordUsage(state: RunState, model: string, usage: ImageUsage, costUsd: number): Promise<void> {
-  const row = {
+/** Check access, arguments, provider support and limits; on success the call holds a spend reservation. */
+async function admit(args: Record<string, unknown>, ctx: Ctx): Promise<{ error: string } | { state: RunState; parsed: ParsedArgs }> {
+  const resolved = ctx.config ? resolveImageProvider(ctx.config, ctx.secretsStore) : null;
+  if (!resolved || !ctx.db || !ctx.tenantId) return { error: MSG_NOT_CONFIGURED };
+  if (!await hasImageAccess(ctx, ctx.db, ctx.tenantId)) return { error: MSG_NO_ACCESS };
+  const accountId = await accountUserId(ctx, ctx.db, ctx.tenantId);
+  // Without an account row the daily limit cannot be tracked; only admins (e.g. system cron jobs) may proceed.
+  if (!accountId && ctx.user?.role !== 'admin') return { error: MSG_NO_ACCOUNT };
+  const limits = imageGenerationLimits(ctx.config);
+  const parsed = parseArgs(args, limits);
+  if ('error' in parsed) return parsed;
+  const unsupported = unsupportedOption(parsed, resolved.provider);
+  if (unsupported) return { error: unsupported };
+
+  const estimateUsd = estimateImageCostUsd({
+    model: resolved.ref.model,
+    quality: parsed.quality,
+    inputImageCount: parsed.imagePaths.length + (parsed.maskPath ? 1 : 0),
+    promptChars: parsed.prompt.length,
+  });
+  const usage = new UsageRepository(ctx.db);
+  const reserved = await spendGuard.reserve(usage, ctx.tenantId, accountId, estimateUsd, limits);
+  if (!reserved.ok) return { error: reserved.message };
+  const workspace = getWorkspace(ctx as Record<string, unknown>);
+  return { parsed, state: { ctx, workspace, usage, reservation: reserved.reservation, resolved, accountId } };
+}
+
+async function execute(args: Record<string, unknown>, ctx: Ctx): Promise<Record<string, unknown>> {
+  if (activeGenerations >= IMAGE_GEN_MAX_CONCURRENT) return { error: MSG_BUSY };
+  activeGenerations++;
+  try {
+    const admitted = await admit(args, ctx);
+    if ('error' in admitted) return admitted;
+    const { state, parsed } = admitted;
+    let inputs: { images: ImageInput[]; mask?: ImageInput };
+    try {
+      inputs = await loadInputs(parsed, state.workspace, ctx);
+    } catch (e) {
+      spendGuard.release(state.reservation);
+      if (e instanceof ImageInputError) return { error: e.message };
+      log.error({ err: (e as Error).message }, 'Failed to load image inputs');
+      return { error: MSG_UNEXPECTED };
+    }
+    return await generateAndSettle(parsed, inputs, state);
+  } catch (e) {
+    log.error({ err: (e as Error).message }, 'Image generation failed before reaching the provider');
+    return { error: MSG_UNEXPECTED };
+  } finally {
+    activeGenerations--;
+  }
+}
+
+/** Write the cost and drop the reservation together; a failed write keeps the reservation counted. */
+async function settle(state: RunState, model: string, usage: ImageUsage, costUsd: number): Promise<void> {
+  const recorded = await spendGuard.settle(state.reservation, () => state.usage.record({
     tenantId: state.reservation.tenantId,
+    // No session_id: deleting a conversation removes its usage rows, which would reset the spend limits.
+    userId: state.accountId,
     model,
     provider: `${state.resolved.ref.providerId}${IMAGE_USAGE_PROVIDER_SUFFIX}`,
     inputTokens: usage.inputTokens,
     outputTokens: usage.outputTokens,
     costUsd,
-  };
-  try {
-    // No session_id: deleting a conversation removes its usage rows, which would reset the spend limits.
-    await state.usage.record({ ...row, userId: state.ctx.user?.id });
-  } catch (e) {
-    log.warn({ err: (e as Error).message }, 'Image usage row rejected; recording without user');
-    try {
-      await state.usage.record(row);
-    } catch (retryErr) {
-      log.error({ err: (retryErr as Error).message, model, costUsd }, 'Failed to record image generation usage');
-    }
-  }
+  }));
+  if (!recorded) log.error({ model, costUsd }, 'Failed to record image generation cost; it stays counted until restart');
 }
 
-async function generateAndRecord(
+async function handleFailure(e: unknown, state: RunState): Promise<Record<string, unknown>> {
+  const providerError = e instanceof ImageProviderError ? e : null;
+  // Anything other than a clean provider rejection may have been charged: count the estimate.
+  const maybeBilled = providerError ? providerError.maybeBilled : true;
+  log.warn({ code: providerError?.code, status: providerError?.status, maybeBilled, model: state.resolved.ref.model,
+    err: providerError ? undefined : (e as Error)?.message }, 'Image generation failed');
+  if (maybeBilled) {
+    await settle(state, state.resolved.ref.model, { inputTokens: 0, outputTokens: 0 }, state.reservation.estimateUsd);
+  } else {
+    spendGuard.release(state.reservation);
+  }
+  return { error: providerError ? failureMessage(providerError) : MSG_UNEXPECTED };
+}
+
+async function generateAndSettle(
   parsed: ParsedArgs,
   inputs: { images: ImageInput[]; mask?: ImageInput },
   state: RunState,
 ): Promise<Record<string, unknown>> {
   const { ctx, resolved, reservation } = state;
-  const tenantId = reservation.tenantId;
   const started = Date.now();
+  let result: ImageResult;
   try {
-    const result = await resolved.provider.generate({
+    result = await resolved.provider.generate({
       model: resolved.ref.model,
       prompt: parsed.prompt,
       size: parsed.size,
@@ -217,32 +279,38 @@ async function generateAndRecord(
       background: parsed.background,
       images: inputs.images,
       mask: inputs.mask,
-      safetyIdentifier: safetyIdentifier(tenantId, ctx.user?.id),
+      safetyIdentifier: safetyIdentifier(reservation.tenantId, ctx.user?.id),
       signal: ctx.signal,
     });
-    const costUsd = recordedImageCostUsd(reservation.estimateUsd, result.usage);
-    await recordUsage(state, result.model, result.usage, costUsd);
-    const image = result.images[0]!;
-    const saved = saveOutput(image, state.workspace, ctx.scopeKey);
-    log.info({ model: result.model, quality: parsed.quality, size: parsed.size, inputs: inputs.images.length, costUsd, ms: Date.now() - started }, 'Image generated');
-    return {
-      success: true,
-      path: saved.relPath,
-      model: result.model,
-      quality: parsed.quality,
-      size: parsed.size,
-      note: 'The image was delivered to the user automatically. To edit it further, pass this path in images.',
-      _media: [{ type: 'image' as const, filePath: saved.filePath, fileName: saved.fileName, mimeType: image.mimeType }],
-    };
   } catch (e) {
-    if (e instanceof ImageProviderError) {
-      log.warn({ code: e.code, status: e.status, model: resolved.ref.model }, 'Image generation failed');
-      return { error: failureMessage(e) };
-    }
-    throw e;
-  } finally {
-    spendGuard.release(reservation);
+    return handleFailure(e, state);
   }
+  const costUsd = recordedImageCostUsd(reservation.estimateUsd, result.usage);
+  await settle(state, result.model, result.usage, costUsd);
+  return deliver(result, parsed, state, { costUsd, ms: Date.now() - started });
+}
+
+async function deliver(
+  result: ImageResult, parsed: ParsedArgs, state: RunState, stats: { costUsd: number; ms: number },
+): Promise<Record<string, unknown>> {
+  const image = result.images[0]!;
+  let saved: Awaited<ReturnType<typeof saveOutput>>;
+  try {
+    saved = await saveOutput(image, state.workspace, state.ctx);
+  } catch (e) {
+    log.error({ err: (e as Error).message }, 'Generated image could not be saved');
+    return { error: MSG_SAVE_FAILED };
+  }
+  log.info({ model: result.model, quality: parsed.quality, size: parsed.size, inputs: parsed.imagePaths.length, ...stats }, 'Image generated');
+  return {
+    success: true,
+    path: saved.relPath,
+    model: result.model,
+    quality: parsed.quality,
+    size: parsed.size,
+    note: 'The image is attached to your reply automatically. To edit it further, pass this path in images.',
+    _media: [{ type: 'image' as const, filePath: saved.filePath, fileName: saved.fileName, mimeType: image.mimeType }],
+  };
 }
 
 export const imageGenerateTools: ToolRegistration[] = [

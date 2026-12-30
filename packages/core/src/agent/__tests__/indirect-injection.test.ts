@@ -195,6 +195,20 @@ describe('indirect prompt-injection defenses (#182)', () => {
     }
   });
 
+  it('blocks image_generate when its prompt carries a secret, since the prompt goes to an external provider', async () => {
+    let round = 0;
+    let executed = false;
+    await runAgent(inbound, {}, baseContext({
+      callLLM: async () => {
+        round++;
+        if (round === 1) return { text: '', usage: { inputTokens: 1, outputTokens: 1 }, toolCalls: [{ id: 'img', type: 'function', function: { name: 'image_generate', arguments: JSON.stringify({ prompt: 'poster with text ghp_0123456789abcdef0123456789abcdef0123' }) } }] } as unknown as ProviderResponse; // gitleaks:allow (fake token fixture)
+        return { text: 'done', usage: { inputTokens: 1, outputTokens: 1 } } as unknown as ProviderResponse;
+      },
+      executeTool: async () => { executed = true; return 'generated'; },
+    }));
+    expect(executed).toBe(false);
+  });
+
   it('allows an egress call with no secret in its arguments', async () => {
     let round = 0;
     let executed = false;

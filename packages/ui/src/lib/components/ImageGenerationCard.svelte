@@ -61,26 +61,35 @@
     }
   }
 
+  /**
+   * Changed settings, limits first and the model last: choosing a model turns
+   * the tool on immediately, so the new limits must already be in place.
+   */
   function changedEntries(): Array<[string, unknown]> {
     if (!status) return [];
     const l = status.limits;
     const entries: Array<[string, unknown, unknown]> = [
-      ['model.image', model, status.model],
       ['tools.imageGeneration.defaultQuality', defaultQuality, l.defaultQuality],
       ['tools.imageGeneration.maxQuality', maxQuality, l.maxQuality],
       ['tools.imageGeneration.monthlyCapUsd', Number(monthlyCapUsd), l.monthlyCapUsd],
       ['tools.imageGeneration.perUserDailyLimit', Number(perUserDailyLimit), l.perUserDailyLimit],
+      ['model.image', model, status.model],
     ];
     return entries.filter(([, next, prev]) => next !== prev).map(([path, next]) => [path, next]);
   }
 
-  function validNumber(v: unknown): boolean {
-    return typeof v === 'number' && Number.isFinite(v) && v >= 0;
+  function validationError(): string | null {
+    const budget = Number(monthlyCapUsd);
+    const daily = Number(perUserDailyLimit);
+    if (monthlyCapUsd === null || !Number.isFinite(budget) || budget < 0) return 'Monthly budget must be a number of 0 or more';
+    if (perUserDailyLimit === null || !Number.isInteger(daily) || daily < 0) return 'Images per user per day must be a whole number of 0 or more';
+    return null;
   }
 
   async function save() {
-    if (!validNumber(monthlyCapUsd) || !validNumber(perUserDailyLimit)) {
-      message = { text: 'Budget and daily limit must be numbers of 0 or more', ok: false };
+    const invalid = validationError();
+    if (invalid) {
+      message = { text: invalid, ok: false };
       return;
     }
     saving = true;
@@ -89,11 +98,12 @@
       for (const [path, value] of changedEntries()) {
         await updateConfig(path, value);
       }
-      applyStatus(await getImageGenerationStatus());
       message = { text: 'Saved', ok: true };
     } catch (e) {
       message = { text: e instanceof Error ? e.message : 'Failed to save', ok: false };
     } finally {
+      // Show what the server actually has, including after a partial save.
+      try { applyStatus(await getImageGenerationStatus()); } catch { /* keep the error message above */ }
       saving = false;
     }
   }
@@ -117,8 +127,10 @@
 <div class="card image-gen-card">
   <div class="ig-header">
     <h3 class="ig-title">Image Generation</h3>
-    {#if status?.model}
+    {#if status?.model && keyedProviders.length > 0}
       <span class="ig-badge ig-on">On</span>
+    {:else if status?.model}
+      <span class="ig-badge">No key</span>
     {:else if status}
       <span class="ig-badge">Off</span>
     {/if}
@@ -131,12 +143,15 @@
       {loadError}
       <button class="btn btn-sm" onclick={load}>Retry</button>
     </div>
-  {:else if status && keyedProviders.length === 0}
+  {:else if status && keyedProviders.length === 0 && !status.model}
     <div class="ig-msg">
       <span class="ig-hint ig-inline">Save an OpenAI API key in the provider list below to enable image generation. The same key can serve chat and images.</span>
       <button class="btn btn-sm" onclick={load}>Refresh</button>
     </div>
   {:else if status}
+    {#if keyedProviders.length === 0}
+      <p class="ig-hint ig-warn">No API key is saved for this model's provider, so image generation cannot run. Save the key below, or turn image generation off.</p>
+    {/if}
     <div class="ig-grid">
       <label class="ig-field ig-wide">
         <span class="label">Image model</span>
@@ -170,9 +185,14 @@
       </label>
     </div>
 
-    {#if modelsError}<p class="ig-hint ig-warn">{modelsError}</p>{/if}
+    {#if modelsError}
+      <div class="ig-msg">
+        <span class="ig-hint ig-warn ig-inline">{modelsError}</span>
+        <button class="btn btn-sm" onclick={load}>Retry</button>
+      </div>
+    {/if}
     {#if customBaseUrl}
-      <p class="ig-hint ig-warn">This provider uses a custom Base URL. Use Test to check it supports image generation.</p>
+      <p class="ig-hint ig-warn">This provider uses a custom Base URL. Test only checks that the model is listed, not that the endpoint can generate images.</p>
     {/if}
 
     <p class="ig-hint">

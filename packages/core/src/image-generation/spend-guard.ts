@@ -2,14 +2,18 @@
  * Spending limits for image generation: a tenant-wide monthly USD cap and a
  * per-user daily image count, both measured from usage_records (UTC periods).
  *
- * Calls in flight are held as in-memory reservations so two concurrent requests
- * cannot both slip under the cap. Reservations are per process; a second app
- * instance on the same database could overshoot by its own in-flight calls.
+ * Calls in flight are held as in-memory reservations. Checking a new call and
+ * settling a finished one (writing its cost, then dropping its reservation) run
+ * one at a time per tenant, so a check never sees a call in neither place.
+ * A reservation whose cost could not be written stays counted until restart.
+ *
+ * Reservations are per process: a second app instance on the same database
+ * could overshoot by its own in-flight calls.
  */
 import type { ImageGenerationToolConfig } from '@agw/types';
+import { IMAGE_USAGE_PROVIDER_SUFFIX } from '../constants.js';
 
-/** usage_records.provider for image calls is `<provider>:image`, keeping them apart from chat usage. */
-export const IMAGE_USAGE_PROVIDER_SUFFIX = ':image';
+export { IMAGE_USAGE_PROVIDER_SUFFIX };
 
 export interface UsageTotalsReader {
   totalsByProviderSuffixSince(
@@ -38,10 +42,41 @@ export function startOfUtcDay(now: Date): string {
 export class ImageSpendGuard {
   private readonly pendingUsd = new Map<string, number>();
   private readonly pendingCount = new Map<string, number>();
+  private readonly locks = new Map<string, Promise<void>>();
 
   constructor(private readonly now: () => Date = () => new Date()) {}
 
-  async reserve(
+  /** Run fn after every earlier locked call for this tenant has finished. */
+  private async withTenantLock<T>(tenantId: string, fn: () => Promise<T>): Promise<T> {
+    const previous = this.locks.get(tenantId) ?? Promise.resolve();
+    let unlock!: () => void;
+    const mine = new Promise<void>(resolve => { unlock = resolve; });
+    const tail = previous.then(() => mine);
+    this.locks.set(tenantId, tail);
+    await previous;
+    try {
+      return await fn();
+    } finally {
+      unlock();
+      if (this.locks.get(tenantId) === tail) this.locks.delete(tenantId);
+    }
+  }
+
+  /**
+   * Admit a call if the monthly cap and (for a user with an account) the daily
+   * limit leave room for its estimate. `userId` undefined skips the daily limit.
+   */
+  reserve(
+    usage: UsageTotalsReader,
+    tenantId: string,
+    userId: string | undefined,
+    estimateUsd: number,
+    limits: Pick<ImageGenerationToolConfig, 'monthlyCapUsd' | 'perUserDailyLimit'>,
+  ): Promise<ReserveResult> {
+    return this.withTenantLock(tenantId, () => this.check(usage, tenantId, userId, estimateUsd, limits));
+  }
+
+  private async check(
     usage: UsageTotalsReader,
     tenantId: string,
     userId: string | undefined,
@@ -71,7 +106,24 @@ export class ImageSpendGuard {
     return { ok: true, reservation: { tenantId, userKey, estimateUsd } };
   }
 
-  /** Drop a reservation once its usage is recorded or the call failed. Safe to call once per reservation. */
+  /**
+   * Write the call's cost and drop its reservation in one step. If the write
+   * fails, the reservation is kept so the money still counts against the limits.
+   * Returns whether the cost was written.
+   */
+  settle(reservation: SpendReservation, record: () => Promise<void>): Promise<boolean> {
+    return this.withTenantLock(reservation.tenantId, async () => {
+      try {
+        await record();
+      } catch {
+        return false;
+      }
+      this.release(reservation);
+      return true;
+    });
+  }
+
+  /** Drop a reservation for a call that was definitely not charged. Call at most once per reservation. */
   release(reservation: SpendReservation): void {
     const usd = (this.pendingUsd.get(reservation.tenantId) ?? 0) - reservation.estimateUsd;
     if (usd > 0) this.pendingUsd.set(reservation.tenantId, usd);

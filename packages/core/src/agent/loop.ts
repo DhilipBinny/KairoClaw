@@ -39,7 +39,7 @@ import {
 } from '@agw/agent-core';
 import { checkAndCompact, compactSession } from './compaction.js';
 import { handleSlashCommand } from './slash-commands.js';
-import { MAX_TOOL_RESULT_CHARS, MAX_TOTAL_TOOL_RESULTS, TOOL_LOOP_THRESHOLD } from '../constants.js';
+import { IMAGE_GEN_TOOL_NAME, MAX_TOOL_RESULT_CHARS, MAX_TOTAL_TOOL_RESULTS, TOOL_LOOP_THRESHOLD } from '../constants.js';
 import { SubAgentRegistry } from './subagent-registry.js';
 import { SUBAGENT_PENDING_MARKER } from '../tools/builtin/subagent.js';
 import { getModelCapabilities, estimateCost } from '@agw/provider-bridge';
@@ -60,6 +60,7 @@ function isNetworkEgressTool(name: string): boolean {
     || name === 'send_message' // model-supplied chat id/JID + text
     || name === 'send_file'    // model-supplied recipient (file content is the known high-entropy limit)
     || name === 'manage_cron'  // model-supplied delivery target + prompt → deferred/time-shifted delivery
+    || name === IMAGE_GEN_TOOL_NAME // model-supplied prompt is sent to an external image provider
     || name.startsWith('http_')
     || name.startsWith('mcp__');
 }
