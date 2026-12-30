@@ -76,7 +76,7 @@ export class ProviderRegistry {
       || cfg.openai?.baseUrl || '';
     if (openaiApiKey || openaiBaseUrl) {
       this.providers.openai = new OpenAIProvider(
-        { apiKey: openaiApiKey, baseUrl: openaiBaseUrl || undefined, defaultModel: cfg.openai?.defaultModel || 'gpt-4o' },
+        { name: 'openai', apiKey: openaiApiKey, baseUrl: openaiBaseUrl || undefined, defaultModel: cfg.openai?.defaultModel || 'gpt-4o' },
         this.config,
         this.log,
       );

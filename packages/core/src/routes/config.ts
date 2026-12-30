@@ -15,6 +15,16 @@ function getStateDir(config: GatewayConfig): string {
   return stateDir;
 }
 
+/** Value at a nested path, or undefined when any part is missing. */
+function valueAt(root: unknown, pathParts: string[]): unknown {
+  let value: unknown = root;
+  for (const part of pathParts) {
+    if (!value || typeof value !== 'object') return undefined;
+    value = (value as Record<string, unknown>)[part];
+  }
+  return value;
+}
+
 export const registerConfigRoutes: FastifyPluginAsync<{
   auditService?: AuditService;
   onConfigChange?: (path: string, value: unknown) => Promise<void>;
@@ -72,7 +82,7 @@ export const registerConfigRoutes: FastifyPluginAsync<{
       'tools.imageGeneration.defaultQuality', 'tools.imageGeneration.maxQuality',
       'tools.imageGeneration.monthlyCapUsd', 'tools.imageGeneration.perUserDailyLimit',
       'providers.kairoPremium.enabled', 'providers.kairoPremium.mode', 'providers.kairoPremium.defaultModel',
-      'agent.budget.dailyCapUsd', 'agent.budget.monthlyCapUsd', 'agent.budget.enforcement', 'agent.budget.downgradeModel',
+      'agent.budget.dailyCapUsd', 'agent.budget.monthlyCapUsd',
       'agent.piiRedaction', 'agent.toolTimeout', 'agent.responseFormat.type',
       'agent.debug.recordPrompt',
       'tools.sandbox.enabled', 'tools.sandbox.image', 'tools.sandbox.dockerSocket',
@@ -329,11 +339,14 @@ export const registerConfigRoutes: FastifyPluginAsync<{
       return reply.code(400).send({ error: 'Missing or invalid "config" object' });
     }
 
-    // Never allow secrets to be set via bulk save — strip secret fields
+    // Never allow secrets, or the addresses provider keys are sent to, to be
+    // changed via bulk save. Those go through the credentials endpoints, which
+    // require the key to be re-entered when the address changes.
     const secretPaths = [
       ['providers', 'anthropic', 'apiKey'], ['providers', 'anthropic', 'authToken'],
       ['providers', 'openai', 'apiKey'], ['channels', 'telegram', 'botToken'],
       ['gateway', 'token'], ['tools', 'webSearch', 'apiKey'],
+      ['providers', 'anthropic', 'baseUrl'], ['providers', 'openai', 'baseUrl'],
     ];
 
     // Read existing raw config to preserve secrets
@@ -349,35 +362,26 @@ export const registerConfigRoutes: FastifyPluginAsync<{
     // Merge: use new config but preserve secret fields from raw
     const merged = JSON.parse(JSON.stringify(newConfig));
     for (const pathParts of secretPaths) {
-      // Read secret from raw config
-      let rawVal: unknown = rawConfig;
-      for (const p of pathParts) {
-        if (rawVal && typeof rawVal === 'object') rawVal = (rawVal as Record<string, unknown>)[p];
-        else { rawVal = undefined; break; }
+      const rawVal = valueAt(rawConfig, pathParts);
+      // Always restore the original value (or its absence) — protected fields
+      // cannot be set via bulk save.
+      const leaf = pathParts[pathParts.length - 1];
+      if (rawVal === undefined) {
+        const parent = valueAt(merged, pathParts.slice(0, -1));
+        if (parent && typeof parent === 'object') delete (parent as Record<string, unknown>)[leaf];
+        continue;
       }
-      if (rawVal === undefined) continue;
-
-      // Check if new config has a masked or empty value for this secret
-      let newVal: unknown = merged;
-      for (const p of pathParts) {
-        if (newVal && typeof newVal === 'object') newVal = (newVal as Record<string, unknown>)[p];
-        else { newVal = undefined; break; }
+      let target: Record<string, unknown> = merged;
+      for (let i = 0; i < pathParts.length - 1; i++) {
+        if (!target[pathParts[i]] || typeof target[pathParts[i]] !== 'object') target[pathParts[i]] = {};
+        target = target[pathParts[i]] as Record<string, unknown>;
       }
-
-      // Always restore original secret — secrets cannot be set via bulk save
-      // (use the secrets/credentials endpoints instead)
-      {
-        let target: Record<string, unknown> = merged;
-        for (let i = 0; i < pathParts.length - 1; i++) {
-          if (!target[pathParts[i]] || typeof target[pathParts[i]] !== 'object') target[pathParts[i]] = {};
-          target = target[pathParts[i]] as Record<string, unknown>;
-        }
-        target[pathParts[pathParts.length - 1]] = rawVal;
-      }
+      target[leaf] = rawVal;
     }
 
     // Remove internal fields
     delete merged._stateDir;
+    delete merged._configPath;
 
     // Validate against schema
     const parseResult = configSchema.safeParse(merged);
@@ -396,9 +400,20 @@ export const registerConfigRoutes: FastifyPluginAsync<{
       return reply.code(500).send({ error: 'Failed to write config file' });
     }
 
-    // Apply to runtime config (shallow merge top-level keys)
-    for (const key of Object.keys(merged)) {
-      (config as unknown as Record<string, unknown>)[key] = (merged as Record<string, unknown>)[key];
+    // Apply to runtime config (shallow merge top-level keys). Protected fields
+    // keep their current runtime values: the file may hold `${ENV}` placeholders
+    // that were resolved at startup, and an unresolved address would silently
+    // fall back to the official API with a key meant for another endpoint.
+    const runtime = JSON.parse(JSON.stringify(merged)) as Record<string, unknown>;
+    for (const pathParts of secretPaths) {
+      const current = valueAt(config, pathParts);
+      const parent = valueAt(runtime, pathParts.slice(0, -1));
+      if (current !== undefined && parent && typeof parent === 'object') {
+        (parent as Record<string, unknown>)[pathParts[pathParts.length - 1]] = current;
+      }
+    }
+    for (const key of Object.keys(runtime)) {
+      (config as unknown as Record<string, unknown>)[key] = runtime[key];
     }
 
     // Audit

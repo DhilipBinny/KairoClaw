@@ -602,23 +602,25 @@ async function main(): Promise<void> {
     const sessionId = sessionRow.id;
 
     // ── Budget check ──────────────────────────────────────
-    let budgetModelOverride: string | undefined;
-    const budgetCfg = (config.agent as any)?.budget;
-    if (budgetCfg && (budgetCfg.dailyCapUsd > 0 || budgetCfg.monthlyCapUsd > 0)) {
-      const userSettings = resolvedUser
-        ? await db.get<{ settings: string }>('SELECT settings FROM users WHERE id = ?', [resolvedUser.id])
+    // Runs when a tenant-wide cap is set, or in a private chat with a signed-in
+    // user (who may have their own cap). Personal caps do not apply in group
+    // chats: group usage is not recorded per user, so it cannot be measured.
+    // checkBudget returns at once when no cap applies.
+    const budgetCfg = (config.agent as { budget?: { dailyCapUsd?: number; monthlyCapUsd?: number } } | undefined)?.budget;
+    const tenantCapSet = (budgetCfg?.dailyCapUsd ?? 0) > 0 || (budgetCfg?.monthlyCapUsd ?? 0) > 0;
+    if (tenantCapSet || validUserId) {
+      const userSettings = validUserId
+        ? await db.get<{ settings: string }>('SELECT settings FROM users WHERE id = ?', [validUserId])
         : undefined;
-      const parsedSettings = userSettings?.settings ? JSON.parse(userSettings.settings) : undefined;
-      const budgetResult = await checkBudget(
-        db, config, tenantId, validUserId, parsedSettings,
-      );
+      let parsedSettings: Record<string, unknown> | undefined;
+      try {
+        parsedSettings = userSettings?.settings ? JSON.parse(userSettings.settings) as Record<string, unknown> : undefined;
+      } catch {
+        _agentLog.warn({ userId: validUserId }, 'Ignoring unreadable user settings for the budget check');
+      }
+      const budgetResult = await checkBudget(db, config, tenantId, validUserId, parsedSettings);
       if (!budgetResult.allowed) {
-        if (budgetResult.enforcement === 'block') {
-          return { text: budgetResult.reason ?? 'Budget limit reached. Please try again later.', error: true };
-        }
-        if (budgetResult.enforcement === 'downgrade' && budgetResult.downgradeModel) {
-          budgetModelOverride = budgetResult.downgradeModel;
-        }
+        return { text: budgetResult.reason ?? 'The spending limit has been reached.', error: true };
       }
     }
 
@@ -629,7 +631,6 @@ async function main(): Promise<void> {
       session: sessionRow,
       tenantId,
       userId: validUserId,
-      ...(budgetModelOverride ? { model: budgetModelOverride } : {}),
       // User context for tool permissions + scope isolation. Resolved above by
       // resolvePrincipal (#179):
       // - Resolved user → their actual role from DB

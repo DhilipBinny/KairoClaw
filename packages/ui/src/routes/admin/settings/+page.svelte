@@ -473,7 +473,7 @@
         <div class="field-row">
           <div class="field-info">
             <label class="field-label" for="budget-dailyCap">Daily Cap (USD)</label>
-            <span class="field-hint">Maximum daily spend. 0 = unlimited. Resets at midnight ({getVal('agent.timezone') || 'UTC'})</span>
+            <span class="field-hint">Maximum chat spend per day. 0 = unlimited. When reached, new messages are refused until midnight ({getVal('agent.timezone') || 'UTC'})</span>
           </div>
           <div class="field-control">
             <div class="input-action">
@@ -499,7 +499,7 @@
         <div class="field-row">
           <div class="field-info">
             <label class="field-label" for="budget-monthlyCap">Monthly Cap (USD)</label>
-            <span class="field-hint">Maximum monthly spend. 0 = unlimited. Resets on the 1st</span>
+            <span class="field-hint">Maximum chat spend per month. 0 = unlimited. When reached, new messages are refused until the 1st ({getVal('agent.timezone') || 'UTC'})</span>
           </div>
           <div class="field-control">
             <div class="input-action">
@@ -520,39 +520,6 @@
                 {feedback['agent.budget.monthlyCapUsd'].msg}
               </span>
             {/if}
-          </div>
-        </div>
-        <div class="field-row">
-          <div class="field-info">
-            <label class="field-label" for="budget-enforcement">When Limit Reached</label>
-            <span class="field-hint">How to handle requests after budget is exhausted</span>
-          </div>
-          <div class="field-control">
-            <select
-              id="budget-enforcement"
-              class="select-input"
-              disabled={!!saving['agent.budget.enforcement']}
-              value={getVal('agent.budget.enforcement') || 'downgrade'}
-              onchange={(e) => saveField('agent.budget.enforcement', (e.target as HTMLSelectElement).value)}
-            >
-              <option value="downgrade">Downgrade to budget model</option>
-              <option value="block">Block with message</option>
-              <option value="alert">Alert only (continue serving)</option>
-            </select>
-            {#if feedback['agent.budget.enforcement']?.msg}
-              <span class="field-feedback" class:ok={feedback['agent.budget.enforcement'].ok} class:err={!feedback['agent.budget.enforcement'].ok}>
-                {feedback['agent.budget.enforcement'].msg}
-              </span>
-            {/if}
-          </div>
-        </div>
-        <div class="field-row">
-          <div class="field-info">
-            <label class="field-label">Downgrade Model</label>
-            <span class="field-hint">Model to use when budget is exceeded. Set from <a href="/admin/providers">Providers & Models</a> page. Required for downgrade mode — falls back to block if empty</span>
-          </div>
-          <div class="field-control">
-            <code style="font-size: 13px;">{getVal('agent.budget.downgradeModel') || 'Not set'}</code>
           </div>
         </div>
       </div>

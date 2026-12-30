@@ -289,14 +289,14 @@ const debugSchema = z.object({
   recordPrompt: z.boolean().default(false),
 });
 
-const budgetEnforcementSchema = z.enum(['block', 'downgrade', 'alert']).default('downgrade');
-
+/**
+ * Chat spending caps; 0 means no limit. Reaching a cap refuses new messages
+ * until the period resets. Older configs may still carry `enforcement`,
+ * `downgradeModel` or `alertThresholds`; those keys are ignored.
+ */
 const budgetSchema = z.object({
   dailyCapUsd: z.number().min(0).default(0),
   monthlyCapUsd: z.number().min(0).default(0),
-  enforcement: budgetEnforcementSchema,
-  downgradeModel: z.string().default(''),
-  alertThresholds: z.array(z.number().min(0).max(100)).default([80, 95]),
 });
 
 const agentSchema = z.object({
