@@ -1,9 +1,11 @@
 import { z } from 'zod';
 import type { GatewayConfig } from '@agw/types';
+import { IMAGE_PROVIDER_IDS, parseImageModelRef } from '@agw/provider-bridge';
 import {
   ALERT_GROUP_WAIT_MS, ALERT_COOLDOWN_CRITICAL_MS, ALERT_COOLDOWN_WARNING_MS,
   ALERT_REPEAT_CRITICAL_MS, ALERT_REPEAT_WARNING_MS, ALERT_RESOLUTION_DELAY_MS,
   ALERT_FAILURE_THRESHOLD, ALERT_RECOVERY_THRESHOLD,
+  IMAGE_GEN_DEFAULTS,
 } from '../constants.js';
 
 // ──────────────────────────────────────────────
@@ -63,6 +65,8 @@ const modelSelectionSchema = z.object({
   primary: z.string().default('anthropic/claude-sonnet-4-6').transform(v => v.replace(/[^\w\-.:/@]/g, '').slice(0, 100)),
   fallback: z.string().default('').transform(v => v.replace(/[^\w\-.:/@]/g, '').slice(0, 100)),
   fallbackChain: z.array(z.string()).optional(),
+  image: z.string().default('').transform(v => v.replace(/[^\w\-.:/@]/g, '').slice(0, 100))
+    .refine(v => v === '' || parseImageModelRef(v) !== null, `Use provider/model with a provider that supports images (${IMAGE_PROVIDER_IDS.join(', ')}), e.g. openai/gpt-image-2.6-flare`),
 });
 
 const sessionSchema = z.object({
@@ -125,6 +129,15 @@ const transcriptionToolSchema = z.object({
   language: z.string().default(''),
 });
 
+const imageQualitySchema = z.enum(['low', 'medium', 'high']);
+
+const imageGenerationToolSchema = z.object({
+  defaultQuality: imageQualitySchema.default(IMAGE_GEN_DEFAULTS.defaultQuality),
+  maxQuality: imageQualitySchema.default(IMAGE_GEN_DEFAULTS.maxQuality),
+  monthlyCapUsd: z.number().min(0).max(IMAGE_GEN_DEFAULTS.maxMonthlyCapUsd).default(IMAGE_GEN_DEFAULTS.monthlyCapUsd),
+  perUserDailyLimit: z.number().int().min(0).max(IMAGE_GEN_DEFAULTS.maxPerUserDailyLimit).default(IMAGE_GEN_DEFAULTS.perUserDailyLimit),
+});
+
 const browseToolSchema = z.object({
   enabled: z.boolean().default(true),
   /** Allow Chrome extension remote browsing. 'admin' = admin only (beta), 'all' = all users, false = disabled */
@@ -175,6 +188,7 @@ const toolsSchema = z.object({
   email: withObjectDefault(emailToolSchema),
   transcription: withObjectDefault(transcriptionToolSchema),
   browse: withObjectDefault(browseToolSchema),
+  imageGeneration: withObjectDefault(imageGenerationToolSchema),
   sandbox: withObjectDefault(sandboxToolSchema),
 });
 
@@ -467,6 +481,7 @@ export const configDefaults: GatewayConfig = {
   model: {
     primary: 'anthropic/claude-sonnet-4-6',
     fallback: '',
+    image: '',
   },
   channels: {
     telegram: {
@@ -520,6 +535,12 @@ export const configDefaults: GatewayConfig = {
     browse: {
       enabled: true,
       remoteAccess: 'admin',
+    },
+    imageGeneration: {
+      defaultQuality: IMAGE_GEN_DEFAULTS.defaultQuality,
+      maxQuality: IMAGE_GEN_DEFAULTS.maxQuality,
+      monthlyCapUsd: IMAGE_GEN_DEFAULTS.monthlyCapUsd,
+      perUserDailyLimit: IMAGE_GEN_DEFAULTS.perUserDailyLimit,
     },
     sandbox: {
       enabled: false,

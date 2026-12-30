@@ -57,6 +57,29 @@ export class UsageRepository {
     );
   }
 
+  /**
+   * Cost and record count since a timestamp for providers whose name ends with
+   * `providerSuffix` (e.g. ":image"), optionally for one user. Used for spend caps.
+   */
+  async totalsByProviderSuffixSince(
+    tenantId: string,
+    providerSuffix: string,
+    sinceIso: string,
+    userId?: string,
+  ): Promise<{ cost: number; count: number }> {
+    const pattern = `%${providerSuffix.replace(/[\\%_]/g, '\\$&')}`;
+    const userClause = userId ? ' AND user_id = ?' : '';
+    const params: unknown[] = [tenantId, sinceIso, pattern];
+    if (userId) params.push(userId);
+    const row = await this.db.get<{ cost: number; count: number }>(
+      `SELECT COALESCE(SUM(cost_usd), 0) as cost, COUNT(*) as count
+       FROM usage_records
+       WHERE tenant_id = ? AND created_at >= ? AND provider LIKE ? ESCAPE '\\'${userClause}`,
+      params,
+    );
+    return { cost: Number(row?.cost ?? 0), count: Number(row?.count ?? 0) };
+  }
+
   async summarizeByTenant(tenantId: string, days = 30): Promise<UsageSummary> {
     const cutoff = new Date(Date.now() - days * MS_PER_DAY).toISOString();
 

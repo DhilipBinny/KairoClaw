@@ -82,3 +82,19 @@ export const ALERT_WEBHOOK_MAX_RETRIES = 3;
 // ── WhatsApp ─────────────────────────────────────────────
 /** Upper bound for fetching the live WA Web client revision before falling back to the library default. */
 export const WHATSAPP_VERSION_FETCH_TIMEOUT_MS = 10_000;
+
+// ── Image generation (image_generate tool) ─────────────────
+export const IMAGE_GEN_DEFAULTS = {
+  defaultQuality: 'medium',
+  maxQuality: 'high',
+  monthlyCapUsd: 20,
+  maxMonthlyCapUsd: 10_000,
+  perUserDailyLimit: 25,
+  maxPerUserDailyLimit: 1_000,
+} as const;
+/** Name of the agent tool; also the tool-permission pattern seeded as power_user. */
+export const IMAGE_GEN_TOOL_NAME = 'image_generate';
+/** Most input images (references plus the image being edited) one call may send. */
+export const IMAGE_GEN_MAX_INPUT_IMAGES = 10;
+/** Headroom over the provider request timeout, so the tool timeout never fires while a paid call is still running. */
+export const IMAGE_GEN_TOOL_TIMEOUT_MARGIN_MS = 30_000;

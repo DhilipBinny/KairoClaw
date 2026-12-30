@@ -290,7 +290,7 @@
                 </td>
                 <td>
                   <span class="badge badge-{u.role}">{u.role}</span>
-                  {#if u.elevated}<span class="badge badge-elevated" title="Has access to exec, cron, file write/delete">power user</span>{/if}
+                  {#if u.elevated}<span class="badge badge-elevated" title="Has access to exec, cron, file write/delete and image generation">power user</span>{/if}
                 </td>
                 <td>
                   {#if u.active}
@@ -383,7 +383,7 @@
           <div class="form-group">
             <label class="checkbox-label">
               <input type="checkbox" bind:checked={createElevated} />
-              Power User (grants exec, cron, file write/delete tools)
+              Power User (grants exec, cron, file write/delete and image generation tools)
             </label>
           </div>
           <div class="modal-actions">
@@ -418,7 +418,7 @@
         <div class="form-group">
           <label class="checkbox-label">
             <input type="checkbox" bind:checked={editElevated} />
-            Power User (grants exec, cron, file write/delete tools)
+            Power User (grants exec, cron, file write/delete and image generation tools)
           </label>
         </div>
         <div class="modal-actions">

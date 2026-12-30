@@ -13,7 +13,7 @@
   let toolsMeta: ToolMeta[] = $state([]);
 
   // Tool Permissions
-  const DEFAULT_POWER_USER_TOOLS = ['exec', 'manage_cron', 'write_file', 'browse'];
+  const DEFAULT_POWER_USER_TOOLS = ['exec', 'manage_cron', 'write_file', 'browse', 'image_generate'];
   let allTools: Array<{ name: string; description: string }> = $state([]);
   let permRole = $state('user');
   let permMap: Record<string, string> = $state({}); // toolName → 'allow'|'deny'

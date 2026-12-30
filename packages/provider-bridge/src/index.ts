@@ -12,3 +12,4 @@ export {
   MODEL_DEFAULTS, getModelCapabilities, estimateCost, stripProviderPrefix,
   parseAnthropicModels, parseOllamaModel, mergeCapabilities,
 } from './models.js';
+export * from './images/index.js';

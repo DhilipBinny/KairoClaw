@@ -142,6 +142,11 @@ export interface ModelSelectionConfig {
   fallback: string;
   /** Ordered fallback chain. Tried in sequence when primary fails. */
   fallbackChain?: string[];
+  /**
+   * Image generation model in `provider/model-id` format (e.g. `openai/gpt-image-2.6-flare`).
+   * Uses the credentials of that provider. Empty string disables image generation.
+   */
+  image?: string;
 }
 
 /** Session expiry settings. */
@@ -217,6 +222,20 @@ export interface BrowseToolConfig {
   remoteAccess: 'admin' | 'all' | false;
 }
 
+export type ImageQualityLevel = 'low' | 'medium' | 'high';
+
+/** Limits for the image_generate tool. The model itself is chosen in `model.image`. */
+export interface ImageGenerationToolConfig {
+  /** Quality used when the agent does not ask for one. */
+  defaultQuality: ImageQualityLevel;
+  /** Highest quality the agent may request (caps cost per image). */
+  maxQuality: ImageQualityLevel;
+  /** Spending cap for image generation per calendar month (UTC), in USD. */
+  monthlyCapUsd: number;
+  /** Maximum images one user may generate per day (UTC). */
+  perUserDailyLimit: number;
+}
+
 /** Built-in tool configuration. */
 export interface ToolsConfig {
   exec: ExecToolConfig;
@@ -225,6 +244,7 @@ export interface ToolsConfig {
   email: EmailToolConfig;
   transcription: TranscriptionToolConfig;
   browse: BrowseToolConfig;
+  imageGeneration?: ImageGenerationToolConfig;
   sandbox?: import('./sandbox.js').SandboxToolConfig;
 }
 

@@ -85,6 +85,7 @@ import { registerDesktopRoutes } from './routes/desktop.js';
 import { registerWorkspaceRoutes } from './routes/workspace.js';
 import { registerCronRoutes } from './routes/cron.js';
 import { registerSystemRoutes } from './routes/system.js';
+import { registerImageGenerationRoutes } from './routes/image-generation.js';
 import { registerDatabaseRoutes } from './routes/database.js';
 import { registerMediaRoutes } from './routes/media.js';
 import { registerWhatsAppRoutes } from './routes/whatsapp.js';
@@ -92,7 +93,7 @@ import { registerChannelRoutes } from './routes/channels.js';
 import { registerUserRoutes } from './routes/users.js';
 import { webchatPlugin } from './channels/webchat.js';
 import { AuditService } from './security/audit.js';
-import { DAILY_INTERVAL_MS, SQLITE_BACKUP_RETENTION, SQLITE_BACKUP_STARTUP_DELAY_MS } from './constants.js';
+import { DAILY_INTERVAL_MS, IMAGE_GEN_TOOL_NAME, SQLITE_BACKUP_RETENTION, SQLITE_BACKUP_STARTUP_DELAY_MS } from './constants.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const monorepoRoot = path.resolve(__dirname, '..', '..', '..');
@@ -322,6 +323,7 @@ async function main(): Promise<void> {
     desktop_type_raw: sandboxEnabled,
     desktop_key: sandboxEnabled,
     desktop_scroll: sandboxEnabled,
+    [IMAGE_GEN_TOOL_NAME]: !!config.model?.image,
   };
   for (const tool of builtinTools) {
     const name = tool.definition.name;
@@ -773,6 +775,18 @@ async function main(): Promise<void> {
         }
       }
     }
+    // Image model hot-reload: the image tool exists only while an image model is chosen
+    if (dotPath === 'model.image' || dotPath === '*') {
+      const enabled = !!config.model?.image;
+      const tool = builtinTools.find(t => t.definition.name === IMAGE_GEN_TOOL_NAME);
+      if (enabled && tool && !toolRegistry.has(IMAGE_GEN_TOOL_NAME)) {
+        toolRegistry.register(tool, { builtin: true });
+        server.log.info('Image generation tool enabled via Settings');
+      } else if (!enabled && toolRegistry.has(IMAGE_GEN_TOOL_NAME)) {
+        toolRegistry.unregister(IMAGE_GEN_TOOL_NAME);
+        server.log.info('Image generation tool disabled via Settings');
+      }
+    }
     // Sandbox hot-reload
     if (dotPath === 'tools.sandbox.enabled') {
       if (value && !sandboxManager) {
@@ -878,6 +892,7 @@ async function main(): Promise<void> {
   await server.register(chatRoutes, { runner: createRunner });
   await server.register(registerWorkspaceRoutes);
   await server.register(registerSystemRoutes, { providerRegistry, secretsStore });
+  await server.register(registerImageGenerationRoutes, { secretsStore });
   await server.register(registerDatabaseRoutes);
   await server.register(registerMediaRoutes, { mediaStore });
 

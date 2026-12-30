@@ -168,6 +168,7 @@ Admin controls which tools each role can use from **Settings → Tool Permission
 | `edit_file` | Power User only |
 | `manage_cron` | Power User only |
 | `manage_plugins` | Power User only |
+| `image_generate` | Power User only (spends money with the image provider) |
 | All other tools (20+) | Allow |
 
 ### How to customize
