@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onMount } from 'svelte';
-  import { getConfig, testProvider, updateConfig, saveProviderCredentials, getModelInfo, saveModelCapabilities, getProviderStatus, refreshModelCapabilities, getAllModelCapabilities, type ProviderEndpoint } from '$lib/api';
+  import { getConfig, testProvider, updateConfig, saveProviderCredentials, removeProviderCredentials, getModelInfo, saveModelCapabilities, getProviderStatus, refreshModelCapabilities, getAllModelCapabilities, type ProviderEndpoint } from '$lib/api';
   import type { ModelInfo, ProviderStatus } from '$lib/api';
   import Badge from '$lib/components/Badge.svelte';
   import ImageGenerationCard from '$lib/components/ImageGenerationCard.svelte';
@@ -236,6 +236,9 @@
   let credForm: Record<string, Record<string, string>> = $state({});
   let savingCred = $state('');
   let credMsg: Record<string, { text: string; ok: boolean }> = $state({});
+  /** Provider whose Remove key button is waiting for a second, confirming click. */
+  let confirmRemove = $state('');
+  let removeMsg: Record<string, { text: string; ok: boolean } | undefined> = $state({});
 
   // ── Routing state ──
   let showRouting = $state(false);
@@ -445,6 +448,28 @@
       showCredForm[providerId] = false;
     } catch (e: unknown) {
       credMsg[providerId] = { text: e instanceof Error ? e.message : 'Failed to save', ok: false };
+    } finally {
+      savingCred = '';
+    }
+  }
+
+  async function handleRemoveCredentials(providerId: string) {
+    if (confirmRemove !== providerId) {
+      confirmRemove = providerId;
+      removeMsg[providerId] = undefined;
+      return;
+    }
+    confirmRemove = '';
+    savingCred = `${providerId}-remove`;
+    try {
+      await removeProviderCredentials(providerId);
+      invalidateTest(providerId);
+      const [data, status] = await Promise.all([getConfig(), getProviderStatus()]);
+      config = data.config;
+      providerStatus = status;
+      removeMsg[providerId] = { text: 'Key and address removed', ok: true };
+    } catch (e: unknown) {
+      removeMsg[providerId] = { text: e instanceof Error ? e.message : 'Failed to remove', ok: false };
     } finally {
       savingCred = '';
     }
@@ -675,7 +700,23 @@
             >
               {showCredForm[provider.id] ? 'Cancel' : 'Configure'}
             </button>
+            {#if ENDPOINT_PROVIDERS.has(provider.id) && providerStatus[provider.id]?.hasApiKey}
+              <button
+                class="btn btn-sm"
+                class:btn-danger={confirmRemove === provider.id}
+                aria-label="{confirmRemove === provider.id ? 'Confirm removing' : 'Remove'} the {provider.name} key"
+                onclick={() => handleRemoveCredentials(provider.id)}
+                onblur={() => { if (confirmRemove === provider.id) confirmRemove = ''; }}
+                disabled={savingCred === `${provider.id}-remove`}
+              >
+                {savingCred === `${provider.id}-remove` ? 'Removing...' : confirmRemove === provider.id ? 'Click again to remove' : 'Remove key'}
+              </button>
+            {/if}
           </div>
+          {#if removeMsg[provider.id]}
+            {@const msg = removeMsg[provider.id]!}
+            <div class="cred-msg" class:cred-msg-ok={msg.ok} class:cred-msg-err={!msg.ok} role="status">{msg.text}</div>
+          {/if}
 
           <!-- Credential form -->
           {#if showCredForm[provider.id]}
