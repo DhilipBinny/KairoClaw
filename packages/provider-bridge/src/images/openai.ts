@@ -10,7 +10,7 @@
 import {
   OPENAI_DEFAULT_BASE_URL, OPENAI_MAX_INPUT_IMAGES,
   IMAGE_MAX_PROMPT_CHARS, IMAGE_MAX_INPUT_BYTES, IMAGE_MAX_RESPONSE_BYTES,
-  IMAGE_REQUEST_TIMEOUT_MS, IMAGE_LIST_MODELS_TIMEOUT_MS, IMAGE_LOOPBACK_HOSTS,
+  IMAGE_REQUEST_TIMEOUT_MS, IMAGE_LIST_MODELS_TIMEOUT_MS, IMAGE_LOOPBACK_HOSTS, IMAGE_MAX_ERROR_BODY_BYTES,
 } from './constants.js';
 import { sniffImageMime } from './mime.js';
 import { isOpenAIImageModelId } from './models.js';
@@ -32,6 +32,12 @@ const CAPABILITIES: ImageCapabilities = {
 const TRANSPARENT_FORMATS = new Set(['png', 'webp']);
 
 const MODERATION_CODES = new Set(['moderation_blocked', 'content_policy_violation']);
+
+/**
+ * Gateway errors from a proxy in front of the provider: the upstream request
+ * may still have completed and been billed.
+ */
+const AMBIGUOUS_GATEWAY_STATUSES = new Set([502, 504]);
 
 /** Network errors raised before the request left this machine, so nothing can have been billed. */
 const PRE_SEND_NETWORK_CODES = new Set([
@@ -123,7 +129,7 @@ const MESSAGES: Record<ImageErrorCode, string> = {
 
 async function readErrorBody(res: Response): Promise<OpenAIErrorBody | null> {
   try {
-    return await res.json() as OpenAIErrorBody;
+    return JSON.parse(await readCapped(res, IMAGE_MAX_ERROR_BODY_BYTES)) as OpenAIErrorBody;
   } catch {
     return null;
   }
@@ -151,6 +157,11 @@ export function isAllowedImageBaseUrl(baseUrl: string): boolean {
 /** Read a response body as text, stopping once it passes the size limit instead of buffering it all. */
 async function readCapped(res: Response, limit: number): Promise<string> {
   if (!res.body) return '';
+  const declared = Number(res.headers.get('content-length') || 0);
+  if (declared > limit) {
+    await res.body.cancel();
+    throw new Error('response too large');
+  }
   const reader = res.body.getReader();
   const chunks: Uint8Array[] = [];
   let total = 0;
@@ -164,7 +175,8 @@ async function readCapped(res: Response, limit: number): Promise<string> {
     }
     chunks.push(value);
   }
-  return Buffer.concat(chunks).toString('utf8');
+  // TextDecoder drops a leading byte-order mark, as Response.text() does.
+  return new TextDecoder('utf-8').decode(Buffer.concat(chunks));
 }
 
 export class OpenAIImageProvider implements ImageProvider {
@@ -210,6 +222,8 @@ export class OpenAIImageProvider implements ImageProvider {
     if (!this.apiKey || !isAllowedImageBaseUrl(this.baseUrl)) {
       throw new ImageProviderError('not_configured', MESSAGES.not_configured);
     }
+    // Cancelled before sending: nothing reached the provider, so nothing was billed.
+    if (signal?.aborted) throw new ImageProviderError('timeout', MESSAGES.timeout);
     const timeout = AbortSignal.timeout(timeoutMs);
     let res: Response;
     try {
@@ -226,16 +240,12 @@ export class OpenAIImageProvider implements ImageProvider {
     }
     if (!res.ok) {
       const code = codeForStatus(res.status, await readErrorBody(res));
-      throw new ImageProviderError(code, MESSAGES[code], res.status);
+      throw new ImageProviderError(code, MESSAGES[code], res.status, billable && AMBIGUOUS_GATEWAY_STATUSES.has(res.status));
     }
     return res;
   }
 
   private async readJson<T>(res: Response, billable: boolean): Promise<T> {
-    const declared = Number(res.headers.get('content-length') || 0);
-    if (declared > IMAGE_MAX_RESPONSE_BYTES) {
-      throw new ImageProviderError('unavailable', MESSAGES.unavailable, res.status, billable);
-    }
     try {
       return JSON.parse(await readCapped(res, IMAGE_MAX_RESPONSE_BYTES)) as T;
     } catch (e) {

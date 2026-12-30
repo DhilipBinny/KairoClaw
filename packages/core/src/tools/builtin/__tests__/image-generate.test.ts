@@ -97,6 +97,25 @@ describe('image_generate tool', () => {
     expect(result).toMatchObject({ success: true });
   });
 
+  it('does not let a wildcard allow rule open the tool to a regular user', async () => {
+    const fetchFn = stubOpenAI();
+    await db.run(`INSERT INTO tool_permissions (tenant_id, role, tool_pattern, permission) VALUES ('test-tenant', 'user', '*', 'allow')`);
+    const result = await tool.executor({ prompt: 'x' }, ctx({ user: { id: 'user-1', role: 'user', elevated: false } }) as never);
+    expect(result).toMatchObject({ error: expect.stringContaining('admins and power users') });
+    expect(fetchFn).not.toHaveBeenCalled();
+  });
+
+  it('refuses to save into a private media folder that is a symlink to shared storage', async () => {
+    stubOpenAI();
+    const shared = path.join(workspace, 'shared', 'media');
+    fs.mkdirSync(shared, { recursive: true });
+    fs.mkdirSync(path.join(workspace, 'scopes', 'user-1'), { recursive: true });
+    fs.symlinkSync(shared, path.join(workspace, 'scopes', 'user-1', 'media'));
+    const result = await tool.executor({ prompt: 'x' }, ctx() as never);
+    expect(result).toMatchObject({ error: expect.stringContaining('could not be saved') });
+    expect(fs.readdirSync(shared)).toEqual([]);
+  });
+
   it('waits longer than the provider timeout so a slow paid call is not abandoned', () => {
     expect(tool.timeoutMs).toBeGreaterThan(IMAGE_REQUEST_TIMEOUT_MS);
   });

@@ -52,6 +52,18 @@ describe('ImageSpendGuard', () => {
     expect(result).toMatchObject({ ok: false, reason: 'monthly_cap' });
   });
 
+  it('stops counting a stuck reservation once its month is over', async () => {
+    let now = new Date('2026-12-31T23:00:00Z');
+    const guard = new ImageSpendGuard(() => now);
+    const first = await guard.reserve(usage(0, 0), 't1', 'u1', 0.6, LIMITS);
+    await guard.settle((first as { reservation: Parameters<ImageSpendGuard['release']>[0] }).reservation, async () => {
+      throw new Error('database unavailable');
+    });
+    now = new Date('2027-01-01T01:00:00Z');
+    const nextMonth = await guard.reserve(usage(0, 0), 't1', 'u2', 0.6, LIMITS);
+    expect(nextMonth.ok).toBe(true);
+  });
+
   it('keeps tenants separate', async () => {
     const guard = new ImageSpendGuard(() => NOW);
     await guard.reserve(usage(0, 0), 't1', 'u1', 0.9, LIMITS);

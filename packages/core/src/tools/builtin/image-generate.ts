@@ -9,7 +9,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { ToolRegistration } from '@agw/tool-platform';
-import { getWorkspace, scopedSafePath } from '@agw/tools-common';
+import { getWorkspace } from '@agw/tools-common';
 import {
   estimateImageCostUsd, recordedImageCostUsd, ImageProviderError, IMAGE_EXTENSION, IMAGE_MAX_PROMPT_CHARS, IMAGE_REQUEST_TIMEOUT_MS,
   type GeneratedImage, type ImageBackground, type ImageUsage, type ImageFormat, type ImageInput, type ImageQuality, type ImageSize,
@@ -21,7 +21,6 @@ import {
   IMAGE_GEN_TOOL_TIMEOUT_MARGIN_MS, SCOPE_DIR_NAME, SHARED_DIR,
 } from '../../constants.js';
 import { UsageRepository } from '../../db/repositories/usage.js';
-import { ToolPermissionRepository } from '../../db/repositories/tool-permission.js';
 import type { DatabaseAdapter } from '../../db/index.js';
 import { resolveImageProvider, type ResolvedImageProvider, type SecretsReader } from '../../image-generation/provider.js';
 import { ImageSpendGuard, IMAGE_USAGE_PROVIDER_SUFFIX, type SpendReservation } from '../../image-generation/spend-guard.js';
@@ -110,15 +109,16 @@ function safetyIdentifier(tenantId: string, userId: string | undefined): string 
 
 /**
  * Save into the caller's scope (or shared) media folder, where scoped file tools
- * can read it back for follow-up edits. The real folder path is checked against
- * the caller's scope so a symlinked folder cannot redirect the write.
+ * can read it back for follow-up edits. The folder's real path must be exactly
+ * that folder, so a symlink cannot redirect a private image elsewhere
+ * (including into shared storage).
  */
 async function saveOutput(image: GeneratedImage, workspace: string, ctx: Ctx): Promise<{ filePath: string; relPath: string; fileName: string }> {
   const relDir = ctx.scopeKey ? path.join(SCOPE_DIR_NAME, ctx.scopeKey, 'media') : path.join(SHARED_DIR, 'media');
   await fs.promises.mkdir(path.join(workspace, relDir), { recursive: true });
   const realWorkspace = await fs.promises.realpath(workspace);
   const realDir = await fs.promises.realpath(path.join(workspace, relDir));
-  scopedSafePath(path.relative(realWorkspace, realDir), realWorkspace, ctx);
+  if (realDir !== path.join(realWorkspace, relDir)) throw new Error('Image output folder resolves outside its expected location');
   const fileName = `${OUTPUT_FILE_PREFIX}${Date.now()}-${crypto.randomBytes(4).toString('hex')}.${IMAGE_EXTENSION[image.mimeType]}`;
   const filePath = path.join(realDir, fileName);
   await fs.promises.writeFile(filePath, new Uint8Array(image.data), { mode: 0o600, flag: 'wx' });
@@ -149,8 +149,12 @@ function failureMessage(e: ImageProviderError): string {
 async function hasImageAccess(ctx: Ctx, db: DatabaseAdapter, tenantId: string): Promise<boolean> {
   const role = ctx.user?.role ?? 'user';
   if (role === 'admin' || ctx.user?.elevated) return true;
-  const rule = await new ToolPermissionRepository(db).checkPermission(tenantId, role, IMAGE_GEN_TOOL_NAME);
-  return rule === 'allow' || rule === 'confirm';
+  // Only a rule naming this tool counts: a wildcard "allow" (e.g. from an older install) must not open a paid tool.
+  const rule = await db.get<{ permission: string }>(
+    'SELECT permission FROM tool_permissions WHERE tenant_id = ? AND role = ? AND tool_pattern = ?',
+    [tenantId, role, IMAGE_GEN_TOOL_NAME],
+  );
+  return rule?.permission === 'allow' || rule?.permission === 'confirm';
 }
 
 /** The caller's user id if it has an account row (so usage can be tied to it), else undefined. */

@@ -62,20 +62,23 @@
   }
 
   /**
-   * Changed settings, limits first and the model last: choosing a model turns
-   * the tool on immediately, so the new limits must already be in place.
+   * Changed settings in a safe order. Choosing a model turns the tool on at
+   * once, so when turning it on or switching models the limits go first; when
+   * turning it off the model goes first, so a raised budget never applies to a
+   * model that was meant to be off.
    */
   function changedEntries(): Array<[string, unknown]> {
     if (!status) return [];
     const l = status.limits;
-    const entries: Array<[string, unknown, unknown]> = [
+    const limits: Array<[string, unknown, unknown]> = [
       ['tools.imageGeneration.defaultQuality', defaultQuality, l.defaultQuality],
       ['tools.imageGeneration.maxQuality', maxQuality, l.maxQuality],
       ['tools.imageGeneration.monthlyCapUsd', Number(monthlyCapUsd), l.monthlyCapUsd],
       ['tools.imageGeneration.perUserDailyLimit', Number(perUserDailyLimit), l.perUserDailyLimit],
-      ['model.image', model, status.model],
     ];
-    return entries.filter(([, next, prev]) => next !== prev).map(([path, next]) => [path, next]);
+    const modelEntry: [string, unknown, unknown] = ['model.image', model, status.model];
+    const ordered = model === OFF ? [modelEntry, ...limits] : [...limits, modelEntry];
+    return ordered.filter(([, next, prev]) => next !== prev).map(([path, next]) => [path, next]);
   }
 
   function validationError(): string | null {

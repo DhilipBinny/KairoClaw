@@ -5,7 +5,8 @@
  * Calls in flight are held as in-memory reservations. Checking a new call and
  * settling a finished one (writing its cost, then dropping its reservation) run
  * one at a time per tenant, so a check never sees a call in neither place.
- * A reservation whose cost could not be written stays counted until restart.
+ * A reservation whose cost could not be written stays counted for the rest of
+ * its UTC month (and, for the daily limit, its UTC day) or until restart.
  *
  * Reservations are per process: a second app instance on the same database
  * could overshoot by its own in-flight calls.
@@ -23,7 +24,10 @@ export interface UsageTotalsReader {
 
 export interface SpendReservation {
   readonly tenantId: string;
-  readonly userKey: string;
+  /** Pending-spend bucket: tenant and UTC month. */
+  readonly monthKey: string;
+  /** Pending-count bucket: tenant, user and UTC day. */
+  readonly dayKey: string;
   readonly estimateUsd: number;
 }
 
@@ -84,26 +88,29 @@ export class ImageSpendGuard {
     limits: Pick<ImageGenerationToolConfig, 'monthlyCapUsd' | 'perUserDailyLimit'>,
   ): Promise<ReserveResult> {
     const now = this.now();
-    const userKey = `${tenantId}:${userId ?? ''}`;
+    const monthStart = startOfUtcMonth(now);
+    const dayStart = startOfUtcDay(now);
+    const monthKey = `${tenantId}|${monthStart}`;
+    const dayKey = `${tenantId}|${userId ?? ''}|${dayStart}`;
     const [month, today] = await Promise.all([
-      usage.totalsByProviderSuffixSince(tenantId, IMAGE_USAGE_PROVIDER_SUFFIX, startOfUtcMonth(now)),
+      usage.totalsByProviderSuffixSince(tenantId, IMAGE_USAGE_PROVIDER_SUFFIX, monthStart),
       userId
-        ? usage.totalsByProviderSuffixSince(tenantId, IMAGE_USAGE_PROVIDER_SUFFIX, startOfUtcDay(now), userId)
+        ? usage.totalsByProviderSuffixSince(tenantId, IMAGE_USAGE_PROVIDER_SUFFIX, dayStart, userId)
         : Promise.resolve({ cost: 0, count: 0 }),
     ]);
 
-    const committedUsd = month.cost + (this.pendingUsd.get(tenantId) ?? 0);
+    const committedUsd = month.cost + (this.pendingUsd.get(monthKey) ?? 0);
     if (committedUsd + estimateUsd > limits.monthlyCapUsd) {
       return { ok: false, reason: 'monthly_cap', message: 'The monthly image generation budget has been reached. Ask an admin to raise it.' };
     }
-    const userCount = today.count + (this.pendingCount.get(userKey) ?? 0);
+    const userCount = today.count + (this.pendingCount.get(dayKey) ?? 0);
     if (userId && userCount >= limits.perUserDailyLimit) {
       return { ok: false, reason: 'daily_limit', message: 'You have reached your daily image limit. Try again tomorrow.' };
     }
 
-    this.pendingUsd.set(tenantId, (this.pendingUsd.get(tenantId) ?? 0) + estimateUsd);
-    this.pendingCount.set(userKey, (this.pendingCount.get(userKey) ?? 0) + 1);
-    return { ok: true, reservation: { tenantId, userKey, estimateUsd } };
+    this.pendingUsd.set(monthKey, (this.pendingUsd.get(monthKey) ?? 0) + estimateUsd);
+    this.pendingCount.set(dayKey, (this.pendingCount.get(dayKey) ?? 0) + 1);
+    return { ok: true, reservation: { tenantId, monthKey, dayKey, estimateUsd } };
   }
 
   /**
@@ -125,11 +132,11 @@ export class ImageSpendGuard {
 
   /** Drop a reservation for a call that was definitely not charged. Call at most once per reservation. */
   release(reservation: SpendReservation): void {
-    const usd = (this.pendingUsd.get(reservation.tenantId) ?? 0) - reservation.estimateUsd;
-    if (usd > 0) this.pendingUsd.set(reservation.tenantId, usd);
-    else this.pendingUsd.delete(reservation.tenantId);
-    const count = (this.pendingCount.get(reservation.userKey) ?? 0) - 1;
-    if (count > 0) this.pendingCount.set(reservation.userKey, count);
-    else this.pendingCount.delete(reservation.userKey);
+    const usd = (this.pendingUsd.get(reservation.monthKey) ?? 0) - reservation.estimateUsd;
+    if (usd > 0) this.pendingUsd.set(reservation.monthKey, usd);
+    else this.pendingUsd.delete(reservation.monthKey);
+    const count = (this.pendingCount.get(reservation.dayKey) ?? 0) - 1;
+    if (count > 0) this.pendingCount.set(reservation.dayKey, count);
+    else this.pendingCount.delete(reservation.dayKey);
   }
 }

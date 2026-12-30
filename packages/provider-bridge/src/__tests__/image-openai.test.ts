@@ -142,6 +142,44 @@ describe('OpenAIImageProvider.generate', () => {
       .rejects.toMatchObject({ maybeBilled: false });
   });
 
+  it('marks a proxy gateway timeout as possibly billed, since the upstream call may have finished', async () => {
+    mockFetch(jsonResponse(504, {}));
+    await expect(new OpenAIImageProvider({ apiKey: FAKE_KEY }).generate(baseRequest()))
+      .rejects.toMatchObject({ code: 'unavailable', maybeBilled: true });
+  });
+
+  it('does not call the provider or count a charge when the request was cancelled before sending', async () => {
+    const fetchFn = mockFetch(okImage());
+    const controller = new AbortController();
+    controller.abort();
+    await expect(new OpenAIImageProvider({ apiKey: FAKE_KEY }).generate(baseRequest({ signal: controller.signal })))
+      .rejects.toMatchObject({ code: 'timeout', maybeBilled: false });
+    expect(fetchFn).not.toHaveBeenCalled();
+  });
+
+  it('reads a response that starts with a UTF-8 byte-order mark', async () => {
+    const json = JSON.stringify({ data: [{ b64_json: PNG.toString('base64') }], usage: { input_tokens: 5, output_tokens: 10 } });
+    mockFetch(new Response(Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from(json)]), { status: 200 }));
+    const result = await new OpenAIImageProvider({ apiKey: FAKE_KEY }).generate(baseRequest());
+    expect(result.images[0]!.mimeType).toBe('image/png');
+  });
+
+  it('cancels a response whose declared size is over the limit without reading it', async () => {
+    const cancel = vi.fn();
+    const body = new ReadableStream({ cancel });
+    mockFetch(new Response(body, { status: 200, headers: { 'content-length': String(IMAGE_MAX_RESPONSE_BYTES + 1) } }));
+    await expect(new OpenAIImageProvider({ apiKey: FAKE_KEY }).generate(baseRequest())).rejects.toMatchObject({ code: 'unavailable' });
+    expect(cancel).toHaveBeenCalled();
+  });
+
+  it('reads at most a small amount of an error body', async () => {
+    const huge = new Response(new ReadableStream({
+      pull(controller) { controller.enqueue(new Uint8Array(1024 * 1024)); },
+    }), { status: 400 });
+    mockFetch(huge);
+    await expect(new OpenAIImageProvider({ apiKey: FAKE_KEY }).generate(baseRequest())).rejects.toMatchObject({ code: 'invalid_request' });
+  });
+
   it('treats a successful response without image data as unavailable and possibly billed', async () => {
     mockFetch(jsonResponse(200, { data: [] }));
     await expect(new OpenAIImageProvider({ apiKey: FAKE_KEY }).generate(baseRequest()))
@@ -215,6 +253,11 @@ describe('image pricing', () => {
     expect(estimateImageCostUsd({ ...base, model: 'gpt-image-2.6-flare' })).toBeCloseTo(1_756 * 30 / 1_000_000 * 1.1, 6);
   });
 
+  it('treats a newer family that merely shares a prefix as unknown', () => {
+    expect(estimateImageCostUsd({ ...base, quality: 'low', model: 'gpt-image-2.7' }))
+      .toBe(estimateImageCostUsd({ ...base, quality: 'low', model: 'custom-model' }));
+  });
+
   it('assumes the most expensive image for an unknown model', () => {
     expect(estimateImageCostUsd({ ...base, model: 'custom-model' }))
       .toBe(estimateImageCostUsd({ ...base, model: 'gpt-image-2' }));
@@ -227,6 +270,14 @@ describe('image pricing', () => {
 
   it('records the estimate when the provider reports no usage', () => {
     expect(recordedImageCostUsd(0.05, { inputTokens: 0, outputTokens: 0 })).toBe(0.05);
+  });
+
+  it('records the estimate when reported usage is partial', () => {
+    expect(recordedImageCostUsd(0.05, { inputTokens: 0, outputTokens: 1 })).toBe(0.05);
+  });
+
+  it('records the estimate when reported usage is negative, so the budget cannot grow', () => {
+    expect(recordedImageCostUsd(0.05, { inputTokens: -4_000, outputTokens: 1_000 })).toBe(0.05);
   });
 
   it('records the cost from reported usage when present', () => {
