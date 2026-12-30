@@ -72,7 +72,7 @@ export const registerConfigRoutes: FastifyPluginAsync<{
       'tools.imageGeneration.defaultQuality', 'tools.imageGeneration.maxQuality',
       'tools.imageGeneration.monthlyCapUsd', 'tools.imageGeneration.perUserDailyLimit',
       'providers.kairoPremium.enabled', 'providers.kairoPremium.mode', 'providers.kairoPremium.defaultModel',
-      'agent.budget.dailyCapUsd', 'agent.budget.monthlyCapUsd', 'agent.budget.enforcement', 'agent.budget.downgradeModel',
+      'agent.budget.dailyCapUsd', 'agent.budget.monthlyCapUsd',
       'agent.piiRedaction', 'agent.toolTimeout', 'agent.responseFormat.type',
       'agent.debug.recordPrompt',
       'tools.sandbox.enabled', 'tools.sandbox.image', 'tools.sandbox.dockerSocket',
