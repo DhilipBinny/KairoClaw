@@ -29,13 +29,19 @@ const TEXT_EXTENSIONS = new Set([
   '.java', '.c', '.cpp', '.h', '.css', '.scss', '.svelte', '.vue',
 ]);
 
+/** Workspace-relative paths shown to the agent are limited to plain path characters. */
+const SAFE_REL_PATH = /^[\w\-./]+$/;
+
 /**
  * Generate a preview string for an uploaded file.
  * The result is passed directly to the agent as the message text.
+ * `relPath` (workspace-relative) is included for binary files so tools such as
+ * image editing can open them.
  */
 export async function generateFilePreview(
   filePath: string,
   fileName: string,
+  relPath?: string,
 ): Promise<string> {
   const stat = fs.statSync(filePath);
   const size = stat.size;
@@ -84,7 +90,8 @@ export async function generateFilePreview(
 
   // Binary files — always metadata only
   if (!isText) {
-    return `[File received: ${fileName}]\nType: ${ext || 'unknown'} | Size: ${sizeStr}\nFile saved to disk. Use \`read_file\` to examine contents if it's a readable format.`;
+    const location = relPath && SAFE_REL_PATH.test(relPath) ? `File saved at: ${relPath}` : 'File saved to disk.';
+    return `[File received: ${fileName}]\nType: ${ext || 'unknown'} | Size: ${sizeStr}\n${location} Use \`read_file\` to examine contents if it's a readable format.`;
   }
 
   // Tiny text files (<10KB) — read fully inline

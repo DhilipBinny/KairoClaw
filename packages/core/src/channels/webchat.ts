@@ -398,7 +398,7 @@ export const webchatPlugin: FastifyPluginAsync<WebchatPluginOptions> = async (ap
                 }
                 try {
                   const { generateFilePreview } = await import('../media/file-preview.js');
-                  previews.push(await generateFilePreview(resolved, f.name || path.basename(f.path)));
+                  previews.push(await generateFilePreview(resolved, f.name || path.basename(f.path), f.path));
                 } catch {
                   previews.push(`[Document "${f.name || 'file'}" at ${f.path}]`);
                 }

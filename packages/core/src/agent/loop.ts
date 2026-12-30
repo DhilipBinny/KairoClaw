@@ -272,6 +272,12 @@ async function runSessionStartHooksStage(
 
 // ─── Stage: Save images to disk ──────────────────────────────
 
+/** File extensions for uploaded images, by MIME type; anything else is saved as .jpg. */
+const UPLOAD_IMAGE_EXTENSIONS: Record<string, string> = {
+  'image/png': 'png', 'image/jpeg': 'jpg', 'image/webp': 'webp', 'image/gif': 'gif',
+};
+const DEFAULT_UPLOAD_IMAGE_EXTENSION = 'jpg';
+
 async function saveImagesToDisk(
   inbound: InboundMessage,
   config: GatewayConfig,
@@ -284,7 +290,7 @@ async function saveImagesToDisk(
   fs.mkdirSync(mediaDir, { recursive: true });
   const fileNames: string[] = [];
   for (const img of inbound.images) {
-    const ext = img.mimeType?.split('/')[1]?.replace('jpeg', 'jpg') || 'jpg';
+    const ext = UPLOAD_IMAGE_EXTENSIONS[img.mimeType ?? ''] ?? DEFAULT_UPLOAD_IMAGE_EXTENSION;
     const filename = `${Date.now()}-${Math.random().toString(36).slice(2, 6)}.${ext}`;
     try {
       fs.writeFileSync(path.join(mediaDir, filename), Buffer.from(img.data, 'base64'));
@@ -294,14 +300,86 @@ async function saveImagesToDisk(
   return { fileNames, relDir };
 }
 
-/** Tell the model where the user's attached images were saved, so tools (e.g. image editing) can open them. */
-function attachedImagesNote(saved: { fileNames: string[]; relDir: string }): string {
+/**
+ * Tell the model where the user's attached images were saved, so tools (e.g.
+ * image editing) can open them. Only when the caller's file scope can read
+ * that folder: in group chats the scope is the group, not the sender.
+ */
+function attachedImagesNote(saved: { fileNames: string[]; relDir: string }, context: AgentContext): string {
   if (saved.fileNames.length === 0) return '';
+  const readable = context.user?.role === 'admin' || saved.relDir === path.join('scopes', context.scopeKey ?? '', 'media');
+  if (!readable) return '';
   const paths = saved.fileNames.map(name => path.join(saved.relDir, name)).join(', ');
   return `\n\n[Attached images saved at: ${paths}]`;
 }
 
 // ─── Stage: Execute a single tool call ───────────────────────
+
+/**
+ * Move a tool result's `_media` attachments into the run (for delivery with
+ * the reply) after checking each file exists inside the state directory.
+ * Removes `_media` from the result so paths are not shown to the model.
+ */
+function collectToolMedia(result: unknown, toolName: string, s: RunState, context: AgentContext, callbacks: AgentRoundCallbacks): void {
+  if (result && typeof result === 'object' && !Array.isArray(result)) {
+    const resultObj = result as Record<string, unknown>;
+    const mediaArr = resultObj._media;
+    if (Array.isArray(mediaArr)) {
+      for (const item of mediaArr) {
+        if (!item || typeof item !== 'object') continue;
+        const m = item as Record<string, unknown>;
+        if (typeof m.filePath !== 'string' || typeof m.fileName !== 'string' ||
+            typeof m.mimeType !== 'string' || typeof m.type !== 'string') continue;
+        if (!fs.existsSync(m.filePath)) {
+          s.reqLog.warn({ filePath: m.filePath, tool: toolName }, 'Media attachment file not found — skipping');
+          continue;
+        }
+        const stateDir = context.config._stateDir || process.env.AGW_STATE_DIR || '';
+        const resolvedMedia = path.resolve(m.filePath);
+        if (stateDir && !resolvedMedia.startsWith(path.resolve(stateDir))) {
+          s.reqLog.warn({ filePath: m.filePath, stateDir, tool: toolName }, 'Media attachment outside stateDir — skipping');
+          continue;
+        }
+        const attachment = item as MediaAttachment;
+        s.collectedMedia.push(attachment);
+        if (callbacks.onMedia) {
+          try { callbacks.onMedia(attachment); } catch { /* ignore */ }
+        }
+      }
+      delete resultObj._media;
+    }
+  }
+
+}
+
+/** Why an outbound tool call must not run, or null. Shared by the agent loop and the SDK bridge. */
+function egressBlockMessage(toolName: string, args: unknown): string | null {
+  if (!isNetworkEgressTool(toolName) || !containsSecrets(JSON.stringify(args ?? {}))) return null;
+  return `<tool_result name="${sanitizeToolName(toolName)}">\n[BLOCKED: this call was not executed because its arguments contained what looks like a secret or credential. Secrets must never be placed in outbound request arguments — the gateway injects any required credentials automatically. Remove the secret and try again.]\n</tool_result>`;
+}
+
+/**
+ * Tool executor handed to SDK/CLI providers that run their own tool loop. It
+ * applies the same outbound secret check and media collection as the agent loop.
+ */
+function createSdkToolExecutor(s: RunState, context: AgentContext, callbacks: AgentRoundCallbacks) {
+  if (!context.executeTool) return undefined;
+  const execute = context.executeTool;
+  return async (name: string, args: Record<string, unknown>): Promise<string> => {
+    const blocked = egressBlockMessage(name, args);
+    if (blocked) {
+      s.reqLog.error({ tool: name, category: 'security' }, 'Blocked egress tool call: arguments contain a secret');
+      return blocked;
+    }
+    try {
+      const result = await execute(name, args, { session: context.session, user: context.user, scopeKey: context.scopeKey } as any);
+      collectToolMedia(result, name, s, context, callbacks);
+      return typeof result === 'string' ? result : JSON.stringify(result);
+    } catch (e) {
+      return JSON.stringify({ error: `Tool execution failed: ${e instanceof Error ? e.message : String(e)}` });
+    }
+  };
+}
 
 async function executeSingleTool(
   p: ParsedToolCall,
@@ -314,12 +392,10 @@ async function executeSingleTool(
   // Egress guard (#195): never send recognized secrets to a network destination.
   // These tools authenticate via the secrets store, so a credential in their
   // call arguments is the signature of exfiltration — block before executing.
-  if (isNetworkEgressTool(p.toolName) && containsSecrets(JSON.stringify(p.toolArgs ?? {}))) {
+  const blocked = egressBlockMessage(p.toolName, p.toolArgs);
+  if (blocked) {
     s.reqLog.error({ tool: p.toolName, category: 'security' }, 'Blocked egress tool call: arguments contain a secret');
-    return {
-      toolCallId: p.tc.id,
-      content: `<tool_result name="${sanitizeToolName(p.toolName)}">\n[BLOCKED: this call was not executed because its arguments contained what looks like a secret or credential. Secrets must never be placed in outbound request arguments — the gateway injects any required credentials automatically. Remove the secret and try again.]\n</tool_result>`,
-    };
+    return { toolCallId: p.tc.id, content: blocked };
   }
 
   if (callbacks.onToolStart) {
@@ -369,35 +445,7 @@ async function executeSingleTool(
     }
   }
 
-  // Collect _media attachments
-  if (result && typeof result === 'object' && !Array.isArray(result)) {
-    const resultObj = result as Record<string, unknown>;
-    const mediaArr = resultObj._media;
-    if (Array.isArray(mediaArr)) {
-      for (const item of mediaArr) {
-        if (!item || typeof item !== 'object') continue;
-        const m = item as Record<string, unknown>;
-        if (typeof m.filePath !== 'string' || typeof m.fileName !== 'string' ||
-            typeof m.mimeType !== 'string' || typeof m.type !== 'string') continue;
-        if (!fs.existsSync(m.filePath)) {
-          s.reqLog.warn({ filePath: m.filePath, tool: p.toolName }, 'Media attachment file not found — skipping');
-          continue;
-        }
-        const stateDir = context.config._stateDir || process.env.AGW_STATE_DIR || '';
-        const resolvedMedia = path.resolve(m.filePath);
-        if (stateDir && !resolvedMedia.startsWith(path.resolve(stateDir))) {
-          s.reqLog.warn({ filePath: m.filePath, stateDir, tool: p.toolName }, 'Media attachment outside stateDir — skipping');
-          continue;
-        }
-        const attachment = item as MediaAttachment;
-        s.collectedMedia.push(attachment);
-        if (callbacks.onMedia) {
-          try { callbacks.onMedia(attachment); } catch { /* ignore */ }
-        }
-      }
-      delete resultObj._media;
-    }
-  }
+  collectToolMedia(result, p.toolName, s, context, callbacks);
 
   const resultStr = renderToolResultForLLM(result);
   const safePreview = filterOutput(resultStr.slice(0, 500));
@@ -731,18 +779,6 @@ export async function runAgent(
   const model = routing.model;
   let inbound = routing.inbound;
 
-  // SDK/CLI tool executor bridge
-  const sdkToolExecutor = context.executeTool
-    ? async (name: string, args: Record<string, unknown>): Promise<string> => {
-        try {
-          const result = await context.executeTool!(name, args, { session, user: context.user, scopeKey: context.scopeKey } as any);
-          return typeof result === 'string' ? result : JSON.stringify(result);
-        } catch (e) {
-          return JSON.stringify({ error: `Tool execution failed: ${e instanceof Error ? e.message : String(e)}` });
-        }
-      }
-    : undefined;
-
   const reqLog = log.child({ requestId, sessionId: session.id, channel: inbound.channel, model, ephemeral });
   const sessionRepo = !ephemeral ? new SessionRepository(db) : null;
   const messageRepo = !ephemeral ? new MessageRepository(db) : null;
@@ -791,7 +827,7 @@ export async function runAgent(
   // ── Save images + persist user message ──────────────────
   const savedImages = await saveImagesToDisk(inbound, config, context.user?.id || 'anonymous');
   const savedImagePaths = savedImages.fileNames;
-  const imagesNote = attachedImagesNote(savedImages);
+  const imagesNote = attachedImagesNote(savedImages, context);
   const userText = inbound.text + imagesNote;
   const userContent = buildUserContent(userText, inbound.images, caps.supportsVision, sniffBase64Mime);
   const messages = normalizeMessages(history, userContent);
@@ -831,9 +867,10 @@ export async function runAgent(
     totalContentSize: initialContentSize,
     reactiveCompactFailures: 0, round: 0, aborted: false, usedUntrustedContent: false, injectionDetected: false,
     hasContextSummary, userContent, thinkingConfig,
-    sdkToolExecutor, reqLog,
+    sdkToolExecutor: undefined, reqLog,
     sessionRepo, messageRepo, usageRepo, toolCallRepo,
   };
+  s.sdkToolExecutor = createSdkToolExecutor(s, context, callbacks);
 
   // Kill in-turn sub-agents the instant the parent turn is cancelled — even
   // while the loop is parked inside `await drainSubAgents`/`waitForAll`, which
