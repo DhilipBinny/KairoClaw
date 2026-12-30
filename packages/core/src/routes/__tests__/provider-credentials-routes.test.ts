@@ -270,6 +270,21 @@ describe('provider credential removal', () => {
     expect(res.statusCode).toBe(409);
   });
 
+  it('removes the Ollama address from the store and config.json', async () => {
+    saved.set('providers.ollama.baseUrl', 'http://192.168.1.20:11434');
+    fs.writeFileSync(path.join(stateDir, 'config.json'), JSON.stringify({ providers: { ollama: { baseUrl: 'http://203.0.113.5:11434', defaultModel: 'llama3' } } }));
+    await send('DELETE', removeUrl('ollama'));
+    const file = JSON.parse(fs.readFileSync(path.join(stateDir, 'config.json'), 'utf8'));
+    expect([saved.get('providers.ollama.baseUrl'), file.providers.ollama]).toEqual([undefined, { defaultModel: 'llama3' }]);
+  });
+
+  it('shows Ollama as not configured after its address is removed', async () => {
+    (config.providers as Record<string, object>).ollama = { baseUrl: 'http://203.0.113.5:11434' };
+    await send('DELETE', removeUrl('ollama'));
+    const status = (await send('GET', '/api/v1/admin/providers/status')).json();
+    expect(status.ollama.configured).toBe(false);
+  });
+
   it('refuses providers without a removable key', async () => {
     const res = await send('DELETE', removeUrl('kairo-premium'));
     expect(res.statusCode).toBe(400);
