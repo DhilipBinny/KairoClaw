@@ -1,7 +1,5 @@
 import crypto from 'node:crypto';
 import type { DatabaseAdapter } from '../index.js';
-import { providerSuffixPattern } from './usage.js';
-import { IMAGE_USAGE_PROVIDER_SUFFIX } from '../../constants.js';
 
 export interface UserRow {
   id: string;
@@ -124,14 +122,15 @@ export class UserRepository {
 
   async hardDelete(id: string, tenantId: string): Promise<void> {
     await this.db.transaction(async () => {
-      // Cascade: delete sender_links, usage_records, then sessions (messages cascade from sessions), then user
+      // Delete sender_links and cron jobs, unlink usage, tool calls and sessions, then delete the user
       await this.db.run('DELETE FROM sender_links WHERE user_id = ? AND tenant_id = ?', [id, tenantId]);
-      // Image spend is kept (without the user) so deleting an account does not hand back monthly budget.
-      await this.db.run(
-        "UPDATE usage_records SET user_id = NULL WHERE user_id = ? AND tenant_id = ? AND provider LIKE ? ESCAPE '\\'",
-        [id, tenantId, providerSuffixPattern(IMAGE_USAGE_PROVIDER_SUFFIX)],
-      );
-      await this.db.run('DELETE FROM usage_records WHERE user_id = ? AND tenant_id = ?', [id, tenantId]);
+      // Spending is kept (without the user) so it still counts in workspace totals
+      // and deleting an account does not hand back budget.
+      await this.db.run('UPDATE usage_records SET user_id = NULL WHERE user_id = ? AND tenant_id = ?', [id, tenantId]);
+      await this.db.run('UPDATE tool_calls SET user_id = NULL WHERE user_id = ?', [id]);
+      // The user's own cron jobs go with them: with the owner unset they would
+      // otherwise run as system jobs with admin rights.
+      await this.db.run('DELETE FROM cron_jobs WHERE user_id = ? AND tenant_id = ?', [id, tenantId]);
       // Nullify user_id on sessions (keep sessions for audit), then delete user
       await this.db.run('UPDATE sessions SET user_id = NULL WHERE user_id = ? AND tenant_id = ?', [id, tenantId]);
       await this.db.run('DELETE FROM users WHERE id = ? AND tenant_id = ?', [id, tenantId]);
