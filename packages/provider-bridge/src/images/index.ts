@@ -31,8 +31,9 @@ export function createImageProvider(providerId: ImageProviderId, credentials: Im
   }
 }
 
-export { OpenAIImageProvider } from './openai.js';
-export { estimateImageCostUsd, recordedImageCostUsd } from './pricing.js';
+export { OpenAIImageProvider, isAllowedImageBaseUrl } from './openai.js';
+export { estimateImageCostUsd, recordedImageCostUsd, type ImageCostInput } from './pricing.js';
 export { sniffImageMime, IMAGE_EXTENSION } from './mime.js';
+export { isOpenAIImageModelId } from './models.js';
 export { OPENAI_IMAGE_MODEL_PREFIX, IMAGE_MAX_INPUT_BYTES, IMAGE_MAX_PROMPT_CHARS, IMAGE_REQUEST_TIMEOUT_MS } from './constants.js';
 export * from './types.js';

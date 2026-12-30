@@ -25,6 +25,11 @@ export interface UsageSummary {
 
 const MS_PER_DAY = 86_400_000;
 
+/** LIKE pattern (used with ESCAPE '\\') matching providers that end with the given suffix, e.g. `:image`. */
+export function providerSuffixPattern(suffix: string): string {
+  return `%${suffix.replace(/[\\%_]/g, '\\$&')}`;
+}
+
 export class UsageRepository {
   constructor(private db: DatabaseAdapter) {}
 
@@ -37,8 +42,10 @@ export class UsageRepository {
     inputTokens: number;
     outputTokens: number;
     costUsd?: number;
+    /** ISO timestamp the cost belongs to; defaults to now. */
+    createdAt?: string;
   }): Promise<void> {
-    const now = new Date().toISOString();
+    const now = usage.createdAt ?? new Date().toISOString();
 
     await this.db.run(
       `INSERT INTO usage_records (tenant_id, user_id, session_id, model, provider, input_tokens, output_tokens, cost_usd, created_at)
@@ -67,7 +74,7 @@ export class UsageRepository {
     sinceIso: string,
     userId?: string,
   ): Promise<{ cost: number; count: number }> {
-    const pattern = `%${providerSuffix.replace(/[\\%_]/g, '\\$&')}`;
+    const pattern = providerSuffixPattern(providerSuffix);
     const userClause = userId ? ' AND user_id = ?' : '';
     const params: unknown[] = [tenantId, sinceIso, pattern];
     if (userId) params.push(userId);

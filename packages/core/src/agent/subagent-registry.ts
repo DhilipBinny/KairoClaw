@@ -125,6 +125,14 @@ export class SubAgentRegistry {
     return false;
   }
 
+  /** True while a child is running or has finished without its result being handed to the parent yet. */
+  hasUndelivered(): boolean {
+    for (const entry of this.children.values()) {
+      if (entry.status === 'running' || !entry.resultInjected) return true;
+    }
+    return false;
+  }
+
   /** Wait for all running children to complete (max 5 minutes per child). */
   async waitForAll(): Promise<Map<string, SubAgentEntry>> {
     const pending = [...this.children.values()].filter(e => e.status === 'running');

@@ -1,4 +1,4 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import os from 'node:os';
 import { runAgent, type AgentContext } from '../loop.js';
 import type { InboundMessage, GatewayConfig, ProviderResponse, Message } from '@agw/types';
@@ -193,6 +193,15 @@ describe('indirect prompt-injection defenses (#182)', () => {
       }));
       expect(executed, `${tc.name} should be blocked`).toBe(false);
     }
+  });
+
+  it('blocks image_generate when its prompt carries a secret, since the prompt goes to an external provider', async () => {
+    const secretPrompt = `poster with text ${'ghp_'}${'0123456789abcdef'.repeat(2)}0123`;
+    const imageCall = { text: '', usage: { inputTokens: 1, outputTokens: 1 }, toolCalls: [{ id: 'img', type: 'function', function: { name: 'image_generate', arguments: JSON.stringify({ prompt: secretPrompt }) } }] } as unknown as ProviderResponse;
+    const done = { text: 'done', usage: { inputTokens: 1, outputTokens: 1 } } as unknown as ProviderResponse;
+    const executeTool = vi.fn(async () => 'generated');
+    await runAgent(inbound, {}, baseContext({ callLLM: vi.fn().mockResolvedValueOnce(imageCall).mockResolvedValue(done), executeTool }));
+    expect(executeTool).not.toHaveBeenCalled();
   });
 
   it('allows an egress call with no secret in its arguments', async () => {

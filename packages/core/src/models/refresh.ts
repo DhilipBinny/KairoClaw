@@ -9,7 +9,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { GatewayConfig, ModelCapabilities } from '@agw/types';
 import type { SecretsStore } from '../secrets/store.js';
-import { parseAnthropicModels, parseOllamaModel, mergeCapabilities, OPENAI_IMAGE_MODEL_PREFIX } from '@agw/provider-bridge';
+import { parseAnthropicModels, parseOllamaModel, mergeCapabilities, isOpenAIImageModelId } from '@agw/provider-bridge';
 import { createModuleLogger } from '../observability/logger.js';
 import { ANTHROPIC_API_VERSION } from '../constants.js';
 
@@ -159,11 +159,11 @@ async function doRefresh(
       if (resp.ok) {
         const data = await resp.json() as { data?: Array<{ id: string }> };
         const chatModels = (data.data || [])
-          .filter(m =>
+          .filter(m => !isOpenAIImageModelId(m.id) && (
             isCustomOpenai ||
-            (m.id.startsWith('gpt-') && !m.id.startsWith(OPENAI_IMAGE_MODEL_PREFIX)) || m.id.startsWith('o1') ||
-            m.id.startsWith('o3') || m.id.startsWith('o4'),
-          );
+            m.id.startsWith('gpt-') || m.id.startsWith('o1') ||
+            m.id.startsWith('o3') || m.id.startsWith('o4')
+          ));
         for (const m of chatModels) {
           if (!allFetched[m.id]) {
             allFetched[m.id] = {

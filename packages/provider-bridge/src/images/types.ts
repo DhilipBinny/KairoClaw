@@ -91,6 +91,12 @@ export class ImageProviderError extends Error {
     message: string,
     /** HTTP status from the provider, when there was one. For logs only. */
     readonly status?: number,
+    /**
+     * True when the request reached the provider and may have been completed and
+     * billed even though no usable image came back (timeout, dropped connection,
+     * unreadable response). The caller should count the cost and not retry blindly.
+     */
+    readonly maybeBilled = false,
   ) {
     super(message);
     this.name = 'ImageProviderError';

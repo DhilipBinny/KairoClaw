@@ -8,7 +8,7 @@ import path from 'node:path';
 import type { FastifyPluginAsync } from 'fastify';
 import { requireRole } from '../auth/middleware.js';
 import { getConfig, atomicWriteJson } from './utils.js';
-import { getModelCapabilities } from '@agw/provider-bridge';
+import { getModelCapabilities, isOpenAIImageModelId } from '@agw/provider-bridge';
 import type { ProviderRegistry } from '../providers/registry.js';
 import type { SecretsStore } from '../secrets/store.js';
 import { resolveMasterKey, readEncryptedStore, decryptStore, encryptStore, writeEncryptedStore } from '../secrets/crypto.js';
@@ -337,6 +337,7 @@ export const registerSystemRoutes: FastifyPluginAsync<{ providerRegistry?: Provi
           .filter((m) => {
             if (seen.has(m.id)) return false;
             seen.add(m.id);
+            if (isOpenAIImageModelId(m.id)) return false;
             return isCustomEndpoint ||
               m.id.includes('gpt') ||
               m.id.includes('o1') ||
