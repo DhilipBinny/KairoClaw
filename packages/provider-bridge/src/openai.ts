@@ -116,6 +116,7 @@ export class OpenAIProvider implements ProviderInterface {
       const toolCalls: ToolCall[] = [];
       let inputTokens = 0;
       let outputTokens = 0;
+      let cacheReadTokens = 0;
       let thinkingText = '';
 
       for await (const chunk of stream) {
@@ -125,6 +126,8 @@ export class OpenAIProvider implements ProviderInterface {
         if (chunk.usage) {
           inputTokens = chunk.usage.prompt_tokens || 0;
           outputTokens = chunk.usage.completion_tokens || 0;
+          // Cached prompt tokens are already counted inside prompt_tokens.
+          cacheReadTokens = chunk.usage.prompt_tokens_details?.cached_tokens || 0;
         }
         const delta = chunk.choices?.[0]?.delta;
         if (!delta) continue;
@@ -164,7 +167,7 @@ export class OpenAIProvider implements ProviderInterface {
       return {
         text: text || null,
         toolCalls: toolCalls.length > 0 ? toolCalls : null,
-        usage: { inputTokens, outputTokens },
+        usage: { inputTokens, outputTokens, cacheReadTokens },
         thinkingText: thinkingText || null,
         ...(parsedOutput !== undefined ? { parsedOutput } : {}),
       };

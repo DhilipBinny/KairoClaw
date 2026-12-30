@@ -354,6 +354,7 @@ export async function extractSessionMemory(opts: {
       : existingMemory;
 
   const response = await callLLM({
+    purpose: 'memory',
     messages: [{
       role: 'user',
       content: `## Current Session Memory

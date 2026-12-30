@@ -9,7 +9,8 @@ export {
 export type { ProviderOptions } from './types.js';
 export type { ProviderInterface, ProviderResponse, ChatArgs } from './types.js';
 export {
-  MODEL_DEFAULTS, getModelCapabilities, estimateCost, stripProviderPrefix,
+  MODEL_DEFAULTS, getModelCapabilities, estimateCost, estimateUsageCost, normalizeTokenUsage, stripProviderPrefix,
   parseAnthropicModels, parseOllamaModel, mergeCapabilities,
 } from './models.js';
 export * from './images/index.js';
+export { validTokenRates, inheritCacheRates } from './pricing.js';

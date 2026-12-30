@@ -24,6 +24,7 @@ import { UsageRepository } from '../../db/repositories/usage.js';
 import type { DatabaseAdapter } from '../../db/index.js';
 import { resolveImageProvider, type ResolvedImageProvider, type SecretsReader } from '../../image-generation/provider.js';
 import { ImageSpendGuard, IMAGE_USAGE_PROVIDER_SUFFIX, type SpendReservation } from '../../image-generation/spend-guard.js';
+import type { UsageOutcome } from '../../constants.js';
 import { loadImageInput, totalInputBytes, ImageInputError } from '../../image-generation/inputs.js';
 import { imageGenerationLimits } from '../../image-generation/limits.js';
 import { createModuleLogger } from '../../observability/logger.js';
@@ -237,13 +238,14 @@ async function execute(args: Record<string, unknown>, ctx: Ctx): Promise<Record<
 }
 
 /** Write the cost and drop the reservation together; a failed write keeps the reservation counted. */
-async function settle(state: RunState, model: string, usage: ImageUsage, costUsd: number): Promise<void> {
+async function settle(state: RunState, model: string, usage: ImageUsage, costUsd: number, outcome: UsageOutcome = 'success'): Promise<void> {
   const recorded = await spendGuard.settle(state.reservation, () => state.usage.record({
     tenantId: state.reservation.tenantId,
-    // No session_id: deleting a conversation removes its usage rows, which would reset the spend limits.
     userId: state.accountId,
     model,
     provider: `${state.resolved.ref.providerId}${IMAGE_USAGE_PROVIDER_SUFFIX}`,
+    operation: 'image',
+    outcome,
     inputTokens: usage.inputTokens,
     outputTokens: usage.outputTokens,
     costUsd,
@@ -260,7 +262,7 @@ async function handleFailure(e: unknown, state: RunState): Promise<Record<string
   log.warn({ code: providerError?.code, status: providerError?.status, maybeBilled, model: state.resolved.ref.model,
     err: providerError ? undefined : (e as Error)?.message }, 'Image generation failed');
   if (maybeBilled) {
-    await settle(state, state.resolved.ref.model, { inputTokens: 0, outputTokens: 0 }, state.reservation.estimateUsd);
+    await settle(state, state.resolved.ref.model, { inputTokens: 0, outputTokens: 0 }, state.reservation.estimateUsd, 'uncertain');
   } else {
     spendGuard.release(state.reservation);
   }
