@@ -21,6 +21,7 @@ const NEW_KEY = 'test-official-openai-key';
 
 let app: FastifyInstance;
 let adminKey: string;
+let userKey: string;
 const saved = new Map<string, string>();
 /** Same semantics as the real store: an empty value deletes the entry. */
 function store(ns: string, key: string, value: string) {
@@ -56,6 +57,8 @@ function createDb() {
   sqlite.prepare(`INSERT INTO tenants (id, name, slug) VALUES ('t1','Test','test')`).run();
   adminKey = 'agw_sk_admin_' + crypto.randomUUID();
   sqlite.prepare(`INSERT INTO users (id, tenant_id, name, role, api_key_hash, active, elevated) VALUES (?, 't1','A','admin',?,1,0)`).run(crypto.randomUUID(), hashApiKey(adminKey));
+  userKey = 'agw_sk_user_' + crypto.randomUUID();
+  sqlite.prepare(`INSERT INTO users (id, tenant_id, name, role, api_key_hash, active, elevated) VALUES (?, 't1','U','user',?,1,0)`).run(crypto.randomUUID(), hashApiKey(userKey));
   return {
     async run(sql: string, p?: unknown[]) { return sqlite.prepare(sql).run(...(p || [])); },
     async get<T>(sql: string, p?: unknown[]) { return sqlite.prepare(sql).get(...(p || [])) as T; },
@@ -243,10 +246,70 @@ describe('provider credential removal', () => {
     expect([saved.get('providers.openai.apiKey'), saved.get('providers.openai.baseUrl')]).toEqual([undefined, undefined]);
   });
 
-  it('removes the address from config.json so it does not return on restart', async () => {
+  it('blanks the key and address in config.json so defaults cannot refill them on restart', async () => {
     await send('DELETE', removeUrl('openai'));
     const file = JSON.parse(fs.readFileSync(path.join(stateDir, 'config.json'), 'utf8'));
-    expect(file.providers.openai).toEqual({});
+    expect(file.providers.openai).toEqual({ apiKey: '', baseUrl: '' });
+  });
+
+  it('changes nothing and reports an error when config.json cannot be updated', async () => {
+    fs.writeFileSync(path.join(stateDir, 'config.json'), '{ not json');
+    const res = await send('DELETE', removeUrl('openai'));
+    expect([res.statusCode, saved.get('providers.openai.apiKey')]).toEqual([500, OLD_KEY]);
+  });
+
+  it('refuses while the fallback chain uses the provider', async () => {
+    const before = config.model;
+    config.model = { ...before, fallbackChain: ['openai/gpt-5'] } as typeof before;
+    const res = await send('DELETE', removeUrl('openai'));
+    config.model = before;
+    expect(res.statusCode).toBe(409);
+  });
+
+  it('refuses while model routing uses the provider', async () => {
+    const before = config.agent;
+    config.agent = { ...before, routing: { forceModel: 'openai/gpt-5' } } as typeof before;
+    const res = await send('DELETE', removeUrl('openai'));
+    config.agent = before;
+    expect(res.statusCode).toBe(409);
+  });
+
+  it('cannot clear a saved key through the save endpoint', async () => {
+    const res = await send('PATCH', '/api/v1/admin/providers/openai/credentials', { apiKey: '' });
+    expect([res.statusCode, saved.get('providers.openai.apiKey')]).toEqual([400, OLD_KEY]);
+  });
+
+  it('cannot clear the Ollama address through the save endpoint', async () => {
+    saved.set('providers.ollama.baseUrl', 'http://192.168.1.20:11434');
+    const res = await send('PATCH', '/api/v1/admin/providers/ollama/credentials', { baseUrl: '' });
+    expect([res.statusCode, saved.get('providers.ollama.baseUrl')]).toEqual([400, 'http://192.168.1.20:11434']);
+  });
+
+  it('refuses while the default model is the bare provider name', async () => {
+    const before = config.model;
+    config.model = { ...before, primary: 'openai' } as typeof before;
+    const res = await send('DELETE', removeUrl('openai'));
+    config.model = before;
+    expect(res.statusCode).toBe(409);
+  });
+
+  it('updates the config file the server was loaded from', async () => {
+    const customPath = path.join(stateDir, 'custom-config.json');
+    fs.writeFileSync(customPath, JSON.stringify({ providers: { openai: { apiKey: '${OPENAI_API_KEY}' } } }));
+    (config as { _configPath?: string })._configPath = customPath;
+    await send('DELETE', removeUrl('openai'));
+    delete (config as { _configPath?: string })._configPath;
+    expect(JSON.parse(fs.readFileSync(customPath, 'utf8')).providers.openai).toEqual({ apiKey: '', baseUrl: '' });
+  });
+
+  it('rejects removal by a signed-in non-admin user', async () => {
+    const res = await app.inject({ method: 'DELETE', url: removeUrl('openai'), headers: { authorization: `Bearer ${userKey}` } });
+    expect([res.statusCode, saved.get('providers.openai.apiKey')]).toEqual([403, OLD_KEY]);
+  });
+
+  it('rejects removal without an admin key', async () => {
+    const res = await app.inject({ method: 'DELETE', url: removeUrl('openai') });
+    expect([res.statusCode === 401 || res.statusCode === 403, saved.get('providers.openai.apiKey')]).toEqual([true, OLD_KEY]);
   });
 
   it('shows the provider as not configured afterwards', async () => {
@@ -275,7 +338,7 @@ describe('provider credential removal', () => {
     fs.writeFileSync(path.join(stateDir, 'config.json'), JSON.stringify({ providers: { ollama: { baseUrl: 'http://203.0.113.5:11434', defaultModel: 'llama3' } } }));
     await send('DELETE', removeUrl('ollama'));
     const file = JSON.parse(fs.readFileSync(path.join(stateDir, 'config.json'), 'utf8'));
-    expect([saved.get('providers.ollama.baseUrl'), file.providers.ollama]).toEqual([undefined, { defaultModel: 'llama3' }]);
+    expect([saved.get('providers.ollama.baseUrl'), file.providers.ollama]).toEqual([undefined, { baseUrl: '', defaultModel: 'llama3' }]);
   });
 
   it('shows Ollama as not configured after its address is removed', async () => {

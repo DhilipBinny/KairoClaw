@@ -578,4 +578,6 @@ export interface GatewayConfig {
 
   /** Internal: resolved path to the state directory (~/.agw). Set at runtime. */
   _stateDir?: string;
+  /** Internal: path of the config file this config was loaded from. */
+  _configPath?: string;
 }

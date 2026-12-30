@@ -3,6 +3,7 @@
  */
 
 import fs from 'node:fs';
+import path from 'node:path';
 import type { FastifyRequest, FastifyReply } from 'fastify';
 import type { DatabaseAdapter } from '../db/index.js';
 import type { GatewayConfig } from '@agw/types';
@@ -76,4 +77,13 @@ export function atomicWriteJson(filePath: string, data: unknown): void {
   const tmp = filePath + '.tmp';
   fs.writeFileSync(tmp, JSON.stringify(data, null, 2), { mode: 0o600 });
   fs.renameSync(tmp, filePath);
+}
+
+/**
+ * Path of the config file the server loaded (recorded by the loader, so it
+ * honours AGW_CONFIG); falls back to config.json in the state directory.
+ */
+export function configFilePath(config: Pick<GatewayConfig, '_configPath' | '_stateDir'>): string | undefined {
+  if (config._configPath) return config._configPath;
+  return config._stateDir ? path.join(config._stateDir, 'config.json') : undefined;
 }

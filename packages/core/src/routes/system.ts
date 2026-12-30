@@ -9,7 +9,7 @@ import type { FastifyPluginAsync } from 'fastify';
 import type { GatewayConfig } from '@agw/types';
 import { requireRole } from '../auth/middleware.js';
 import { createModuleLogger } from '../observability/logger.js';
-import { getConfig, atomicWriteJson } from './utils.js';
+import { getConfig, atomicWriteJson, configFilePath } from './utils.js';
 import { getModelCapabilities, isOpenAIImageModelId } from '@agw/provider-bridge';
 import type { ProviderRegistry } from '../providers/registry.js';
 import type { SecretsStore } from '../secrets/store.js';
@@ -58,33 +58,46 @@ function isRemovableProvider(id: string): id is RemovableProvider {
   return (REMOVABLE_PROVIDERS as readonly string[]).includes(id);
 }
 
-const MODEL_ROLE_LABELS = { primary: 'default', fallback: 'fallback', image: 'image' } as const;
+const MODEL_ROLE_LABELS = {
+  primary: 'default', fallback: 'fallback', image: 'image', routing: 'routing', extraction: 'memory extraction',
+} as const;
 
-/** Model roles (default, fallback, image) whose model ref points at this provider. */
+/** Model roles whose model ref points at this provider (removing it would break them). */
 function modelRolesUsing(id: RemovableProvider, config: GatewayConfig): string[] {
   const model = config.model ?? {};
-  const uses = (ref: string | undefined) => !!ref && ref.startsWith(`${id}/`);
+  const routing = config.agent?.routing;
+  // A bare provider name (no `/model`) means that provider's default model.
+  const uses = (ref: string | undefined) => !!ref && (ref === id || ref.startsWith(`${id}/`));
   const roles: string[] = [];
   if (uses(model.primary)) roles.push(MODEL_ROLE_LABELS.primary);
   if (uses(model.fallback) || (model.fallbackChain ?? []).some(uses)) roles.push(MODEL_ROLE_LABELS.fallback);
   if (uses(model.image)) roles.push(MODEL_ROLE_LABELS.image);
+  if (routing && [routing.forceModel, routing.fastModel, routing.powerfulModel].some(uses)) roles.push(MODEL_ROLE_LABELS.routing);
+  if (uses(config.agent?.sessionMemory?.extractionModel)) roles.push(MODEL_ROLE_LABELS.extraction);
   return roles;
 }
 
-/** Drop a provider's key and address from config.json so they do not return on restart. */
-function removeProviderCredentialsFromFile(stateDir: string | undefined, id: RemovableProvider): void {
-  if (!stateDir) return;
-  const configPath = path.join(stateDir, 'config.json');
+/**
+ * Blank a provider's key and address in config.json so they stay removed after
+ * a restart. Blank rather than delete: a missing field is refilled from the
+ * built-in defaults, which point at environment variables such as OPENAI_API_KEY.
+ * Returns false when the file could not be updated.
+ */
+function removeProviderCredentialsFromFile(config: GatewayConfig, id: RemovableProvider): boolean {
+  const configPath = configFilePath(config);
+  if (!configPath) return true;
   try {
-    if (!fs.existsSync(configPath)) return;
+    if (!fs.existsSync(configPath)) return true;
     const raw = JSON.parse(fs.readFileSync(configPath, 'utf8')) as { providers?: Record<string, Record<string, unknown>> };
-    const entry = raw.providers?.[id];
-    if (!entry || (!('apiKey' in entry) && !('baseUrl' in entry))) return;
-    delete entry.apiKey;
-    delete entry.baseUrl;
+    raw.providers ??= {};
+    const entry = (raw.providers[id] ??= {});
+    if (id !== 'ollama') entry.apiKey = '';
+    entry.baseUrl = '';
     atomicWriteJson(configPath, raw);
+    return true;
   } catch (e) {
     log.error({ provider: id, err: e instanceof Error ? e.message : String(e) }, 'Failed to remove provider credentials from config.json');
+    return false;
   }
 }
 
@@ -576,6 +589,13 @@ export const registerSystemRoutes: FastifyPluginAsync<{ providerRegistry?: Provi
       return reply.code(400).send({ error: 'apiKey, baseUrl and authToken must be strings' });
     }
 
+    // Clearing goes through DELETE, which checks that no model still needs the provider.
+    const clearsKey = (id === 'openai' || id === 'anthropic') && typeof body.apiKey === 'string' && body.apiKey.trim() === '';
+    const clearsOllama = id === 'ollama' && typeof body.baseUrl === 'string' && body.baseUrl.trim() === '';
+    if (clearsKey || clearsOllama) {
+      return reply.code(400).send({ error: `Use Remove ${clearsOllama ? 'address' : 'key'} to clear saved credentials` });
+    }
+
     if (id === 'openai' || id === 'anthropic') {
       const problem = credentialChangeError(id, body, savedBaseUrl(id, config, secretsStore));
       if (problem) return reply.code(400).send({ error: problem });
@@ -671,6 +691,11 @@ export const registerSystemRoutes: FastifyPluginAsync<{ providerRegistry?: Provi
       return reply.code(409).send({ error: `Choose another ${roles.join(' and ')} model first; it uses this provider.` });
     }
 
+    // The file goes first: if it cannot be updated nothing is changed, so the
+    // admin is never told a key is gone while it would return on restart.
+    if (!removeProviderCredentialsFromFile(config, id)) {
+      return reply.code(500).send({ error: 'The configuration file could not be updated; nothing was removed.' });
+    }
     const runtime = config.providers?.[id] as { apiKey?: string; baseUrl?: string } | undefined;
     if (id === 'ollama') {
       secretsStore.set('providers.ollama', 'baseUrl', '');
@@ -679,7 +704,6 @@ export const registerSystemRoutes: FastifyPluginAsync<{ providerRegistry?: Provi
       if (runtime) runtime.apiKey = '';
     }
     if (runtime) runtime.baseUrl = '';
-    removeProviderCredentialsFromFile(config._stateDir, id);
 
     if (providerRegistry) await providerRegistry.reinitProviders();
     return { success: true };
