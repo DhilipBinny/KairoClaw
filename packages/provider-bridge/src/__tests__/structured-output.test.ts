@@ -244,3 +244,27 @@ describe('parsedOutput handling', () => {
     expect(response.parsedOutput).toBeUndefined();
   });
 });
+
+describe('OpenAI adapter — token usage', () => {
+  beforeEach(() => { vi.resetModules(); });
+
+  it('reads usage from the final chunk, which has an empty choices array', async () => {
+    const stream = {
+      async *[Symbol.asyncIterator]() {
+        yield { choices: [{ delta: { content: 'Hi' } }], usage: null };
+        yield { choices: [], usage: { prompt_tokens: 1200, completion_tokens: 300 } };
+      },
+    };
+    vi.doMock('openai', () => ({
+      default: class MockOpenAI {
+        chat = { completions: { create: async () => stream } };
+      },
+    }));
+    const { OpenAIProvider } = await import('../openai.js');
+    const provider = new OpenAIProvider({ apiKey: 'test-key', defaultModel: 'gpt-4o' });
+
+    const response = await provider.chat(BASE_ARGS);
+
+    expect(response.usage).toEqual({ inputTokens: 1200, outputTokens: 300 });
+  });
+});
