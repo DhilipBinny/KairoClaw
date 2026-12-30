@@ -196,10 +196,21 @@ export async function runDoctor(): Promise<{ overall: string; checks: Array<{ na
 }
 
 // ── Admin: Provider Status ────────────────
+/** Where a provider sends requests (no credentials). */
+export interface ProviderEndpoint {
+  baseUrl: string;
+  host: string;
+  official: boolean;
+  custom: boolean;
+}
+
 export interface ProviderStatus {
+  endpoint?: ProviderEndpoint;
   hasApiKey?: boolean;
   hasAuthToken?: boolean;
   hasBaseUrl?: boolean;
+  /** Ollama only: the saved server address. */
+  baseUrl?: string;
   configured: boolean;
   available?: boolean;
   enabled?: boolean;
@@ -264,7 +275,7 @@ export async function testImageGeneration(model: string): Promise<{ ok: boolean;
   return request('/admin/image-generation/test', { method: 'POST', body: { model } });
 }
 
-export async function testProvider(data: { provider: string; apiKey?: string; authToken?: string; baseUrl?: string; useExisting?: boolean }): Promise<{ success: boolean; models?: Array<{ id: string; name: string }>; error?: string; authType?: string }> {
+export async function testProvider(data: { provider: string; apiKey?: string; authToken?: string; baseUrl?: string; useExisting?: boolean }): Promise<{ success: boolean; models?: Array<{ id: string; name: string }>; error?: string; authType?: string; endpoint?: ProviderEndpoint; keyVerified?: boolean }> {
   return request('/admin/providers/test', { method: 'POST', body: data });
 }
 

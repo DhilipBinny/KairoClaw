@@ -31,17 +31,20 @@
     }
   }
 
+  const ANTHROPIC_OFFICIAL_URL = 'https://api.anthropic.com';
+
   async function handleTestProvider() {
     providerError = '';
     providerSuccess = false;
     providerLoading = true;
     try {
-      const result = await testProvider({ provider: 'anthropic', apiKey: providerKey });
+      // First-run setup always uses the official Anthropic API, so the key is
+      // tested and saved for that address only.
+      const result = await testProvider({ provider: 'anthropic', apiKey: providerKey, baseUrl: ANTHROPIC_OFFICIAL_URL });
       if (result.success) {
-        providerSuccess = true;
+        await saveProviderCredentials('anthropic', { apiKey: providerKey, baseUrl: '' });
         providerModels = result.models || [];
-        // Save the key
-        await saveProviderCredentials('anthropic', { apiKey: providerKey });
+        providerSuccess = true;
       } else {
         providerError = result.error || 'Connection failed';
       }
