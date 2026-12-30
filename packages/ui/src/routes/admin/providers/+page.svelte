@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onMount } from 'svelte';
-  import { getConfig, testProvider, updateConfig, saveProviderCredentials, getModelInfo, saveModelCapabilities, getProviderStatus, refreshModelCapabilities, getAllModelCapabilities } from '$lib/api';
+  import { getConfig, testProvider, updateConfig, saveProviderCredentials, getModelInfo, saveModelCapabilities, getProviderStatus, refreshModelCapabilities, getAllModelCapabilities, type ProviderEndpoint } from '$lib/api';
   import type { ModelInfo, ProviderStatus } from '$lib/api';
   import Badge from '$lib/components/Badge.svelte';
   import ImageGenerationCard from '$lib/components/ImageGenerationCard.svelte';
@@ -32,7 +32,19 @@
     models?: Model[];
     error?: string;
     authType?: string;
+    endpoint?: ProviderEndpoint;
+    /** False when the endpoint lists models without a key, so the listing did not check it. */
+    keyVerified?: boolean;
   }
+
+  type EndpointMode = 'official' | 'custom';
+  const OLLAMA_DEFAULT_URL = 'http://localhost:11434';
+  /** Providers whose key can go to either the official API or a custom (compatible) address. */
+  const ENDPOINT_PROVIDERS = new Set(['openai', 'anthropic']);
+  const OFFICIAL_ENDPOINT_LABEL: Record<string, string> = {
+    openai: 'Official OpenAI (api.openai.com)',
+    anthropic: 'Official Anthropic (api.anthropic.com)',
+  };
 
   let config: Record<string, unknown> | null = $state(null);
   let loading = $state(true);
@@ -285,12 +297,6 @@
     return (model?.fallback as string) || 'Not set';
   }
 
-  function getBudgetModel(): string {
-    const agent = config?.agent as Record<string, unknown> | undefined;
-    const budget = agent?.budget as Record<string, unknown> | undefined;
-    return (budget?.downgradeModel as string) || '';
-  }
-
   function getProviderConfig(id: string): ProviderConfig | null {
     const prov = config?.providers as Record<string, ProviderConfig> | undefined;
     return prov?.[id] || null;
@@ -300,30 +306,51 @@
     return providerStatus[id]?.configured ?? false;
   }
 
+  /** A successful test proves the key only when the endpoint refuses listing without one. */
+  function testProvedKey(providerId: string): boolean {
+    const result = testResults[providerId];
+    return !!result?.success && result.keyVerified !== false;
+  }
+
   function getBadgeVariant(providerId: string): 'green' | 'yellow' | 'default' {
-    if (testResults[providerId]?.success) return 'green';
-    if (isConfigured(providerId)) return 'yellow';
+    if (testProvedKey(providerId)) return 'green';
+    if (testResults[providerId]?.success || isConfigured(providerId)) return 'yellow';
     return 'default';
   }
 
   function getBadgeLabel(providerId: string): string {
-    if (testResults[providerId]?.success) return 'Connected';
+    if (testProvedKey(providerId)) return 'Connected';
+    if (testResults[providerId]?.success) return 'Models listed';
     if (isConfigured(providerId)) return 'Configured';
     return 'Not configured';
   }
 
+  function endpointLabel(endpoint: ProviderEndpoint): string {
+    return endpoint.official ? `${endpoint.host} (official API)` : `${endpoint.host} (compatible endpoint)`;
+  }
+
+  /** Bumped whenever a provider's credentials change, so a test started before the change is discarded. */
+  const credentialVersion: Record<string, number> = {};
+
+  function invalidateTest(providerId: string) {
+    credentialVersion[providerId] = (credentialVersion[providerId] ?? 0) + 1;
+    testResults[providerId] = null;
+  }
+
   async function handleTest(providerId: string) {
+    const version = credentialVersion[providerId] ?? 0;
     testingProvider[providerId] = true;
     testResults[providerId] = null;
     saveMessage = '';
+    let result: TestResult;
     try {
-      const result = await testProvider({ provider: providerId, useExisting: true });
-      testResults[providerId] = result;
+      result = await testProvider({ provider: providerId, useExisting: true });
     } catch (e: unknown) {
-      testResults[providerId] = { success: false, error: e instanceof Error ? e.message : 'Test failed' };
+      result = { success: false, error: e instanceof Error ? e.message : 'Test failed' };
     } finally {
       testingProvider[providerId] = false;
     }
+    if ((credentialVersion[providerId] ?? 0) === version) testResults[providerId] = result;
   }
 
   async function handleSetDefault(providerId: string, modelId: string) {
@@ -368,39 +395,34 @@
     }
   }
 
-  async function handleSetBudgetModel(providerId: string, modelId: string) {
-    const fullRef = `${providerId}/${modelId}`;
-    savingModel = modelId;
-    saveMessage = '';
-    try {
-      await updateConfig('agent.budget.downgradeModel', fullRef);
-      if (config) {
-        const agent = (config.agent || {}) as Record<string, unknown>;
-        const budget = (agent.budget || {}) as Record<string, unknown>;
-        budget.downgradeModel = fullRef;
-        agent.budget = budget;
-        config.agent = agent;
-        config = { ...config };
+  function toggleCredForm(providerId: string) {
+    showCredForm[providerId] = !showCredForm[providerId];
+    // Start from the saved settings each time the form opens.
+    if (showCredForm[providerId]) {
+      if (ENDPOINT_PROVIDERS.has(providerId)) {
+        const endpoint = providerStatus[providerId]?.endpoint;
+        const compatible = !!endpoint && !endpoint.official;
+        const mode: EndpointMode = compatible ? 'custom' : 'official';
+        credForm[providerId] = { apiKey: '', baseUrl: compatible ? endpoint.baseUrl : '', endpointMode: mode };
+      } else if (providerId === 'ollama') {
+        // Start from the saved address so saving does not replace a working remote one.
+        credForm[providerId] = { baseUrl: providerStatus.ollama?.baseUrl || OLLAMA_DEFAULT_URL };
       }
-      saveMessage = `Budget model set to ${fullRef}`;
-    } catch (e: unknown) {
-      saveMessage = `Failed to save: ${e instanceof Error ? e.message : 'Unknown error'}`;
-    } finally {
-      savingModel = '';
     }
   }
 
-  function toggleCredForm(providerId: string) {
-    showCredForm[providerId] = !showCredForm[providerId];
-    if (showCredForm[providerId] && !credForm[providerId]) {
-      if (providerId === 'anthropic') {
-        credForm[providerId] = { apiKey: '', baseUrl: '' };
-      } else if (providerId === 'openai') {
-        credForm[providerId] = { apiKey: '', baseUrl: '' };
-      } else if (providerId === 'ollama') {
-        credForm[providerId] = { baseUrl: 'http://localhost:11434' };
-      }
-    }
+  /**
+   * Build the credential update. For key providers the address is always sent
+   * ('' = official API) so a key is never paired with a leftover address, and
+   * an empty key field keeps the saved key.
+   */
+  function credentialPayload(providerId: string, form: Record<string, string>): { apiKey?: string; baseUrl?: string } {
+    if (providerId === 'ollama') return { baseUrl: form.baseUrl };
+    const payload: { apiKey?: string; baseUrl?: string } = {
+      baseUrl: form.endpointMode === 'custom' ? form.baseUrl.trim() : '',
+    };
+    if (form.apiKey.trim()) payload.apiKey = form.apiKey.trim();
+    return payload;
   }
 
   async function handleSaveCredentials(providerId: string) {
@@ -408,22 +430,17 @@
     credMsg[providerId] = undefined as unknown as { text: string; ok: boolean };
     try {
       const form = credForm[providerId];
-      const creds: { apiKey?: string; authToken?: string; baseUrl?: string } = {};
-      if (providerId === 'anthropic') {
-        creds.apiKey = form.apiKey;
-        if (form.baseUrl) creds.baseUrl = form.baseUrl;
-      } else if (providerId === 'openai') {
-        creds.apiKey = form.apiKey;
-        if (form.baseUrl) creds.baseUrl = form.baseUrl;
-      } else if (providerId === 'ollama') {
-        creds.baseUrl = form.baseUrl;
+      if (form.endpointMode === 'custom' && !form.baseUrl.trim()) {
+        credMsg[providerId] = { text: 'Enter the Base URL of the compatible endpoint', ok: false };
+        return;
       }
-      await saveProviderCredentials(providerId, creds);
-      credMsg[providerId] = { text: 'Credentials saved successfully', ok: true };
-      // Reload config
-      const data = await getConfig();
+      await saveProviderCredentials(providerId, credentialPayload(providerId, form));
+      credMsg[providerId] = { text: 'Credentials saved', ok: true };
+      // Earlier test results describe the old settings.
+      invalidateTest(providerId);
+      const [data, status] = await Promise.all([getConfig(), getProviderStatus()]);
       config = data.config;
-      // Clear form
+      providerStatus = status;
       credForm[providerId] = {};
       showCredForm[providerId] = false;
     } catch (e: unknown) {
@@ -614,22 +631,16 @@
 
           {#if isConfigured(provider.id)}
             <div class="provider-details">
-              {#if provider.id === 'anthropic'}
-                <div class="detail-row">
-                  <span class="detail-label">Auth:</span>
-                  <span class="detail-value">API Key</span>
-                </div>
-              {/if}
-              {#if provider.id === 'openai'}
-                {@const opc = getProviderConfig('openai')}
+              {#if ENDPOINT_PROVIDERS.has(provider.id)}
+                {@const endpoint = providerStatus[provider.id]?.endpoint}
                 <div class="detail-row">
                   <span class="detail-label">API Key:</span>
-                  <span class="detail-value">****</span>
+                  <span class="detail-value">saved</span>
                 </div>
-                {#if opc?.baseUrl}
+                {#if endpoint}
                   <div class="detail-row">
-                    <span class="detail-label">Base URL:</span>
-                    <span class="detail-value">{opc.baseUrl}</span>
+                    <span class="detail-label">Sends to:</span>
+                    <span class="detail-value" title={endpoint.baseUrl}>{endpointLabel(endpoint)}</span>
                   </div>
                 {/if}
               {/if}
@@ -669,34 +680,34 @@
           <!-- Credential form -->
           {#if showCredForm[provider.id]}
             <div class="cred-form">
-              {#if provider.id === 'anthropic'}
+              {#if ENDPOINT_PROVIDERS.has(provider.id)}
+                {@const keyId = `${provider.id}-apikey`}
+                <fieldset class="cred-field cred-endpoint">
+                  <legend class="cred-label">Send requests to</legend>
+                  <label class="cred-radio">
+                    <input type="radio" name="{provider.id}-endpoint" value="official" bind:group={credForm[provider.id].endpointMode} />
+                    {OFFICIAL_ENDPOINT_LABEL[provider.id]}
+                  </label>
+                  <label class="cred-radio">
+                    <input type="radio" name="{provider.id}-endpoint" value="custom" bind:group={credForm[provider.id].endpointMode} />
+                    Compatible endpoint (custom Base URL)
+                  </label>
+                  {#if credForm[provider.id].endpointMode === 'custom'}
+                    <input id="{provider.id}-baseurl" type="text" class="cred-input" aria-label="Base URL" bind:value={credForm[provider.id].baseUrl} placeholder="https://example.com/v1" />
+                    {#if provider.id === 'openai'}
+                      <span class="cred-hint">For OpenAI-compatible APIs such as NVIDIA, Azure, Together AI, Fireworks or vLLM.</span>
+                    {/if}
+                  {/if}
+                </fieldset>
                 <div class="cred-field">
-                  <label class="cred-label" for="anthropic-apikey">API Key</label>
+                  <label class="cred-label" for={keyId}>API Key</label>
                   <div class="cred-input-row">
-                    <input id="anthropic-apikey" type={showPassword['anthropic-apikey'] ? 'text' : 'password'} class="cred-input" bind:value={credForm[provider.id].apiKey} placeholder="your-anthropic-api-key" />
-                    <button class="btn btn-xs" type="button" onclick={() => showPassword['anthropic-apikey'] = !showPassword['anthropic-apikey']}>
-                      {showPassword['anthropic-apikey'] ? 'Hide' : 'Show'}
-                      </button>
-                    </div>
-                  </div>
-                <div class="cred-field">
-                  <label class="cred-label" for="anthropic-baseurl">Base URL (optional)</label>
-                  <input id="anthropic-baseurl" type="text" class="cred-input" bind:value={credForm[provider.id].baseUrl} placeholder="https://api.anthropic.com" />
-                </div>
-              {:else if provider.id === 'openai'}
-                <div class="cred-field">
-                  <label class="cred-label" for="openai-apikey">API Key</label>
-                  <div class="cred-input-row">
-                    <input id="openai-apikey" type={showPassword['openai-apikey'] ? 'text' : 'password'} class="cred-input" bind:value={credForm[provider.id].apiKey} placeholder="sk-..." />
-                    <button class="btn btn-xs" type="button" onclick={() => showPassword['openai-apikey'] = !showPassword['openai-apikey']}>
-                      {showPassword['openai-apikey'] ? 'Hide' : 'Show'}
+                    <input id={keyId} type={showPassword[keyId] ? 'text' : 'password'} class="cred-input" bind:value={credForm[provider.id].apiKey} placeholder={isConfigured(provider.id) ? 'Leave empty to keep the saved key' : 'Paste the API key'} />
+                    <button class="btn btn-xs" type="button" onclick={() => showPassword[keyId] = !showPassword[keyId]}>
+                      {showPassword[keyId] ? 'Hide' : 'Show'}
                     </button>
                   </div>
-                </div>
-                <div class="cred-field">
-                  <label class="cred-label" for="openai-baseurl">Base URL (optional)</label>
-                  <input id="openai-baseurl" type="text" class="cred-input" bind:value={credForm[provider.id].baseUrl} placeholder="https://api.openai.com/v1" />
-                  <span class="cred-hint">For OpenAI-compatible APIs: NVIDIA, Azure, Together AI, Fireworks, vLLM</span>
+                  <span class="cred-hint">Changing where requests go needs the key entered again, so a saved key is never sent to a new address.</span>
                 </div>
               {:else if provider.id === 'ollama'}
                 <div class="cred-field">
@@ -728,7 +739,15 @@
             <div class="test-result-inline" class:success={result.success} class:failure={!result.success}>
               <h4 class="test-result-title">Test Result</h4>
               {#if result.success}
-                <Badge variant="green">Connected</Badge>
+                {#if result.keyVerified === false}
+                  <Badge variant="yellow">Models listed</Badge>
+                  <span class="test-detail">The key could not be confirmed: this endpoint lists models without a key, or the check could not run. It will be checked on the first real request.</span>
+                {:else}
+                  <Badge variant="green">Connected</Badge>
+                {/if}
+                {#if result.endpoint}
+                  <span class="test-detail">Sent to {endpointLabel(result.endpoint)}</span>
+                {/if}
                 {#if result.authType}
                   <span class="test-detail">Auth: {result.authType}</span>
                 {/if}
@@ -737,8 +756,8 @@
                     <h4>Available Models ({result.models.length})</h4>
                     <div class="models-select-grid">
                       {#each result.models as model}
-                        {@const isDefault = getCurrentModel().endsWith(model.id)}
-                        {@const isFallback = getFallbackModel().endsWith(model.id)}
+                        {@const isDefault = getCurrentModel() === `${provider.id}/${model.id}`}
+                        {@const isFallback = getFallbackModel() === `${provider.id}/${model.id}`}
                         <div class="model-row" class:active-model={isDefault} class:fallback-model={isFallback && !isDefault}>
                           <div class="model-row-info">
                             <code class="model-row-name">{model.name || model.id}</code>
@@ -789,18 +808,6 @@
                                 disabled={savingModel === model.id}
                               >
                                 {savingModel === model.id ? 'Saving...' : 'Set as Fallback'}
-                              </button>
-                            {/if}
-                            {#if getBudgetModel() === `${provider.id}/${model.id}`}
-                              <Badge variant="blue">Budget</Badge>
-                            {:else}
-                              <button
-                                class="btn btn-xs"
-                                aria-label="Set {model.name || model.id} as budget downgrade model"
-                                onclick={() => handleSetBudgetModel(provider.id, model.id)}
-                                disabled={savingModel === model.id}
-                              >
-                                {savingModel === model.id ? 'Saving...' : 'Set as Budget'}
                               </button>
                             {/if}
                             <button
@@ -984,6 +991,7 @@
                     savingCred = 'kairo-premium-clear';
                     try {
                       await saveProviderCredentials('kairo-premium', { authToken: '' });
+                      invalidateTest('kairo-premium');
                       credMsg['kairo-premium'] = { text: 'Credentials cleared', ok: true };
                       providerStatus = await getProviderStatus();
                     } catch (e) {
@@ -1017,6 +1025,7 @@
                       savingCred = 'kairo-premium';
                       try {
                         await saveProviderCredentials('kairo-premium', credForm['kairo-premium']);
+                        invalidateTest('kairo-premium');
                         credMsg['kairo-premium'] = { text: 'Saved', ok: true };
                         showCredForm['kairo-premium'] = false;
                         providerStatus = await getProviderStatus();
@@ -1069,13 +1078,6 @@
                               {#if !isFallback}
                                 <button class="btn btn-xs" onclick={() => handleSetFallback('kairo-premium', model.id)} disabled={savingModel === model.id}>
                                   Set Fallback
-                                </button>
-                              {/if}
-                              {#if getBudgetModel() === fullRef}
-                                <Badge variant="blue">Budget</Badge>
-                              {:else}
-                                <button class="btn btn-xs" onclick={() => handleSetBudgetModel('kairo-premium', model.id)} disabled={savingModel === model.id}>
-                                  Set Budget
                                 </button>
                               {/if}
                             </div>
@@ -1413,6 +1415,15 @@
   .cred-field {
     margin-bottom: 12px;
   }
+  .cred-endpoint {
+    border: none;
+    padding: 0;
+    margin: 0;
+  }
+  .cred-hint {
+    font-size: 12px;
+    color: var(--text-muted);
+  }
   .cred-label {
     display: block;
     font-size: 12px;
@@ -1444,16 +1455,13 @@
   .cred-input:focus {
     border-color: var(--accent);
   }
-  .cred-radio-group {
-    display: flex;
-    gap: 16px;
-  }
   .cred-radio {
     font-size: 13px;
     color: var(--text-secondary);
     display: flex;
     align-items: center;
-    gap: 4px;
+    gap: 8px;
+    min-height: 32px;
     cursor: pointer;
   }
   .cred-actions {

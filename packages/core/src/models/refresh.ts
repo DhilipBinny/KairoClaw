@@ -12,6 +12,7 @@ import type { SecretsStore } from '../secrets/store.js';
 import { parseAnthropicModels, parseOllamaModel, mergeCapabilities, isOpenAIImageModelId } from '@agw/provider-bridge';
 import { createModuleLogger } from '../observability/logger.js';
 import { ANTHROPIC_API_VERSION } from '../constants.js';
+import { resolveProviderEndpoint } from '../providers/endpoints.js';
 
 const log = createModuleLogger('system');
 
@@ -54,7 +55,7 @@ async function doRefresh(
     || config.providers?.anthropic?.apiKey;
   if (anthropicKey && !anthropicKey.startsWith('${')) {
     try {
-      const baseUrl = config.providers?.anthropic?.baseUrl || 'https://api.anthropic.com';
+      const baseUrl = resolveProviderEndpoint('anthropic', config, secretsStore).baseUrl;
       const headers = { 'anthropic-version': ANTHROPIC_API_VERSION, 'x-api-key': anthropicKey };
       const allModels: Array<Record<string, unknown>> = [];
       let afterId: string | undefined;
@@ -62,7 +63,7 @@ async function doRefresh(
       // Paginate through all models
       do {
         const url = `${baseUrl}/v1/models?limit=100${afterId ? `&after_id=${afterId}` : ''}`;
-        const resp = await fetch(url, { headers, signal: AbortSignal.timeout(15000) });
+        const resp = await fetch(url, { headers, redirect: 'error', signal: AbortSignal.timeout(15000) });
         if (!resp.ok) break;
         const page = await resp.json() as { data?: Array<Record<string, unknown>>; has_more?: boolean; last_id?: string };
         allModels.push(...(page.data || []));
@@ -144,16 +145,16 @@ async function doRefresh(
   // 4. OpenAI / OpenAI-compatible (API returns no capabilities — just register model IDs)
   const openaiKey = secretsStore?.get('providers.openai', 'apiKey')
     || config.providers?.openai?.apiKey;
-  const openaiRefreshBaseUrl = secretsStore?.get('providers.openai', 'baseUrl')
-    || config.providers?.openai?.baseUrl || '';
-  const openaiRefreshUrl = openaiRefreshBaseUrl ? `${openaiRefreshBaseUrl.replace(/\/$/, '')}/models` : 'https://api.openai.com/v1/models';
-  const isCustomOpenai = !!openaiRefreshBaseUrl && !openaiRefreshBaseUrl.includes('api.openai.com');
-  if ((openaiKey && !openaiKey.startsWith('${')) || openaiRefreshBaseUrl) {
+  const openaiEndpoint = resolveProviderEndpoint('openai', config, secretsStore);
+  const openaiRefreshUrl = `${openaiEndpoint.baseUrl}/models`;
+  const isCustomOpenai = !openaiEndpoint.official;
+  if ((openaiKey && !openaiKey.startsWith('${')) || openaiEndpoint.custom) {
     try {
       const headers: Record<string, string> = {};
       if (openaiKey && !openaiKey.startsWith('${')) headers.Authorization = `Bearer ${openaiKey}`;
       const resp = await fetch(openaiRefreshUrl, {
         headers,
+        redirect: 'error',
         signal: AbortSignal.timeout(10000),
       });
       if (resp.ok) {

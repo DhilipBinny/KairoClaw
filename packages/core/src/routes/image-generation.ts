@@ -15,6 +15,7 @@ import { UsageRepository } from '../db/repositories/usage.js';
 import { resolveImageCredentials, type SecretsReader } from '../image-generation/provider.js';
 import { IMAGE_USAGE_PROVIDER_SUFFIX, startOfUtcMonth } from '../image-generation/spend-guard.js';
 import { imageGenerationLimits } from '../image-generation/limits.js';
+import { resolveProviderEndpoint } from '../providers/endpoints.js';
 
 const PROVIDER_ERROR_STATUS = 502;
 
@@ -30,7 +31,8 @@ async function statusHandler(request: Request, secrets: SecretsReader | undefine
   const config = getConfig(request);
   const providers = IMAGE_PROVIDER_IDS.map(id => {
     const creds = resolveImageCredentials(id, config, secrets);
-    return { id, hasKey: !!creds, customBaseUrl: !!creds?.baseUrl };
+    // An explicitly stored official address is not a custom endpoint.
+    return { id, hasKey: !!creds, customBaseUrl: !resolveProviderEndpoint(id, config, secrets).official };
   });
   const spent = await new UsageRepository(getDb(request)).totalsByProviderSuffixSince(
     getTenantId(request), IMAGE_USAGE_PROVIDER_SUFFIX, startOfUtcMonth(new Date()),

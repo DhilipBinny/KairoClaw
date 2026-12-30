@@ -3,26 +3,21 @@
  *
  * The image model reuses the credentials saved for that provider on the
  * Providers page (secrets store first, then config), the same lookup order the
- * chat providers use, so one OpenAI key can serve chat and images.
+ * chat providers use (see providers/endpoints.ts), so one OpenAI key can
+ * serve chat and images and both go to the same address.
  */
 import {
   createImageProvider, parseImageModelRef,
   type ImageModelRef, type ImageProvider, type ImageProviderCredentials, type ImageProviderId,
 } from '@agw/provider-bridge';
 import type { GatewayConfig } from '@agw/types';
+import { savedApiKey, savedBaseUrl, type SecretsReader } from '../providers/endpoints.js';
 
-export interface SecretsReader {
-  get(namespace: string, key: string): string | undefined;
-}
+export type { SecretsReader };
 
 export interface ResolvedImageProvider {
   ref: ImageModelRef;
   provider: ImageProvider;
-}
-
-/** A config value still holding an unresolved `${ENV_VAR}` placeholder is treated as unset. */
-function usable(value: string | undefined): string {
-  return value && !value.startsWith('${') ? value : '';
 }
 
 export function resolveImageCredentials(
@@ -30,11 +25,9 @@ export function resolveImageCredentials(
   config: GatewayConfig,
   secrets?: SecretsReader,
 ): ImageProviderCredentials | null {
-  const namespace = `providers.${providerId}`;
-  const providerConfig = config.providers?.[providerId];
-  const apiKey = usable(secrets?.get(namespace, 'apiKey')) || usable(providerConfig?.apiKey);
+  const apiKey = savedApiKey(providerId, config, secrets);
   if (!apiKey) return null;
-  const baseUrl = usable(secrets?.get(namespace, 'baseUrl')) || usable(providerConfig?.baseUrl);
+  const baseUrl = savedBaseUrl(providerId, config, secrets);
   return { apiKey, baseUrl: baseUrl || undefined };
 }
 

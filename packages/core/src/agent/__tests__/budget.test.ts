@@ -1,146 +1,161 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { checkBudget } from '../budget.js';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import Database from 'better-sqlite3';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import type { GatewayConfig } from '@agw/types';
+import { checkBudget } from '../budget.js';
+import type { DatabaseAdapter } from '../../db/index.js';
 
-function mockDb(todayCost: number, monthCost: number) {
-  return {
-    get: vi.fn(async (_sql: string, params: unknown[]) => {
-      if (_sql.includes('SUM(cost_usd)')) {
-        const dateParam = params[1] as string;
-        const isMonthQuery = dateParam.endsWith('-01T00:00:00');
-        return { cost: isMonthQuery ? monthCost : todayCost };
-      }
-      return undefined;
-    }),
-    query: vi.fn(async () => []),
-    run: vi.fn(async () => {}),
-  } as any;
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const NOW = new Date('2026-12-30T10:00:00Z');
+
+let sqlite: Database.Database;
+let db: DatabaseAdapter;
+
+function createDb(): void {
+  sqlite = new Database(':memory:');
+  const dir = path.join(__dirname, '..', '..', 'db', 'migrations', 'sqlite');
+  for (const file of fs.readdirSync(dir).filter(f => f.endsWith('.sql')).sort()) {
+    sqlite.exec(fs.readFileSync(path.join(dir, file), 'utf8'));
+  }
+  sqlite.prepare(`INSERT INTO tenants (id, name, slug) VALUES ('t1','Test','test')`).run();
+  sqlite.prepare(`INSERT INTO users (id, tenant_id, name, role, active) VALUES ('user-1','t1','U','user',1)`).run();
+  db = {
+    async run(sql: string, p?: unknown[]) { return sqlite.prepare(sql).run(...(p || [])); },
+    async get<T>(sql: string, p?: unknown[]) { return sqlite.prepare(sql).get(...(p || [])) as T; },
+    async query<T>(sql: string, p?: unknown[]) { return sqlite.prepare(sql).all(...(p || [])) as T[]; },
+  } as unknown as DatabaseAdapter;
 }
 
-function makeConfig(budget: {
-  dailyCapUsd?: number;
-  monthlyCapUsd?: number;
-  enforcement?: string;
-  downgradeModel?: string;
-  alertThresholds?: number[];
-}): GatewayConfig {
-  return {
-    agent: {
-      timezone: 'UTC',
-      budget: {
-        dailyCapUsd: budget.dailyCapUsd ?? 0,
-        monthlyCapUsd: budget.monthlyCapUsd ?? 0,
-        enforcement: budget.enforcement ?? 'downgrade',
-        downgradeModel: budget.downgradeModel ?? '',
-        alertThresholds: budget.alertThresholds ?? [80, 95],
-      },
-    },
-  } as any;
+function spend(costUsd: number, createdAt: string, provider = 'anthropic', userId: string | null = null): void {
+  sqlite.prepare(
+    `INSERT INTO usage_records (tenant_id, user_id, model, provider, input_tokens, output_tokens, cost_usd, created_at)
+     VALUES ('t1', ?, 'm', ?, 1, 1, ?, ?)`,
+  ).run(userId, provider, costUsd, createdAt);
 }
 
-describe('budget checker', () => {
-  beforeEach(() => {
-    vi.clearAllMocks();
-  });
+function makeConfig(budget: Record<string, unknown>, timezone = 'UTC'): GatewayConfig {
+  return { agent: { timezone, budget } } as unknown as GatewayConfig;
+}
 
+beforeEach(() => {
+  vi.useFakeTimers({ toFake: ['Date'] });
+  vi.setSystemTime(NOW);
+  createDb();
+});
+
+afterEach(() => {
+  vi.useRealTimers();
+  sqlite.close();
+});
+
+describe('chat budget', () => {
   it('allows when no budget is configured', async () => {
-    const result = await checkBudget(mockDb(0, 0), makeConfig({}), 'tenant-1');
+    spend(100, '2026-12-30T09:00:00.000Z');
+    const result = await checkBudget(db, makeConfig({}), 't1');
     expect(result.allowed).toBe(true);
   });
 
-  it('allows when daily spend is under cap', async () => {
-    const result = await checkBudget(
-      mockDb(3.50, 0),
-      makeConfig({ dailyCapUsd: 5 }),
-      'tenant-1',
-    );
+  it('allows when daily spend is under the cap', async () => {
+    spend(3.5, '2026-12-30T09:00:00.000Z');
+    const result = await checkBudget(db, makeConfig({ dailyCapUsd: 5 }), 't1');
     expect(result.allowed).toBe(true);
   });
 
-  it('denies when daily spend hits cap and falls back to block without downgrade model', async () => {
-    const result = await checkBudget(
-      mockDb(5.01, 0),
-      makeConfig({ dailyCapUsd: 5 }),
-      'tenant-1',
-    );
-    expect(result.allowed).toBe(false);
-    expect(result.reason).toContain('Daily budget exhausted');
-    expect(result.enforcement).toBe('block');
+  it('refuses when daily spend reaches the cap and says when it resets', async () => {
+    spend(5.01, '2026-12-30T09:00:00.000Z');
+    const result = await checkBudget(db, makeConfig({ dailyCapUsd: 5 }), 't1');
+    expect(result).toMatchObject({ allowed: false, reason: 'The daily spending limit has been reached. It resets at midnight (UTC).' });
   });
 
-  it('denies when monthly spend hits cap', async () => {
-    const result = await checkBudget(
-      mockDb(1, 50.5),
-      makeConfig({ monthlyCapUsd: 50 }),
-      'tenant-1',
-    );
-    expect(result.allowed).toBe(false);
-    expect(result.reason).toContain('Monthly budget exhausted');
+  it('refuses when monthly spend reaches the cap', async () => {
+    spend(50.5, '2026-12-02T09:00:00.000Z');
+    const result = await checkBudget(db, makeConfig({ monthlyCapUsd: 50 }), 't1');
+    expect(result).toMatchObject({ allowed: false, reason: 'The monthly spending limit has been reached. It resets on the 1st (UTC).' });
   });
 
-  it('respects enforcement mode from config', async () => {
-    const result = await checkBudget(
-      mockDb(10, 0),
-      makeConfig({ dailyCapUsd: 5, enforcement: 'block' }),
-      'tenant-1',
-    );
-    expect(result.allowed).toBe(false);
-    expect(result.enforcement).toBe('block');
+  it('does not count spend from yesterday against the daily cap', async () => {
+    spend(10, '2026-12-29T23:59:00.000Z');
+    const result = await checkBudget(db, makeConfig({ dailyCapUsd: 5 }), 't1');
+    expect(result.allowed).toBe(true);
   });
 
-  it('uses per-user override when provided', async () => {
-    const result = await checkBudget(
-      mockDb(3, 0),
-      makeConfig({ dailyCapUsd: 10 }),
-      'tenant-1',
-      'user-1',
-      { budget: { dailyCapUsd: 2 } },
-    );
-    expect(result.allowed).toBe(false);
-    expect(result.reason).toContain('Daily budget exhausted');
+  it('counts spend just after local midnight in the agent timezone', async () => {
+    // 00:05 on 30 Dec in Singapore is 16:05 UTC on 29 Dec.
+    spend(1, '2026-12-29T16:05:00.000Z');
+    const result = await checkBudget(db, makeConfig({ dailyCapUsd: 1 }, 'Asia/Singapore'), 't1');
+    expect(result).toMatchObject({ allowed: false, dailyUsed: 1 });
   });
 
-  it('daily check runs before monthly', async () => {
-    const result = await checkBudget(
-      mockDb(6, 100),
-      makeConfig({ dailyCapUsd: 5, monthlyCapUsd: 50 }),
-      'tenant-1',
-    );
-    expect(result.allowed).toBe(false);
-    expect(result.reason).toContain('Daily');
+  it('does not count spend just before local midnight in the agent timezone', async () => {
+    // 23:55 on 29 Dec in Singapore is 15:55 UTC on 29 Dec.
+    spend(1, '2026-12-29T15:55:00.000Z');
+    const result = await checkBudget(db, makeConfig({ dailyCapUsd: 1 }, 'Asia/Singapore'), 't1');
+    expect(result.dailyUsed).toBe(0);
   });
 
-  it('returns cost details in result', async () => {
-    const result = await checkBudget(
-      mockDb(3.5, 25),
-      makeConfig({ dailyCapUsd: 5, monthlyCapUsd: 50 }),
-      'tenant-1',
-    );
-    expect(result.dailyUsed).toBe(3.5);
-    expect(result.dailyCap).toBe(5);
-    expect(result.monthlyUsed).toBe(25);
-    expect(result.monthlyCap).toBe(50);
+  it('names the agent timezone in the reset message', async () => {
+    spend(10, '2026-12-30T09:00:00.000Z');
+    const result = await checkBudget(db, makeConfig({ dailyCapUsd: 5 }, 'Asia/Singapore'), 't1');
+    expect(result.reason).toContain('midnight (Asia/Singapore)');
   });
 
-  it('returns downgradeModel when configured', async () => {
-    const result = await checkBudget(
-      mockDb(10, 0),
-      makeConfig({ dailyCapUsd: 5, enforcement: 'downgrade', downgradeModel: 'anthropic/claude-haiku-3-5' }),
-      'tenant-1',
-    );
-    expect(result.allowed).toBe(false);
-    expect(result.enforcement).toBe('downgrade');
-    expect(result.downgradeModel).toBe('anthropic/claude-haiku-3-5');
+  it('does not show spend amounts to the user', async () => {
+    spend(5.01, '2026-12-30T09:00:00.000Z');
+    const result = await checkBudget(db, makeConfig({ dailyCapUsd: 5 }), 't1');
+    expect(result.reason).not.toContain('$');
   });
 
-  it('falls back to block when downgrade has no model configured', async () => {
-    const result = await checkBudget(
-      mockDb(10, 0),
-      makeConfig({ dailyCapUsd: 5, enforcement: 'downgrade' }),
-      'tenant-1',
-    );
+  it('does not count image generation, which has its own budget', async () => {
+    spend(10, '2026-12-30T09:00:00.000Z', 'openai:image');
+    const result = await checkBudget(db, makeConfig({ dailyCapUsd: 5 }), 't1');
+    expect(result).toMatchObject({ allowed: true, dailyUsed: 0 });
+  });
+
+  it('uses a per-user cap when provided', async () => {
+    spend(3, '2026-12-30T09:00:00.000Z', 'anthropic', 'user-1');
+    const result = await checkBudget(db, makeConfig({ dailyCapUsd: 10 }), 't1', 'user-1', { budget: { dailyCapUsd: 2 } });
+    expect(result.reason).toContain('daily spending limit');
+  });
+
+  it('applies a per-user cap even when no tenant cap is set', async () => {
+    spend(3, '2026-12-30T09:00:00.000Z', 'anthropic', 'user-1');
+    const result = await checkBudget(db, makeConfig({}), 't1', 'user-1', { budget: { dailyCapUsd: 2 } });
     expect(result.allowed).toBe(false);
-    expect(result.enforcement).toBe('block');
-    expect(result.downgradeModel).toBeUndefined();
+  });
+
+  it('ignores personal caps when there is no user to measure them against (group chats)', async () => {
+    spend(3, '2026-12-30T09:00:00.000Z');
+    const result = await checkBudget(db, makeConfig({}), 't1', undefined, { budget: { dailyCapUsd: 2 } });
+    expect(result.allowed).toBe(true);
+  });
+
+  it('checks the daily cap before the monthly cap', async () => {
+    spend(100, '2026-12-30T09:00:00.000Z');
+    const result = await checkBudget(db, makeConfig({ dailyCapUsd: 5, monthlyCapUsd: 50 }), 't1');
+    expect(result.reason).toContain('daily');
+  });
+
+  it('returns cost details in the result', async () => {
+    spend(3.5, '2026-12-30T09:00:00.000Z');
+    spend(21.5, '2026-12-05T09:00:00.000Z');
+    const result = await checkBudget(db, makeConfig({ dailyCapUsd: 5, monthlyCapUsd: 50 }), 't1');
+    expect(result).toMatchObject({ dailyUsed: 3.5, dailyCap: 5, monthlyUsed: 25, monthlyCap: 50 });
+  });
+
+  it('blocks a config that still asks for the removed downgrade mode', async () => {
+    spend(10, '2026-12-30T09:00:00.000Z');
+    const result = await checkBudget(
+      db, makeConfig({ dailyCapUsd: 5, enforcement: 'downgrade', downgradeModel: 'anthropic/claude-haiku-3-5' }), 't1',
+    );
+    expect(result).toMatchObject({ allowed: false });
+    expect(result).not.toHaveProperty('downgradeModel');
+  });
+
+  it('blocks a config that still asks for the removed alert-only mode', async () => {
+    spend(10, '2026-12-30T09:00:00.000Z');
+    const result = await checkBudget(db, makeConfig({ dailyCapUsd: 5, enforcement: 'alert' }), 't1');
+    expect(result.allowed).toBe(false);
   });
 });

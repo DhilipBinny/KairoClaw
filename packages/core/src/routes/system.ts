@@ -13,6 +13,10 @@ import type { ProviderRegistry } from '../providers/registry.js';
 import type { SecretsStore } from '../secrets/store.js';
 import { resolveMasterKey, readEncryptedStore, decryptStore, encryptStore, writeEncryptedStore } from '../secrets/crypto.js';
 import { ANTHROPIC_API_VERSION } from '../constants.js';
+import {
+  credentialChangeError, describeBaseUrl, resolveProviderEndpoint, sameDestination, savedApiKey, savedBaseUrl, storedBaseUrl, usable,
+  type KeyedProviderId, type ProviderEndpoint,
+} from '../providers/endpoints.js';
 
 function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
@@ -22,6 +26,25 @@ function formatBytes(bytes: number): string {
 }
 
 const startTime = Date.now();
+
+const PROVIDER_TEST_TIMEOUT_MS = 10_000;
+
+/**
+ * Whether a model listing proves the key works. Official APIs reject listing
+ * without a key. Some compatible endpoints list models for anyone, so for them
+ * the same listing is requested once without the key: if that is refused, the
+ * successful keyed listing did check the key.
+ */
+async function listingNeedsKey(url: string, headersWithoutKey: Record<string, string>, endpoint: ProviderEndpoint): Promise<boolean> {
+  if (endpoint.official) return true;
+  try {
+    const resp = await fetch(url, { headers: headersWithoutKey, redirect: 'error', signal: AbortSignal.timeout(PROVIDER_TEST_TIMEOUT_MS) });
+    await resp.body?.cancel();
+    return resp.status === 401 || resp.status === 403;
+  } catch {
+    return false;
+  }
+}
 
 export const registerSystemRoutes: FastifyPluginAsync<{ providerRegistry?: ProviderRegistry; secretsStore?: SecretsStore }> = async (app, opts) => {
   const providerRegistry = opts?.providerRegistry;
@@ -78,8 +101,8 @@ export const registerSystemRoutes: FastifyPluginAsync<{ providerRegistry?: Provi
         };
         const authLabel = 'API Key';
         const resp = await fetch(
-          (config.providers.anthropic.baseUrl || 'https://api.anthropic.com') + '/v1/models?limit=1',
-          { headers, signal: AbortSignal.timeout(10000) },
+          `${resolveProviderEndpoint('anthropic', config, secretsStore).baseUrl}/v1/models?limit=1`,
+          { headers, redirect: 'error', signal: AbortSignal.timeout(10000) },
         );
         if (resp.ok) {
           checks.push({ name: 'Anthropic API', status: 'ok', message: `Connected (${authLabel})` });
@@ -100,15 +123,16 @@ export const registerSystemRoutes: FastifyPluginAsync<{ providerRegistry?: Provi
 
     // 2. Check OpenAI connectivity (check secrets store + config)
     const openaiKey = secretsStore?.get('providers.openai', 'apiKey') || config.providers.openai?.apiKey;
-    const openaiBaseUrl = secretsStore?.get('providers.openai', 'baseUrl') || config.providers.openai?.baseUrl || '';
-    const openaiModelsUrl = openaiBaseUrl ? `${openaiBaseUrl.replace(/\/$/, '')}/models` : 'https://api.openai.com/v1/models';
-    const openaiLabel = openaiBaseUrl ? 'OpenAI-Compatible API' : 'OpenAI API';
-    if (openaiKey || openaiBaseUrl) {
+    const openaiEndpoint = resolveProviderEndpoint('openai', config, secretsStore);
+    const openaiModelsUrl = `${openaiEndpoint.baseUrl}/models`;
+    const openaiLabel = openaiEndpoint.official ? 'OpenAI API' : `OpenAI-Compatible API (${openaiEndpoint.host})`;
+    if (openaiKey || openaiEndpoint.custom) {
       try {
         const headers: Record<string, string> = {};
         if (openaiKey) headers.Authorization = `Bearer ${openaiKey}`;
         const resp = await fetch(openaiModelsUrl, {
           headers,
+          redirect: 'error',
           signal: AbortSignal.timeout(10000),
         });
         if (resp.ok) {
@@ -269,6 +293,16 @@ export const registerSystemRoutes: FastifyPluginAsync<{ providerRegistry?: Provi
       if (!provider) {
         return reply.code(400).send({ error: 'Missing provider' });
       }
+      if ([reqApiKey, reqAuthToken, baseUrl].some(v => v !== undefined && typeof v !== 'string')) {
+        return reply.code(400).send({ error: 'apiKey, baseUrl and authToken must be strings' });
+      }
+
+      // A saved key may only be tested against its saved address.
+      // '' means the official API, the same as when saving credentials.
+      if ((provider === 'openai' || provider === 'anthropic') && baseUrl !== undefined && !reqApiKey
+        && !sameDestination(provider, baseUrl, savedBaseUrl(provider, config, secretsStore))) {
+        return reply.code(400).send({ error: 'Enter the API key to test a different Base URL' });
+      }
 
       const apiKey =
         reqApiKey ||
@@ -285,11 +319,12 @@ export const registerSystemRoutes: FastifyPluginAsync<{ providerRegistry?: Provi
           'x-api-key': apiKey,
         };
 
+        const endpoint = baseUrl !== undefined ? describeBaseUrl('anthropic', baseUrl) : resolveProviderEndpoint('anthropic', config, secretsStore);
         let models: { id: string; name: string; created?: string; capabilities?: unknown }[] = [];
         try {
           const modelsResp = await fetch(
-            (baseUrl || 'https://api.anthropic.com') + '/v1/models?limit=100',
-            { headers, signal: AbortSignal.timeout(10000) },
+            `${endpoint.baseUrl}/v1/models?limit=100`,
+            { headers, redirect: 'error', signal: AbortSignal.timeout(10000) },
           );
           if (modelsResp.ok) {
             const data = (await modelsResp.json()) as {
@@ -307,31 +342,36 @@ export const registerSystemRoutes: FastifyPluginAsync<{ providerRegistry?: Provi
         }
 
         if (models.length === 0) {
-          return { success: false, error: 'Could not list models — check credentials' };
+          return { success: false, endpoint, error: `Could not list models from ${endpoint.host} — check credentials` };
         }
 
+        const keyVerified = await listingNeedsKey(
+          `${endpoint.baseUrl}/v1/models?limit=100`, { 'anthropic-version': ANTHROPIC_API_VERSION }, endpoint,
+        );
         return {
           success: true,
+          endpoint,
+          keyVerified,
           authType: 'api-key',
           models: models.sort((a, b) => (a.name || a.id).localeCompare(b.name || b.id)),
         };
       } else if (provider === 'openai') {
-        const testBaseUrl = baseUrl
-          || secretsStore?.get('providers.openai', 'baseUrl')
-          || config.providers.openai?.baseUrl || '';
-        const testModelsUrl = testBaseUrl ? `${testBaseUrl.replace(/\/$/, '')}/models` : 'https://api.openai.com/v1/models';
-        if (!apiKey && !testBaseUrl) return reply.code(400).send({ error: 'No API key or base URL provided' });
+        const endpoint = baseUrl !== undefined ? describeBaseUrl('openai', baseUrl) : resolveProviderEndpoint('openai', config, secretsStore);
+        const testModelsUrl = `${endpoint.baseUrl}/models`;
+        if (!apiKey && !endpoint.custom) return reply.code(400).send({ error: 'No API key or base URL provided' });
         const headers: Record<string, string> = {};
         if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
         const resp = await fetch(testModelsUrl, {
           headers,
-          signal: AbortSignal.timeout(10000),
+          redirect: 'error',
+          signal: AbortSignal.timeout(PROVIDER_TEST_TIMEOUT_MS),
         });
         if (!resp.ok) {
-          return { success: false, error: `HTTP ${resp.status} — invalid key or unreachable endpoint?` };
+          return { success: false, endpoint, error: `HTTP ${resp.status} from ${endpoint.host} — invalid key or unreachable endpoint?` };
         }
         const data = (await resp.json()) as { data?: { id: string }[] };
-        const isCustomEndpoint = !!testBaseUrl && !testBaseUrl.includes('api.openai.com');
+        const keyVerified = !!apiKey && await listingNeedsKey(testModelsUrl, {}, endpoint);
+        const isCustomEndpoint = !endpoint.official;
         const seen = new Set<string>();
         const chatModels = (data.data || [])
           .filter((m) => {
@@ -346,7 +386,7 @@ export const registerSystemRoutes: FastifyPluginAsync<{ providerRegistry?: Provi
           })
           .map((m) => ({ id: m.id, name: m.id, capabilities: getModelCapabilities(m.id, config) }))
           .sort((a, b) => a.id.localeCompare(b.id));
-        return { success: true, models: chatModels };
+        return { success: true, models: chatModels, endpoint, keyVerified };
       } else if (provider === 'ollama') {
         const url = baseUrl
           || (useExisting ? (secretsStore?.get('providers.ollama', 'baseUrl') || config.providers?.ollama?.baseUrl) : null)
@@ -439,6 +479,19 @@ export const registerSystemRoutes: FastifyPluginAsync<{ providerRegistry?: Provi
     },
   );
 
+  /** Key presence and the address requests go to (no credential values). */
+  function keyedProviderStatus(id: KeyedProviderId, config: ReturnType<typeof getConfig>) {
+    const hasApiKey = savedApiKey(id, config, secretsStore) !== '';
+    const endpoint = resolveProviderEndpoint(id, config, secretsStore);
+    return { hasApiKey, configured: hasApiKey, endpoint };
+  }
+
+  /** Ollama has no key; its saved server address is shown so the form can start from it. */
+  function ollamaStatus(config: ReturnType<typeof getConfig>) {
+    const baseUrl = usable(secretsStore?.get('providers.ollama', 'baseUrl')) || usable(config.providers?.ollama?.baseUrl);
+    return { hasBaseUrl: baseUrl !== '', configured: baseUrl !== '', baseUrl };
+  }
+
   // GET /api/v1/admin/providers/status — credential status for each provider
   app.get('/api/v1/admin/providers/status', { preHandler: [requireRole('admin')] }, async (request) => {
     const config = getConfig(request);
@@ -447,18 +500,9 @@ export const registerSystemRoutes: FastifyPluginAsync<{ providerRegistry?: Provi
     const { isKairoPremiumAvailable } = await import('../providers/kairo-premium.js');
     const premiumAvailable = await isKairoPremiumAvailable();
     return {
-      anthropic: {
-        hasApiKey: hasVal(secretsStore?.get('providers.anthropic', 'apiKey')) || hasVal(config.providers?.anthropic?.apiKey),
-        configured: hasVal(secretsStore?.get('providers.anthropic', 'apiKey')) || hasVal(config.providers?.anthropic?.apiKey),
-      },
-      openai: {
-        hasApiKey: hasVal(secretsStore?.get('providers.openai', 'apiKey')) || hasVal(config.providers?.openai?.apiKey),
-        configured: hasVal(secretsStore?.get('providers.openai', 'apiKey')) || hasVal(config.providers?.openai?.apiKey),
-      },
-      ollama: {
-        hasBaseUrl: hasVal(secretsStore?.get('providers.ollama', 'baseUrl')) || hasVal(config.providers?.ollama?.baseUrl),
-        configured: hasVal(secretsStore?.get('providers.ollama', 'baseUrl')) || hasVal(config.providers?.ollama?.baseUrl),
-      },
+      anthropic: keyedProviderStatus('anthropic', config),
+      openai: keyedProviderStatus('openai', config),
+      ollama: ollamaStatus(config),
       kairoPremium: {
         available: premiumAvailable,
         hasAuthToken: hasVal(secretsStore?.get('kairo.providers.anthropic', 'authToken')),
@@ -485,26 +529,29 @@ export const registerSystemRoutes: FastifyPluginAsync<{ providerRegistry?: Provi
       return reply.code(500).send({ error: 'Secrets store not available' });
     }
 
+    if (!body || typeof body !== 'object'
+      || [body.apiKey, body.baseUrl, body.authToken].some(v => v !== undefined && typeof v !== 'string')) {
+      return reply.code(400).send({ error: 'apiKey, baseUrl and authToken must be strings' });
+    }
+
+    if (id === 'openai' || id === 'anthropic') {
+      const problem = credentialChangeError(id, body, savedBaseUrl(id, config, secretsStore));
+      if (problem) return reply.code(400).send({ error: problem });
+    }
+
     const namespace = `providers.${id}`;
     let changed = false;
 
-    if (id === 'anthropic') {
-      // API key only — OAuth goes through Kairo Premium
-      if (body.apiKey !== undefined) {
-        secretsStore.set(namespace, 'apiKey', body.apiKey || '');
-        changed = true;
-      }
-      if (body.baseUrl !== undefined) {
-        secretsStore.set(namespace, 'baseUrl', body.baseUrl || '');
-        changed = true;
-      }
-    } else if (id === 'openai') {
-      if (body.apiKey !== undefined) {
-        secretsStore.set(namespace, 'apiKey', body.apiKey || '');
-        changed = true;
-      }
-      if (body.baseUrl !== undefined) {
-        secretsStore.set(namespace, 'baseUrl', body.baseUrl || '');
+    if (id === 'anthropic' || id === 'openai') {
+      // Key and address are saved in one write so a key is never stored paired
+      // with an address it was not entered for. Choosing the official API stores
+      // its address explicitly so an older config or environment address cannot
+      // take over. (Anthropic OAuth goes through Kairo Premium.)
+      const pair: Record<string, string> = {};
+      if (body.apiKey !== undefined) pair.apiKey = body.apiKey.trim();
+      if (body.baseUrl !== undefined) pair.baseUrl = storedBaseUrl(id, body.baseUrl);
+      if (Object.keys(pair).length > 0) {
+        secretsStore.setAll(namespace, pair);
         changed = true;
       }
     } else if (id === 'ollama') {
@@ -547,12 +594,9 @@ export const registerSystemRoutes: FastifyPluginAsync<{ providerRegistry?: Provi
 
     // Update in-memory config
     const cfg = config.providers;
-    if (id === 'anthropic') {
-      if (body.apiKey !== undefined) cfg.anthropic.apiKey = body.apiKey;
-      if (body.baseUrl !== undefined) cfg.anthropic.baseUrl = body.baseUrl;
-    } else if (id === 'openai') {
-      if (body.apiKey !== undefined) cfg.openai.apiKey = body.apiKey;
-      if (body.baseUrl !== undefined) cfg.openai.baseUrl = body.baseUrl;
+    if (id === 'anthropic' || id === 'openai') {
+      if (body.apiKey !== undefined) cfg[id].apiKey = body.apiKey.trim();
+      if (body.baseUrl !== undefined) cfg[id].baseUrl = storedBaseUrl(id, body.baseUrl);
     } else if (id === 'ollama' && body.baseUrl !== undefined) {
       cfg.ollama.baseUrl = body.baseUrl;
     }

@@ -1,4 +1,5 @@
 import type { DatabaseAdapter } from '../index.js';
+import { IMAGE_USAGE_PROVIDER_SUFFIX } from '../../constants.js';
 
 export interface UsageRow {
   id: string;
@@ -289,47 +290,82 @@ export class UsageRepository {
     }));
   }
 
-  async getTodayCost(tenantId: string, timezone: string, userId?: string): Promise<number> {
-    const todayStart = getTodayStart(timezone);
-    const params: unknown[] = [tenantId, todayStart];
+  /** Chat spend since local midnight in `timezone` (image generation has its own budget and is excluded). */
+  async getTodayChatCost(tenantId: string, timezone: string, userId?: string): Promise<number> {
+    return this.chatCostSince(tenantId, startOfLocalDayUtc(timezone), userId);
+  }
+
+  /** Chat spend since the 1st of the month in `timezone` (image generation excluded). */
+  async getMonthChatCost(tenantId: string, timezone: string, userId?: string): Promise<number> {
+    return this.chatCostSince(tenantId, startOfLocalMonthUtc(timezone), userId);
+  }
+
+  private async chatCostSince(tenantId: string, sinceIso: string, userId?: string): Promise<number> {
+    const params: unknown[] = [tenantId, sinceIso, providerSuffixPattern(IMAGE_USAGE_PROVIDER_SUFFIX)];
     let userClause = '';
     if (userId) {
       userClause = ' AND user_id = ?';
       params.push(userId);
     }
     const row = await this.db.get<{ cost: number }>(
-      `SELECT COALESCE(SUM(cost_usd), 0) as cost FROM usage_records WHERE tenant_id = ? AND created_at >= ?${userClause}`,
-      params,
-    );
-    return row?.cost ?? 0;
-  }
-
-  async getMonthCost(tenantId: string, timezone: string, userId?: string): Promise<number> {
-    const monthStart = getMonthStart(timezone);
-    const params: unknown[] = [tenantId, monthStart];
-    let userClause = '';
-    if (userId) {
-      userClause = ' AND user_id = ?';
-      params.push(userId);
-    }
-    const row = await this.db.get<{ cost: number }>(
-      `SELECT COALESCE(SUM(cost_usd), 0) as cost FROM usage_records WHERE tenant_id = ? AND created_at >= ?${userClause}`,
+      `SELECT COALESCE(SUM(cost_usd), 0) as cost FROM usage_records
+       WHERE tenant_id = ? AND created_at >= ? AND provider NOT LIKE ? ESCAPE '\\'${userClause}`,
       params,
     );
     return row?.cost ?? 0;
   }
 }
 
-function getTodayStart(timezone: string): string {
-  const now = new Date();
-  const formatter = new Intl.DateTimeFormat('en-CA', { timeZone: timezone, year: 'numeric', month: '2-digit', day: '2-digit' });
-  const dateStr = formatter.format(now);
-  return `${dateStr}T00:00:00`;
+/** Calendar date and time of an instant as seen in `timezone`. */
+function zonedParts(instant: Date, timezone: string): { year: number; month: number; day: number; hour: number; minute: number; second: number } {
+  const parts = new Intl.DateTimeFormat('en-US', {
+    timeZone: timezone, hourCycle: 'h23',
+    year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit',
+  }).formatToParts(instant);
+  const get = (type: string): number => Number(parts.find(p => p.type === type)?.value ?? 0);
+  return { year: get('year'), month: get('month'), day: get('day'), hour: get('hour'), minute: get('minute'), second: get('second') };
 }
 
-function getMonthStart(timezone: string): string {
-  const now = new Date();
-  const formatter = new Intl.DateTimeFormat('en-CA', { timeZone: timezone, year: 'numeric', month: '2-digit' });
-  const parts = formatter.format(now).split('-');
-  return `${parts[0]}-${parts[1]}-01T00:00:00`;
+/** Offset of `timezone` from UTC at `instant`, in milliseconds. */
+function zoneOffsetMs(instant: Date, timezone: string): number {
+  const p = zonedParts(instant, timezone);
+  const asUtc = Date.UTC(p.year, p.month - 1, p.day, p.hour, p.minute, p.second);
+  return asUtc - Math.floor(instant.getTime() / 1000) * 1000;
+}
+
+/**
+ * UTC instant (ISO) of local midnight on the given calendar date in `timezone`.
+ * The offset is re-read at the candidate instant so days that start or end a
+ * daylight-saving change land on the right hour.
+ */
+function localMidnightUtc(timezone: string, year: number, month: number, day: number): string {
+  const wallClock = Date.UTC(year, month - 1, day);
+  const firstGuess = wallClock - zoneOffsetMs(new Date(wallClock), timezone);
+  let start = wallClock - zoneOffsetMs(new Date(firstGuess), timezone);
+  // Where clocks jump forward at midnight, 00:00 does not exist and the day
+  // starts at the first instant that falls on it (e.g. 01:00).
+  for (let step = 0; step < MAX_DST_GAP_HOURS && startsBefore(new Date(start), timezone, year, month, day); step++) {
+    start += HOUR_MS;
+  }
+  return new Date(start).toISOString();
+}
+
+const HOUR_MS = 3_600_000;
+/** Largest forward clock jump to step over (real zones jump at most 1–2 hours). */
+const MAX_DST_GAP_HOURS = 3;
+
+/** True when `instant` falls on a local calendar date earlier than the given one. */
+function startsBefore(instant: Date, timezone: string, year: number, month: number, day: number): boolean {
+  const p = zonedParts(instant, timezone);
+  return Date.UTC(p.year, p.month - 1, p.day) < Date.UTC(year, month - 1, day);
+}
+
+export function startOfLocalDayUtc(timezone: string, now: Date = new Date()): string {
+  const p = zonedParts(now, timezone);
+  return localMidnightUtc(timezone, p.year, p.month, p.day);
+}
+
+export function startOfLocalMonthUtc(timezone: string, now: Date = new Date()): string {
+  const p = zonedParts(now, timezone);
+  return localMidnightUtc(timezone, p.year, p.month, 1);
 }
