@@ -50,10 +50,18 @@ async function listingNeedsKey(url: string, headersWithoutKey: Record<string, st
 
 const log = createModuleLogger('system');
 
+/** Providers whose saved key and/or address can be removed from the Providers page. */
+const REMOVABLE_PROVIDERS = ['openai', 'anthropic', 'ollama'] as const;
+type RemovableProvider = typeof REMOVABLE_PROVIDERS[number];
+
+function isRemovableProvider(id: string): id is RemovableProvider {
+  return (REMOVABLE_PROVIDERS as readonly string[]).includes(id);
+}
+
 const MODEL_ROLE_LABELS = { primary: 'default', fallback: 'fallback', image: 'image' } as const;
 
 /** Model roles (default, fallback, image) whose model ref points at this provider. */
-function modelRolesUsing(id: KeyedProviderId, config: GatewayConfig): string[] {
+function modelRolesUsing(id: RemovableProvider, config: GatewayConfig): string[] {
   const model = config.model ?? {};
   const uses = (ref: string | undefined) => !!ref && ref.startsWith(`${id}/`);
   const roles: string[] = [];
@@ -64,7 +72,7 @@ function modelRolesUsing(id: KeyedProviderId, config: GatewayConfig): string[] {
 }
 
 /** Drop a provider's key and address from config.json so they do not return on restart. */
-function removeProviderCredentialsFromFile(stateDir: string | undefined, id: KeyedProviderId): void {
+function removeProviderCredentialsFromFile(stateDir: string | undefined, id: RemovableProvider): void {
   if (!stateDir) return;
   const configPath = path.join(stateDir, 'config.json');
   try {
@@ -648,11 +656,11 @@ export const registerSystemRoutes: FastifyPluginAsync<{ providerRegistry?: Provi
     return { success: true };
   });
 
-  // DELETE /api/v1/admin/providers/:id/credentials — remove a saved key and its address
+  // DELETE /api/v1/admin/providers/:id/credentials — remove a saved key and/or address
   app.delete('/api/v1/admin/providers/:id/credentials', { preHandler: [requireRole('admin')] }, async (request, reply) => {
     const config = getConfig(request);
     const { id } = request.params as { id: string };
-    if (id !== 'openai' && id !== 'anthropic') {
+    if (!isRemovableProvider(id)) {
       return reply.code(400).send({ error: `Credentials cannot be removed for provider: ${id}` });
     }
     if (!secretsStore) {
@@ -663,9 +671,14 @@ export const registerSystemRoutes: FastifyPluginAsync<{ providerRegistry?: Provi
       return reply.code(409).send({ error: `Choose another ${roles.join(' and ')} model first; it uses this provider.` });
     }
 
-    secretsStore.setAll(`providers.${id}`, { apiKey: '', baseUrl: '' });
-    config.providers[id].apiKey = '';
-    config.providers[id].baseUrl = '';
+    const runtime = config.providers?.[id] as { apiKey?: string; baseUrl?: string } | undefined;
+    if (id === 'ollama') {
+      secretsStore.set('providers.ollama', 'baseUrl', '');
+    } else {
+      secretsStore.setAll(`providers.${id}`, { apiKey: '', baseUrl: '' });
+      if (runtime) runtime.apiKey = '';
+    }
+    if (runtime) runtime.baseUrl = '';
     removeProviderCredentialsFromFile(config._stateDir, id);
 
     if (providerRegistry) await providerRegistry.reinitProviders();

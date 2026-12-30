@@ -453,6 +453,12 @@
     }
   }
 
+  /** OpenAI and Anthropic can drop a saved key; Ollama can drop its saved address. */
+  function canRemove(providerId: string): boolean {
+    if (providerId === 'ollama') return !!providerStatus.ollama?.hasBaseUrl;
+    return ENDPOINT_PROVIDERS.has(providerId) && !!providerStatus[providerId]?.hasApiKey;
+  }
+
   async function handleRemoveCredentials(providerId: string) {
     if (confirmRemove !== providerId) {
       confirmRemove = providerId;
@@ -467,7 +473,7 @@
       const [data, status] = await Promise.all([getConfig(), getProviderStatus()]);
       config = data.config;
       providerStatus = status;
-      removeMsg[providerId] = { text: 'Key and address removed', ok: true };
+      removeMsg[providerId] = { text: providerId === 'ollama' ? 'Address removed' : 'Key and address removed', ok: true };
     } catch (e: unknown) {
       removeMsg[providerId] = { text: e instanceof Error ? e.message : 'Failed to remove', ok: false };
     } finally {
@@ -700,16 +706,17 @@
             >
               {showCredForm[provider.id] ? 'Cancel' : 'Configure'}
             </button>
-            {#if ENDPOINT_PROVIDERS.has(provider.id) && providerStatus[provider.id]?.hasApiKey}
+            {#if canRemove(provider.id)}
+              {@const what = provider.id === 'ollama' ? 'address' : 'key'}
               <button
                 class="btn btn-sm"
                 class:btn-danger={confirmRemove === provider.id}
-                aria-label="{confirmRemove === provider.id ? 'Confirm removing' : 'Remove'} the {provider.name} key"
+                aria-label="{confirmRemove === provider.id ? 'Confirm removing' : 'Remove'} the {provider.name} {what}"
                 onclick={() => handleRemoveCredentials(provider.id)}
                 onblur={() => { if (confirmRemove === provider.id) confirmRemove = ''; }}
                 disabled={savingCred === `${provider.id}-remove`}
               >
-                {savingCred === `${provider.id}-remove` ? 'Removing...' : confirmRemove === provider.id ? 'Click again to remove' : 'Remove key'}
+                {savingCred === `${provider.id}-remove` ? 'Removing...' : confirmRemove === provider.id ? 'Click again to remove' : `Remove ${what}`}
               </button>
             {/if}
           </div>
