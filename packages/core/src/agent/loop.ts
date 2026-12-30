@@ -276,23 +276,29 @@ async function saveImagesToDisk(
   inbound: InboundMessage,
   config: GatewayConfig,
   userIdStr: string,
-): Promise<string[]> {
-  if (!inbound.images || inbound.images.length === 0) return [];
-  const fsMod = await import('node:fs');
-  const pathMod = await import('node:path');
+): Promise<{ fileNames: string[]; relDir: string }> {
   const safeUserId = userIdStr.replace(/[^a-zA-Z0-9_\-]/g, '_');
-  const mediaDir = pathMod.default.join(config.agent.workspace, 'scopes', safeUserId, 'media');
-  fsMod.default.mkdirSync(mediaDir, { recursive: true });
-  const paths: string[] = [];
+  const relDir = path.join('scopes', safeUserId, 'media');
+  if (!inbound.images || inbound.images.length === 0) return { fileNames: [], relDir };
+  const mediaDir = path.join(config.agent.workspace, relDir);
+  fs.mkdirSync(mediaDir, { recursive: true });
+  const fileNames: string[] = [];
   for (const img of inbound.images) {
     const ext = img.mimeType?.split('/')[1]?.replace('jpeg', 'jpg') || 'jpg';
     const filename = `${Date.now()}-${Math.random().toString(36).slice(2, 6)}.${ext}`;
     try {
-      fsMod.default.writeFileSync(pathMod.default.join(mediaDir, filename), Buffer.from(img.data, 'base64'));
-      paths.push(filename);
+      fs.writeFileSync(path.join(mediaDir, filename), Buffer.from(img.data, 'base64'));
+      fileNames.push(filename);
     } catch { /* non-fatal */ }
   }
-  return paths;
+  return { fileNames, relDir };
+}
+
+/** Tell the model where the user's attached images were saved, so tools (e.g. image editing) can open them. */
+function attachedImagesNote(saved: { fileNames: string[]; relDir: string }): string {
+  if (saved.fileNames.length === 0) return '';
+  const paths = saved.fileNames.map(name => path.join(saved.relDir, name)).join(', ');
+  return `\n\n[Attached images saved at: ${paths}]`;
 }
 
 // ─── Stage: Execute a single tool call ───────────────────────
@@ -525,11 +531,28 @@ async function executeToolCalls(
 
 // ─── Stage: Wait for sub-agents ──────────────────────────────
 
-async function drainSubAgents(s: RunState): Promise<void> {
-  if (!s.subagentRegistry.hasPending()) return;
+/**
+ * Pass images and files a sub-agent produced on to this run, so they are
+ * delivered with the reply. The child's loop already checked each one.
+ */
+function forwardSubAgentMedia(s: RunState, childIds: string[], callbacks: AgentRoundCallbacks): void {
+  for (const childId of childIds) {
+    for (const attachment of s.subagentRegistry.get(childId)?.result?.media ?? []) {
+      s.collectedMedia.push(attachment);
+      if (callbacks.onMedia) {
+        try { callbacks.onMedia(attachment); } catch { /* ignore */ }
+      }
+    }
+  }
+}
+
+async function drainSubAgents(s: RunState, callbacks: AgentRoundCallbacks): Promise<void> {
+  // A child can finish while other tools in the batch are still running; it still needs delivering.
+  if (!s.subagentRegistry.hasUndelivered()) return;
   s.reqLog.info({ pending: s.subagentRegistry.size }, 'Waiting for sub-agents to complete');
   await s.subagentRegistry.waitForAll();
   const summaries = s.subagentRegistry.buildResultSummaries();
+  forwardSubAgentMedia(s, summaries.map(summary => summary.childId), callbacks);
   for (const summary of summaries) {
     const spawnMsg = s.messages.find(
       m => m.role === 'tool' && typeof m.content === 'string' &&
@@ -765,12 +788,16 @@ export async function runAgent(
   const caps = getModelCapabilities(model, config);
   const systemPrompt = buildSystemPrompt(config, tools, context.scopeKey, inbound.channel, session.id, hasContextSummary, { supportsVision: caps.supportsVision });
   const history: Message[] = historyRows.map(rowToMessage);
-  const userContent = buildUserContent(inbound.text, inbound.images, caps.supportsVision, sniffBase64Mime);
-  const messages = normalizeMessages(history, userContent);
-
   // ── Save images + persist user message ──────────────────
-  const savedImagePaths = await saveImagesToDisk(inbound, config, context.user?.id || 'anonymous');
-  const persistText = typeof userContent === 'string' ? userContent : inbound.text;
+  const savedImages = await saveImagesToDisk(inbound, config, context.user?.id || 'anonymous');
+  const savedImagePaths = savedImages.fileNames;
+  const imagesNote = attachedImagesNote(savedImages);
+  const userText = inbound.text + imagesNote;
+  const userContent = buildUserContent(userText, inbound.images, caps.supportsVision, sniffBase64Mime);
+  const messages = normalizeMessages(history, userContent);
+  // The saved-path note is for the model only; the stored message is what the user sees in their history.
+  const shownContent = typeof userContent === 'string' ? userContent : inbound.text;
+  const persistText = imagesNote ? shownContent.replace(imagesNote, '') : shownContent;
   const userMsgResult = messageRepo ? await messageRepo.create({
     sessionId: session.id, tenantId, role: 'user', content: persistText,
     metadata: JSON.stringify({
@@ -1005,7 +1032,7 @@ export async function runAgent(
     // would be an orphaned tool_use with no results on the next reload.
     if (context.signal?.aborted) { s.aborted = true; if (onRoundEnd) onRoundEnd(s.round, maxToolRounds); break; }
     await executeToolCalls(response.toolCalls, s, context, callbacks);
-    await drainSubAgents(s);
+    await drainSubAgents(s, callbacks);
 
     // Persist the completed round (assistant tool_use + tool results) so it
     // survives reload/compaction (#184). Skip if cancelled mid-execution: the
