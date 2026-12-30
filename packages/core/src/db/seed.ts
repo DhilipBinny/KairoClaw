@@ -32,6 +32,7 @@ export async function seedDatabase(db: DatabaseAdapter): Promise<{ apiKey?: stri
     { role: 'user', pattern: 'exec', permission: 'power_user' },
     { role: 'user', pattern: 'manage_cron', permission: 'power_user' },
     { role: 'user', pattern: 'browse', permission: 'power_user' },
+    { role: 'user', pattern: 'image_generate', permission: 'power_user' },
     { role: 'user', pattern: 'sandbox_exec', permission: 'allow' },
     { role: 'user', pattern: 'sandbox_read_file', permission: 'allow' },
     { role: 'user', pattern: 'sandbox_write_file', permission: 'allow' },

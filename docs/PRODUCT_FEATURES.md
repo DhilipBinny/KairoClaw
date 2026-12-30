@@ -181,6 +181,7 @@ Built from workspace persona files, automatically loaded:
 | `read_pdf` | Parse and extract PDF content | Path traversal protection |
 | `send_email` | Send email via configured SMTP | Requires SMTP config |
 | `browse` | Full browser automation (19 actions) | SSRF + ad blocking + per-user isolation |
+| `image_generate` | Create or edit images (prompt, reference images, mask) with the provider set as the image model on Providers & Models | Power User only, monthly USD cap, per-user daily limit, scoped input paths, provider errors never surfaced |
 | `spawn_agent` | Launch a sub-agent for parallel tasks | Inherits caller permissions |
 | `kill_agent` | Terminate a running sub-agent | Must own the agent |
 | `sandbox_exec` | Execute commands in Docker container | CapDrop ALL, non-root, PID/memory limits |

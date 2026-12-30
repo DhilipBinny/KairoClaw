@@ -496,7 +496,7 @@
               <div class="form-group">
                 <label class="checkbox-label">
                   <input type="checkbox" bind:checked={onboardElevated} />
-                  Power User (grants exec, cron, file write/delete tools)
+                  Power User (grants exec, cron, file write/delete and image generation tools)
                 </label>
               </div>
               <div class="modal-actions">
