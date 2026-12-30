@@ -7,6 +7,7 @@ import path from 'node:path';
 import type { FastifyPluginAsync } from 'fastify';
 import { requireRole } from '../auth/middleware.js';
 import { getDb, getConfig } from './utils.js';
+import { UsageRepository } from '../db/repositories/usage.js';
 
 // Tables to migrate in FK-safe order
 const MIGRATE_TABLES = [
@@ -113,6 +114,8 @@ export const registerDatabaseRoutes: FastifyPluginAsync = async (app) => {
       // Disable FK checks during migration
       try { await db.run('SET session_replication_role = replica'); } catch { /* SQLite ignores */ }
 
+      // Usage rows from a database older than migration 020 need classifying.
+      let legacyUsage = false;
       for (const table of MIGRATE_TABLES) {
         // Check table exists in SQLite
         const exists = sqliteDb.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name=?").get(table);
@@ -122,6 +125,7 @@ export const registerDatabaseRoutes: FastifyPluginAsync = async (app) => {
         if (rows.length === 0) { migrated[table] = 0; continue; }
 
         const columns = Object.keys(rows[0]);
+        if (table === 'usage_records' && !columns.includes('operation')) legacyUsage = true;
 
         // Clear existing PG data
         await db.run(`DELETE FROM ${table}`);
@@ -146,7 +150,9 @@ export const registerDatabaseRoutes: FastifyPluginAsync = async (app) => {
         }
       }
 
-      // Re-enable FK checks
+      if (legacyUsage) await new UsageRepository(db).backfillLegacyUsage();
+
+    // Re-enable FK checks
       try { await db.run('SET session_replication_role = DEFAULT'); } catch { /* ignore */ }
 
       sqliteDb.close();

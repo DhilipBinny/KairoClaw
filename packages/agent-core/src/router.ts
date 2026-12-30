@@ -138,6 +138,7 @@ export async function classifyByLLM(
 ): Promise<{ tier: 'fast' | 'standard' | 'powerful'; reason: string } | null> {
   try {
     const response = await callLLM({
+      purpose: 'routing',
       messages: [{
         role: 'user',
         content: `Classify this user message for an AI assistant:
