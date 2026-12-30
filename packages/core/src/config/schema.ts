@@ -338,7 +338,13 @@ const modelCapabilityEntrySchema = z.object({
   contextWindow: z.number().default(128000),
   maxOutputTokens: z.number().default(8192),
   timeoutMs: z.number().default(120000),
-  costPer1M: z.object({ input: z.number(), output: z.number() }).nullable().default(null),
+  // Optional cache rates; when absent, see completeCacheRates() in @agw/provider-bridge.
+  costPer1M: z.object({
+    input: z.number(),
+    output: z.number(),
+    cacheRead: z.number().nonnegative().optional(),
+    cacheWrite: z.number().nonnegative().optional(),
+  }).nullable().default(null),
   provider: z.string().default('unknown'),
   supportsVision: z.boolean().default(true),
   supportsToolCalling: z.boolean().default(true),

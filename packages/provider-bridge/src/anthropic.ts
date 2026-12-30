@@ -171,7 +171,9 @@ export class AnthropicProvider implements ProviderInterface {
       const stream = this.client.messages.stream(params, { signal: streamTimeout.signal });
       let text = '';
       const toolCalls: (ToolCall & { _rawArgs?: string })[] = [];
-      let inputTokens = 0;
+      let uncachedInputTokens = 0;
+      let cacheReadTokens = 0;
+      let cacheWriteTokens = 0;
       let outputTokens = 0;
 
       let thinkingText = '';
@@ -209,22 +211,31 @@ export class AnthropicProvider implements ProviderInterface {
           }
         } else if (event.type === 'message_delta') {
           if (event.usage) {
-            outputTokens = event.usage.output_tokens || 0;
+            // Final cumulative usage; input and cache counts here, when
+            // present, supersede the ones from message_start.
+            const usage = event.usage as unknown as Record<string, unknown>;
+            outputTokens = Number(usage.output_tokens) || 0;
+            if (usage.input_tokens != null) uncachedInputTokens = Number(usage.input_tokens) || 0;
+            if (usage.cache_read_input_tokens != null) cacheReadTokens = Number(usage.cache_read_input_tokens) || 0;
+            if (usage.cache_creation_input_tokens != null) cacheWriteTokens = Number(usage.cache_creation_input_tokens) || 0;
           }
         } else if (event.type === 'message_start') {
           if (event.message?.usage) {
-            inputTokens = event.message.usage.input_tokens || 0;
+            // input_tokens excludes cached tokens; cache reads and writes are
+            // reported separately and billed at their own rates.
             const usage = event.message.usage as unknown as Record<string, unknown>;
-            const cacheRead = usage.cache_read_input_tokens as number | undefined;
-            const cacheCreate = usage.cache_creation_input_tokens as number | undefined;
-            if (cacheRead || cacheCreate) {
+            uncachedInputTokens = Number(usage.input_tokens) || 0;
+            cacheReadTokens = Number(usage.cache_read_input_tokens) || 0;
+            cacheWriteTokens = Number(usage.cache_creation_input_tokens) || 0;
+            if (cacheReadTokens || cacheWriteTokens) {
+              const totalInput = uncachedInputTokens + cacheReadTokens + cacheWriteTokens;
               this.log.info({
-                cacheReadTokens: cacheRead || 0,
-                cacheCreationTokens: cacheCreate || 0,
-                inputTokens,
-                cacheHitRate: inputTokens > 0 ? `${(((cacheRead || 0) / inputTokens) * 100).toFixed(1)}%` : '0%',
+                cacheReadTokens,
+                cacheCreationTokens: cacheWriteTokens,
+                inputTokens: totalInput,
+                cacheHitRate: `${((cacheReadTokens / totalInput) * 100).toFixed(1)}%`,
                 category: 'llm',
-              }, `Prompt cache: ${cacheRead || 0} read, ${cacheCreate || 0} created`);
+              }, `Prompt cache: ${cacheReadTokens} read, ${cacheWriteTokens} created`);
             }
           }
         }
@@ -245,7 +256,12 @@ export class AnthropicProvider implements ProviderInterface {
       return {
         text: text || null,
         toolCalls: toolCalls.length > 0 ? toolCalls : null,
-        usage: { inputTokens, outputTokens },
+        usage: {
+          inputTokens: uncachedInputTokens + cacheReadTokens + cacheWriteTokens,
+          outputTokens,
+          cacheReadTokens,
+          cacheWriteTokens,
+        },
         thinkingText: thinkingText || null,
         thinkingBlocks: thinkingBlocks.length > 0 ? thinkingBlocks : undefined,
         ...(parsedOutput !== undefined ? { parsedOutput } : {}),
