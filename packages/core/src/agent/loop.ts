@@ -128,6 +128,8 @@ export interface AgentContext {
   session: SessionRow;
   tenantId: string;
   userId?: string;
+  /** Account usage is billed to; differs from userId in group chats, where it is the sender. Defaults to userId. */
+  billingUserId?: string;
   /** User info for permission checks (role + elevated toggle). */
   user?: { id: string; role: string; elevated: boolean };
   /** Generic LLM call function — decoupled from specific providers. */
@@ -1034,7 +1036,7 @@ export async function runAgent(
     if (costUsd > 0) reqLog.info({ round: s.round, costUsd: +costUsd.toFixed(6), category: 'llm' }, 'Round cost');
     if (s.usageRepo) {
       try {
-        await s.usageRepo.record({ tenantId, userId, sessionId: session.id, model: servedModel, provider, inputTokens: inTok, outputTokens: outTok, costUsd });
+        await s.usageRepo.record({ tenantId, userId: context.billingUserId ?? userId, sessionId: session.id, model: servedModel, provider, inputTokens: inTok, outputTokens: outTok, costUsd });
       } catch (e: unknown) { reqLog.warn({ err: e instanceof Error ? e.message : String(e) }, 'Failed to record usage (non-critical)'); }
     }
 

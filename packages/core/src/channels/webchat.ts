@@ -565,7 +565,7 @@ export const webchatPlugin: FastifyPluginAsync<WebchatPluginOptions> = async (ap
 
           // ── Session list ─────────────────────
           case 'sessions.list': {
-            const sessions = await sessionRepo.listByTenant(tenantId, 100);
+            const sessions = await sessionRepo.listByTenant(tenantId, 100, { channel: 'web' });
             // Show only web chat sessions with actual messages
             // Non-admin users only see their own sessions
             const webSessions = sessions

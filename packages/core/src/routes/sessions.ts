@@ -8,6 +8,7 @@ import { ToolCallRepository } from '../db/repositories/tool-call.js';
 import { UsageRepository } from '../db/repositories/usage.js';
 import { getDb, getTenantId, assertSessionAccess, getConfig } from './utils.js';
 import type { ProgressBus } from '@agw/tool-platform';
+import { SESSION_LIST_DEFAULT, SESSION_LIST_MAX } from '../constants.js';
 
 interface SessionRoutesOptions {
   /**
@@ -25,16 +26,11 @@ export const registerSessionRoutes: FastifyPluginAsync<SessionRoutesOptions> = a
     const db = getDb(request);
     const tenantId = getTenantId(request);
     const repo = new SessionRepository(db);
-    const limit = parseInt((request.query as any)?.limit || '50');
-    let sessions = await repo.listByTenant(tenantId, limit);
-
-    // Filter out internal/cron sessions (sub-agents, scheduled tasks)
-    sessions = sessions.filter(s => s.channel !== 'internal' && s.channel !== 'cron');
-
-    // Filter by user ownership if authenticated (non-admin sees only own sessions)
-    if (request.user?.id && request.user.role !== 'admin') {
-      sessions = sessions.filter(s => s.user_id === request.user!.id);
-    }
+    const requested = Number.parseInt(String((request.query as Record<string, unknown> | undefined)?.limit ?? ''), 10);
+    const limit = requested >= 1 ? Math.min(requested, SESSION_LIST_MAX) : SESSION_LIST_DEFAULT;
+    // Internal/cron sessions (sub-agents, scheduled tasks) are hidden; non-admins see only their own.
+    const ownerOnly = request.user?.id && request.user.role !== 'admin' ? request.user.id : undefined;
+    const sessions = await repo.listByTenant(tenantId, limit, { excludeChannels: ['internal', 'cron'], userId: ownerOnly });
 
     // Batch-fetch first user message for all sessions (avoids N+1 query)
     const sessionIds = sessions.filter(s => s.turns > 0).map(s => s.id);
