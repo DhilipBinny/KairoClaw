@@ -66,13 +66,13 @@ describe('chat budget', () => {
   it('refuses when daily spend reaches the cap and says when it resets', async () => {
     spend(5.01, '2026-12-30T09:00:00.000Z');
     const result = await checkBudget(db, makeConfig({ dailyCapUsd: 5 }), 't1');
-    expect(result).toMatchObject({ allowed: false, reason: 'The daily spending limit has been reached. It resets at midnight (UTC).' });
+    expect(result).toMatchObject({ allowed: false, reason: 'The workspace daily spending limit has been reached. It resets at midnight (UTC).' });
   });
 
   it('refuses when monthly spend reaches the cap', async () => {
     spend(50.5, '2026-12-02T09:00:00.000Z');
     const result = await checkBudget(db, makeConfig({ monthlyCapUsd: 50 }), 't1');
-    expect(result).toMatchObject({ allowed: false, reason: 'The monthly spending limit has been reached. It resets on the 1st (UTC).' });
+    expect(result).toMatchObject({ allowed: false, reason: 'The workspace monthly spending limit has been reached. It resets on the 1st (UTC).' });
   });
 
   it('does not count spend from yesterday against the daily cap', async () => {
@@ -113,10 +113,29 @@ describe('chat budget', () => {
     expect(result).toMatchObject({ allowed: true, dailyUsed: 0 });
   });
 
-  it('uses a per-user cap when provided', async () => {
+  it('refuses a user who reaches their personal cap while the workspace has room', async () => {
     spend(3, '2026-12-30T09:00:00.000Z', 'anthropic', 'user-1');
     const result = await checkBudget(db, makeConfig({ dailyCapUsd: 10 }), 't1', 'user-1', { budget: { dailyCapUsd: 2 } });
-    expect(result.reason).toContain('daily spending limit');
+    expect(result.reason).toBe('Your personal daily spending limit has been reached. It resets at midnight (UTC).');
+  });
+
+  it('measures the workspace cap against everyone\'s spend, not just the sender\'s', async () => {
+    spend(6, '2026-12-30T09:00:00.000Z', 'anthropic', 'user-1');
+    spend(6, '2026-12-30T09:00:00.000Z', 'anthropic', null);
+    const result = await checkBudget(db, makeConfig({ dailyCapUsd: 10 }), 't1', 'user-1');
+    expect(result).toMatchObject({ allowed: false, dailyUsed: 12 });
+  });
+
+  it('does not let a larger personal cap raise the workspace cap', async () => {
+    spend(6, '2026-12-30T09:00:00.000Z', 'anthropic', 'user-1');
+    const result = await checkBudget(db, makeConfig({ dailyCapUsd: 5 }), 't1', 'user-1', { budget: { dailyCapUsd: 50 } });
+    expect(result.reason).toContain('The workspace daily');
+  });
+
+  it('measures a personal cap against only that user\'s spend', async () => {
+    spend(9, '2026-12-30T09:00:00.000Z', 'anthropic', null);
+    const result = await checkBudget(db, makeConfig({}), 't1', 'user-1', { budget: { dailyCapUsd: 2 } });
+    expect(result.allowed).toBe(true);
   });
 
   it('applies a per-user cap even when no tenant cap is set', async () => {
@@ -125,7 +144,7 @@ describe('chat budget', () => {
     expect(result.allowed).toBe(false);
   });
 
-  it('ignores personal caps when there is no user to measure them against (group chats)', async () => {
+  it('ignores personal caps when there is no account to bill (system jobs, unlinked senders)', async () => {
     spend(3, '2026-12-30T09:00:00.000Z');
     const result = await checkBudget(db, makeConfig({}), 't1', undefined, { budget: { dailyCapUsd: 2 } });
     expect(result.allowed).toBe(true);

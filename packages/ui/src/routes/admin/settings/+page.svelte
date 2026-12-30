@@ -467,13 +467,13 @@
           <line x1="12" y1="1" x2="12" y2="23"></line>
           <path d="M17 5H9.5a3.5 3.5 0 0 0 0 7h5a3.5 3.5 0 0 1 0 7H6"></path>
         </svg>
-        Budget
+        Workspace Spending Limits
       </h2>
       <div class="card settings-card">
         <div class="field-row">
           <div class="field-info">
             <label class="field-label" for="budget-dailyCap">Daily Cap (USD)</label>
-            <span class="field-hint">Maximum chat spend per day. 0 = unlimited. When reached, new messages are refused until midnight ({getVal('agent.timezone') || 'UTC'})</span>
+            <span class="field-hint">Maximum chat spend per day for everyone combined. 0 = unlimited. When reached, new messages are refused until midnight ({getVal('agent.timezone') || 'UTC'})</span>
           </div>
           <div class="field-control">
             <div class="input-action">
@@ -499,7 +499,7 @@
         <div class="field-row">
           <div class="field-info">
             <label class="field-label" for="budget-monthlyCap">Monthly Cap (USD)</label>
-            <span class="field-hint">Maximum chat spend per month. 0 = unlimited. When reached, new messages are refused until the 1st ({getVal('agent.timezone') || 'UTC'})</span>
+            <span class="field-hint">Maximum chat spend per month for everyone combined. 0 = unlimited. When reached, new messages are refused until the 1st ({getVal('agent.timezone') || 'UTC'})</span>
           </div>
           <div class="field-control">
             <div class="input-action">
