@@ -29,6 +29,11 @@ export interface SpendReservation {
   /** Pending-count bucket: tenant, user and UTC day. */
   readonly dayKey: string;
   readonly estimateUsd: number;
+  /**
+   * When the call was admitted (ISO). Its cost is recorded with this time, so a
+   * call admitted before midnight UTC counts in the period that admitted it.
+   */
+  readonly admittedAt: string;
 }
 
 export type ReserveResult =
@@ -92,6 +97,7 @@ export class ImageSpendGuard {
     const dayStart = startOfUtcDay(now);
     const monthKey = `${tenantId}|${monthStart}`;
     const dayKey = `${tenantId}|${userId ?? ''}|${dayStart}`;
+    this.pruneExpired(tenantId, monthStart, dayStart);
     const [month, today] = await Promise.all([
       usage.totalsByProviderSuffixSince(tenantId, IMAGE_USAGE_PROVIDER_SUFFIX, monthStart),
       userId
@@ -110,7 +116,22 @@ export class ImageSpendGuard {
 
     this.pendingUsd.set(monthKey, (this.pendingUsd.get(monthKey) ?? 0) + estimateUsd);
     this.pendingCount.set(dayKey, (this.pendingCount.get(dayKey) ?? 0) + 1);
-    return { ok: true, reservation: { tenantId, monthKey, dayKey, estimateUsd } };
+    return { ok: true, reservation: { tenantId, monthKey, dayKey, estimateUsd, admittedAt: now.toISOString() } };
+  }
+
+  /**
+   * Drop this tenant's buckets from earlier periods. Calls still running from
+   * those periods record their cost in their own period, so they no longer
+   * affect the current limits.
+   */
+  private pruneExpired(tenantId: string, monthStart: string, dayStart: string): void {
+    const prefix = `${tenantId}|`;
+    for (const key of this.pendingUsd.keys()) {
+      if (key.startsWith(prefix) && !key.endsWith(`|${monthStart}`)) this.pendingUsd.delete(key);
+    }
+    for (const key of this.pendingCount.keys()) {
+      if (key.startsWith(prefix) && !key.endsWith(`|${dayStart}`)) this.pendingCount.delete(key);
+    }
   }
 
   /**

@@ -247,6 +247,8 @@ async function settle(state: RunState, model: string, usage: ImageUsage, costUsd
     inputTokens: usage.inputTokens,
     outputTokens: usage.outputTokens,
     costUsd,
+    // Same period as the reservation, even if the call finished after midnight UTC.
+    createdAt: state.reservation.admittedAt,
   }));
   if (!recorded) log.error({ model, costUsd }, 'Failed to record image generation cost; it stays counted until restart');
 }

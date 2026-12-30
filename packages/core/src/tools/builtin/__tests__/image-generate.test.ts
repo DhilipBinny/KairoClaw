@@ -116,6 +116,19 @@ describe('image_generate tool', () => {
     expect(fs.readdirSync(shared)).toEqual([]);
   });
 
+  it('records the cost in the period the call was admitted, even if it finishes after midnight', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(new Date('2026-12-31T23:59:59Z'));
+    vi.stubGlobal('fetch', vi.fn(async () => {
+      vi.setSystemTime(new Date('2027-01-01T00:00:05Z'));
+      return new Response(JSON.stringify({ data: [{ b64_json: PNG.toString('base64') }], usage: { input_tokens: 10, output_tokens: 1000 } }), { status: 200 });
+    }));
+    await tool.executor({ prompt: 'x' }, ctx() as never);
+    vi.useRealTimers();
+    const row = await db.get<{ created_at: string }>('SELECT created_at FROM usage_records');
+    expect(row!.created_at.startsWith('2026-12-31')).toBe(true);
+  });
+
   it('waits longer than the provider timeout so a slow paid call is not abandoned', () => {
     expect(tool.timeoutMs).toBeGreaterThan(IMAGE_REQUEST_TIMEOUT_MS);
   });

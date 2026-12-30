@@ -42,8 +42,10 @@ export class UsageRepository {
     inputTokens: number;
     outputTokens: number;
     costUsd?: number;
+    /** ISO timestamp the cost belongs to; defaults to now. */
+    createdAt?: string;
   }): Promise<void> {
-    const now = new Date().toISOString();
+    const now = usage.createdAt ?? new Date().toISOString();
 
     await this.db.run(
       `INSERT INTO usage_records (tenant_id, user_id, session_id, model, provider, input_tokens, output_tokens, cost_usd, created_at)

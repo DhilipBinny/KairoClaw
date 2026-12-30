@@ -61,24 +61,37 @@
     }
   }
 
+  /** True when the new value allows more spending than the old one. */
+  function loosens(path: string, next: unknown, prev: unknown): boolean {
+    if (path.endsWith('Quality')) return QUALITY_OPTIONS.indexOf(next as ImageQualityLevel) > QUALITY_OPTIONS.indexOf(prev as ImageQualityLevel);
+    return Number(next) > Number(prev);
+  }
+
   /**
-   * Changed settings in a safe order. Choosing a model turns the tool on at
-   * once, so when turning it on or switching models the limits go first; when
-   * turning it off the model goes first, so a raised budget never applies to a
-   * model that was meant to be off.
+   * Changed settings in a safe order, so a failed save part-way never leaves a
+   * model running with more allowance than intended. Choosing a model turns
+   * the tool on at once:
+   * - turning it off: the model goes first;
+   * - turning it on: all limits go first;
+   * - switching models: tighter limits, then the model, then looser limits.
    */
   function changedEntries(): Array<[string, unknown]> {
     if (!status) return [];
     const l = status.limits;
-    const limits: Array<[string, unknown, unknown]> = [
+    const limits = ([
       ['tools.imageGeneration.defaultQuality', defaultQuality, l.defaultQuality],
       ['tools.imageGeneration.maxQuality', maxQuality, l.maxQuality],
       ['tools.imageGeneration.monthlyCapUsd', Number(monthlyCapUsd), l.monthlyCapUsd],
       ['tools.imageGeneration.perUserDailyLimit', Number(perUserDailyLimit), l.perUserDailyLimit],
-    ];
-    const modelEntry: [string, unknown, unknown] = ['model.image', model, status.model];
-    const ordered = model === OFF ? [modelEntry, ...limits] : [...limits, modelEntry];
-    return ordered.filter(([, next, prev]) => next !== prev).map(([path, next]) => [path, next]);
+    ] as Array<[string, unknown, unknown]>).filter(([, next, prev]) => next !== prev);
+    const modelEntries: Array<[string, unknown, unknown]> = model !== status.model ? [['model.image', model, status.model]] : [];
+    const tighter = limits.filter(([path, next, prev]) => !loosens(path, next, prev));
+    const looser = limits.filter(([path, next, prev]) => loosens(path, next, prev));
+    let ordered: Array<[string, unknown, unknown]>;
+    if (model === OFF) ordered = [...modelEntries, ...limits];
+    else if (status.model === OFF) ordered = [...limits, ...modelEntries];
+    else ordered = [...tighter, ...modelEntries, ...looser];
+    return ordered.map(([path, next]) => [path, next]);
   }
 
   function validationError(): string | null {
