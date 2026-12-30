@@ -233,6 +233,37 @@ export async function getModelInfo(): Promise<{ primary: ModelInfo; fallback: Mo
 }
 
 // ── Admin: Providers ──────────────────────
+// ── Image generation (model.image on Providers & Models) ──
+
+export type ImageQualityLevel = 'low' | 'medium' | 'high';
+
+export interface ImageGenerationLimits {
+  defaultQuality: ImageQualityLevel;
+  maxQuality: ImageQualityLevel;
+  monthlyCapUsd: number;
+  perUserDailyLimit: number;
+}
+
+export interface ImageGenerationStatus {
+  model: string;
+  providers: Array<{ id: string; hasKey: boolean; customBaseUrl: boolean }>;
+  limits: ImageGenerationLimits;
+  spentThisMonthUsd: number;
+  imagesThisMonth: number;
+}
+
+export async function getImageGenerationStatus(): Promise<ImageGenerationStatus> {
+  return request('/admin/image-generation');
+}
+
+export async function listImageModels(provider: string): Promise<{ models: string[] }> {
+  return request(`/admin/image-generation/models?provider=${encodeURIComponent(provider)}`);
+}
+
+export async function testImageGeneration(model: string): Promise<{ ok: boolean; message: string }> {
+  return request('/admin/image-generation/test', { method: 'POST', body: { model } });
+}
+
 export async function testProvider(data: { provider: string; apiKey?: string; authToken?: string; baseUrl?: string; useExisting?: boolean }): Promise<{ success: boolean; models?: Array<{ id: string; name: string }>; error?: string; authType?: string }> {
   return request('/admin/providers/test', { method: 'POST', body: data });
 }

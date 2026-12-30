@@ -25,6 +25,11 @@ export interface UsageSummary {
 
 const MS_PER_DAY = 86_400_000;
 
+/** LIKE pattern (used with ESCAPE '\\') matching providers that end with the given suffix, e.g. `:image`. */
+export function providerSuffixPattern(suffix: string): string {
+  return `%${suffix.replace(/[\\%_]/g, '\\$&')}`;
+}
+
 export class UsageRepository {
   constructor(private db: DatabaseAdapter) {}
 
@@ -37,8 +42,10 @@ export class UsageRepository {
     inputTokens: number;
     outputTokens: number;
     costUsd?: number;
+    /** ISO timestamp the cost belongs to; defaults to now. */
+    createdAt?: string;
   }): Promise<void> {
-    const now = new Date().toISOString();
+    const now = usage.createdAt ?? new Date().toISOString();
 
     await this.db.run(
       `INSERT INTO usage_records (tenant_id, user_id, session_id, model, provider, input_tokens, output_tokens, cost_usd, created_at)
@@ -55,6 +62,29 @@ export class UsageRepository {
         now,
       ],
     );
+  }
+
+  /**
+   * Cost and record count since a timestamp for providers whose name ends with
+   * `providerSuffix` (e.g. ":image"), optionally for one user. Used for spend caps.
+   */
+  async totalsByProviderSuffixSince(
+    tenantId: string,
+    providerSuffix: string,
+    sinceIso: string,
+    userId?: string,
+  ): Promise<{ cost: number; count: number }> {
+    const pattern = providerSuffixPattern(providerSuffix);
+    const userClause = userId ? ' AND user_id = ?' : '';
+    const params: unknown[] = [tenantId, sinceIso, pattern];
+    if (userId) params.push(userId);
+    const row = await this.db.get<{ cost: number; count: number }>(
+      `SELECT COALESCE(SUM(cost_usd), 0) as cost, COUNT(*) as count
+       FROM usage_records
+       WHERE tenant_id = ? AND created_at >= ? AND provider LIKE ? ESCAPE '\\'${userClause}`,
+      params,
+    );
+    return { cost: Number(row?.cost ?? 0), count: Number(row?.count ?? 0) };
   }
 
   async summarizeByTenant(tenantId: string, days = 30): Promise<UsageSummary> {

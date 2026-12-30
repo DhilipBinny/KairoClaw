@@ -3,6 +3,7 @@
   import { getConfig, testProvider, updateConfig, saveProviderCredentials, getModelInfo, saveModelCapabilities, getProviderStatus, refreshModelCapabilities, getAllModelCapabilities } from '$lib/api';
   import type { ModelInfo, ProviderStatus } from '$lib/api';
   import Badge from '$lib/components/Badge.svelte';
+  import ImageGenerationCard from '$lib/components/ImageGenerationCard.svelte';
 
   interface ProviderConfig {
     apiKey?: string;
@@ -592,6 +593,8 @@
         </div>
       {/if}
     </div>
+
+    <ImageGenerationCard />
 
     <div class="provider-list">
       {#each providers as provider}

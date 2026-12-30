@@ -1,5 +1,7 @@
 import crypto from 'node:crypto';
 import type { DatabaseAdapter } from '../index.js';
+import { providerSuffixPattern } from './usage.js';
+import { IMAGE_USAGE_PROVIDER_SUFFIX } from '../../constants.js';
 
 export interface UserRow {
   id: string;
@@ -124,6 +126,11 @@ export class UserRepository {
     await this.db.transaction(async () => {
       // Cascade: delete sender_links, usage_records, then sessions (messages cascade from sessions), then user
       await this.db.run('DELETE FROM sender_links WHERE user_id = ? AND tenant_id = ?', [id, tenantId]);
+      // Image spend is kept (without the user) so deleting an account does not hand back monthly budget.
+      await this.db.run(
+        "UPDATE usage_records SET user_id = NULL WHERE user_id = ? AND tenant_id = ? AND provider LIKE ? ESCAPE '\\'",
+        [id, tenantId, providerSuffixPattern(IMAGE_USAGE_PROVIDER_SUFFIX)],
+      );
       await this.db.run('DELETE FROM usage_records WHERE user_id = ? AND tenant_id = ?', [id, tenantId]);
       // Nullify user_id on sessions (keep sessions for audit), then delete user
       await this.db.run('UPDATE sessions SET user_id = NULL WHERE user_id = ? AND tenant_id = ?', [id, tenantId]);

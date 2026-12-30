@@ -48,7 +48,7 @@ export const registerConfigRoutes: FastifyPluginAsync<{
     // Allowlist of paths that can be updated via this endpoint
     // NEVER allow: providers.*apiKey, providers.*authToken, gateway.token, any secret fields
     const allowedPaths = [
-      'model.primary', 'model.fallback',
+      'model.primary', 'model.fallback', 'model.image',
       'agent.name', 'agent.timezone', 'agent.maxToolRounds', 'agent.compactionThreshold', 'agent.softCompactionThreshold', 'agent.keepRecentMessages',
       'agent.thinking.enabled', 'agent.thinking.mode', 'agent.thinking.budgetTokens',
       'agent.thinking.showThinking.web', 'agent.thinking.showThinking.telegram', 'agent.thinking.showThinking.whatsapp',
@@ -69,6 +69,8 @@ export const registerConfigRoutes: FastifyPluginAsync<{
       'tools.email.rateLimit.perMinute', 'tools.email.rateLimit.perHour', 'tools.email.rateLimit.perDay', 'tools.email.rateLimit.perRecipientPerHour',
       'tools.transcription.enabled', 'tools.transcription.baseUrl', 'tools.transcription.model', 'tools.transcription.language',
       'tools.browse.enabled', 'tools.browse.remoteAccess',
+      'tools.imageGeneration.defaultQuality', 'tools.imageGeneration.maxQuality',
+      'tools.imageGeneration.monthlyCapUsd', 'tools.imageGeneration.perUserDailyLimit',
       'providers.kairoPremium.enabled', 'providers.kairoPremium.mode', 'providers.kairoPremium.defaultModel',
       'agent.budget.dailyCapUsd', 'agent.budget.monthlyCapUsd', 'agent.budget.enforcement', 'agent.budget.downgradeModel',
       'agent.piiRedaction', 'agent.toolTimeout', 'agent.responseFormat.type',
