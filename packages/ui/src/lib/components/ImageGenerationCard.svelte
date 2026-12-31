@@ -210,7 +210,7 @@
       </div>
     {/if}
     {#if geminiModel}
-      <p class="ig-hint">Gemini sets resolution by quality: low 1K, medium 2K, high 4K (or the largest the model offers). It returns PNG or JPEG as it chooses, and masks are not supported.</p>
+      <p class="ig-hint">Gemini sets resolution by quality: low and medium 1K, high 2K (or the largest the model offers). It returns PNG or JPEG as it chooses, and masks are not supported.</p>
     {/if}
     {#if customBaseUrl}
       <p class="ig-hint ig-warn">This provider uses a custom Base URL. Test only checks that the model is listed, not that the endpoint can generate images.</p>
