@@ -216,16 +216,22 @@ export class UsageRepository {
     };
   }
 
-  /** Models with chat calls recorded without a cost, most calls first. */
-  async unpricedModels(tenantId: string): Promise<Array<{ model: string; provider: string; requests: number }>> {
+  /**
+   * Models with chat calls recorded without a cost, most calls first, and how
+   * many of those calls have token counts (only those can ever be priced).
+   */
+  async unpricedModels(tenantId: string): Promise<Array<{ model: string; provider: string; requests: number; withTokens: number }>> {
     const rows = await this.db.query<Record<string, unknown>>(
-      `SELECT model, MIN(provider) as provider, COUNT(*) as requests
+      `SELECT model, MIN(provider) as provider, COUNT(*) as requests,
+              SUM(CASE WHEN input_tokens > 0 OR output_tokens > 0 THEN 1 ELSE 0 END) as with_tokens
        FROM usage_records
        WHERE tenant_id = ? AND priced = 0 AND operation <> ?
        GROUP BY model ORDER BY requests DESC, model ASC LIMIT ?`,
       [tenantId, IMAGE_OPERATION, UNPRICED_MODELS_LIMIT],
     );
-    return rows.map(r => ({ model: String(r.model), provider: String(r.provider), requests: Number(r.requests) }));
+    return rows.map(r => ({
+      model: String(r.model), provider: String(r.provider), requests: Number(r.requests), withTokens: Number(r.with_tokens ?? 0),
+    }));
   }
 
   /**

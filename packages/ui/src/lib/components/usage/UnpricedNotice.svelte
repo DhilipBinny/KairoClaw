@@ -35,17 +35,21 @@
   <div class="notice" role="status" aria-live="polite">
     <div class="notice-text">
       {#if result}
-        <strong>{result.priced.toLocaleString()} calls priced</strong> at today's rates (an estimate for past calls).
-        {#if result.remaining > 0}
-          {result.remaining.toLocaleString()} still have no price
-          {#if result.unpricedModels.length}({result.unpricedModels.join(', ')}){/if}.
+        <strong>{result.priced.toLocaleString()} calls priced</strong> across all periods, at today's rates
+        (an estimate for past calls).
+        {#if result.modelsNeedingPrice.length}
+          Some calls still have no price ({result.modelsNeedingPrice.join(', ')}).
           <a href={MODEL_PRICES_PATH}>Set a price for these models</a>, then try again.
+        {/if}
+        {#if result.withoutTokens > 0}
+          {result.withoutTokens.toLocaleString()} {result.withoutTokens === 1 ? 'call' : 'calls'} can't be priced
+          because no token counts were recorded for {result.withoutTokens === 1 ? 'it' : 'them'}.
         {/if}
       {:else}
         <strong>{count.toLocaleString()} {count === 1 ? 'call has' : 'calls have'} no price</strong>, so
         {count === 1 ? 'its' : 'their'} cost is not included in the totals.
         {#if canPrice}
-          If their models have a price now, estimate the cost from the stored token counts.
+          If their models have a price now, estimate the cost of all unpriced calls from their stored token counts.
         {:else}
           Your administrator can set prices for these models.
         {/if}

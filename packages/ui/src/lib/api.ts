@@ -319,7 +319,9 @@ export async function getUsage(days = 30): Promise<Record<string, unknown>> {
 }
 
 /** Price calls recorded without a cost, at the current model prices. */
-export async function priceUnpricedUsage(): Promise<{ priced: number; remaining: number; unpricedModels: string[] }> {
+export async function priceUnpricedUsage(): Promise<{
+  priced: number; remaining: number; modelsNeedingPrice: string[]; withoutTokens: number;
+}> {
   return request('/admin/usage/price-unpriced', { method: 'POST' });
 }
 
