@@ -24,7 +24,8 @@ export interface ImageRequest {
   prompt: string;
   size: ImageSize;
   quality: ImageQuality;
-  format: ImageFormat;
+  /** Requested output format. Ignored by models that choose their own format (capabilities.formats is empty). */
+  format?: ImageFormat;
   background: ImageBackground;
   /** Reference images, or the image to edit first. Empty or missing = text-to-image. */
   images?: ImageInput[];
@@ -42,7 +43,10 @@ export interface GeneratedImage {
 
 export interface ImageUsage {
   inputTokens: number;
+  /** All output tokens, including any text or thinking tokens. */
   outputTokens: number;
+  /** The image part of outputTokens, when the provider reports the split; the rest is priced as text. */
+  imageOutputTokens?: number;
 }
 
 export interface ImageResult {
@@ -56,14 +60,28 @@ export interface ImageCapabilities {
   maxInputImages: number;
   supportsMask: boolean;
   supportsTransparentBackground: boolean;
+  /** Formats that can be requested; empty when the model picks its own (the result reports the real type). */
   formats: readonly ImageFormat[];
   sizes: readonly ImageSize[];
+}
+
+export interface ImageCostInput {
+  /** Provider model id without the provider prefix. */
+  model: string;
+  quality: ImageQuality;
+  inputImageCount: number;
+  promptChars: number;
 }
 
 export interface ImageProvider {
   /** Provider id as used in model refs (`openai` in `openai/gpt-image-2.6-flare`). */
   readonly id: string;
-  readonly capabilities: ImageCapabilities;
+  /** What this model can do; options outside it are refused before any money is reserved. */
+  capabilitiesFor(model: string): ImageCapabilities;
+  /** Worst-case cost of one image, reserved against the spending cap before the call. */
+  estimateCostUsd(input: ImageCostInput): number;
+  /** Cost to record after a call, from the reported usage; falls back to the estimate when usage looks unreliable. */
+  recordedCostUsd(model: string, estimateUsd: number, usage: ImageUsage): number;
   /** Text-to-image when request.images is empty, otherwise edit / reference-conditioned generation. */
   generate(request: ImageRequest): Promise<ImageResult>;
   /** Image model ids this account can use, for the admin model picker. */
@@ -72,6 +90,7 @@ export interface ImageProvider {
 
 export interface ImageProviderCredentials {
   apiKey: string;
+  /** Custom address; only providers that allow one (OpenAI) read it. */
   baseUrl?: string;
 }
 

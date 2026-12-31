@@ -12,6 +12,7 @@ import { registerImageGenerationRoutes } from '../image-generation.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const OPENAI_KEY = 'sk-route-test-secret';
+const GEMINI_KEY = 'AIza-route-test-secret';
 
 let app: FastifyInstance;
 let adminKey: string;
@@ -41,7 +42,13 @@ const config = {
   providers: { openai: { apiKey: '', baseUrl: '', defaultModel: 'gpt-4o' } },
   tools: {},
 };
-const secretsStore = { get: (ns: string, key: string) => (ns === 'providers.openai' && key === 'apiKey' ? OPENAI_KEY : undefined) };
+const secrets: Record<string, string> = {};
+const secretsStore = { get: (ns: string, key: string) => secrets[`${ns}.${key}`] };
+const resetSecrets = () => {
+  for (const k of Object.keys(secrets)) delete secrets[k];
+  secrets['providers.openai.apiKey'] = OPENAI_KEY;
+};
+resetSecrets();
 
 beforeAll(async () => {
   const db = createDb();
@@ -54,7 +61,7 @@ beforeAll(async () => {
 });
 
 afterAll(async () => { await app.close(); });
-afterEach(() => { vi.unstubAllGlobals(); });
+afterEach(() => { vi.unstubAllGlobals(); resetSecrets(); });
 
 const get = (url: string, key: string) => app.inject({ method: 'GET', url, headers: { authorization: `Bearer ${key}` } });
 
@@ -66,7 +73,11 @@ describe('image generation admin routes', () => {
 
   it('shows the admin which providers have a key without returning the key', async () => {
     const res = await get('/api/v1/admin/image-generation', adminKey);
-    expect(res.json()).toMatchObject({ model: 'openai/gpt-image-2.6-flare', providers: [{ id: 'openai', hasKey: true }], spentThisMonthUsd: 0 });
+    expect(res.json()).toMatchObject({
+      model: 'openai/gpt-image-2.6-flare',
+      providers: [{ id: 'openai', hasKey: true }, { id: 'gemini', hasKey: false, customBaseUrl: false }],
+      spentThisMonthUsd: 0,
+    });
     expect(res.body).not.toContain(OPENAI_KEY);
   });
 
@@ -93,5 +104,27 @@ describe('image generation admin routes', () => {
     const res = await app.inject({ method: 'POST', url: '/api/v1/admin/image-generation/test', headers: { authorization: `Bearer ${adminKey}` }, payload: {} });
     expect(res.json()).toMatchObject({ ok: true });
     expect(String((fetchFn.mock.calls[0] as unknown[])[0])).toMatch(/\/models$/);
+  });
+
+  it('shows Gemini as keyed when its key is in the secrets store, without returning it', async () => {
+    secrets['providers.gemini.apiKey'] = GEMINI_KEY;
+    const res = await get('/api/v1/admin/image-generation', adminKey);
+    expect(res.json().providers[1]).toEqual({ id: 'gemini', hasKey: true, customBaseUrl: false });
+    expect(res.body).not.toContain(GEMINI_KEY);
+  });
+
+  it('lists only Gemini image models', async () => {
+    secrets['providers.gemini.apiKey'] = GEMINI_KEY;
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({ models: [
+      { name: 'models/gemini-3.8-flash', supportedGenerationMethods: ['generateContent'] },
+      { name: 'models/gemini-nano-banana-3', supportedGenerationMethods: ['generateContent'] },
+    ] }))));
+    const res = await get('/api/v1/admin/image-generation/models?provider=gemini', adminKey);
+    expect(res.json()).toEqual({ models: ['gemini-nano-banana-3'] });
+  });
+
+  it('asks for a Gemini key before listing its models', async () => {
+    const res = await get('/api/v1/admin/image-generation/models?provider=gemini', adminKey);
+    expect(res.statusCode).toBe(400);
   });
 });
