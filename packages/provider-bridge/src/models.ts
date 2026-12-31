@@ -179,6 +179,25 @@ function mergeCapabilities(
   return merged;
 }
 
+/**
+ * Drop one provider's auto-discovered entries that its latest complete model
+ * listing no longer includes, such as models from an address the provider no
+ * longer points at. Admin-edited (manual) entries and other providers' entries
+ * are kept.
+ */
+function pruneUnlistedCapabilities(
+  capabilities: Record<string, Partial<ModelCapabilities>>,
+  provider: string,
+  listedIds: ReadonlySet<string>,
+): Record<string, Partial<ModelCapabilities>> {
+  const kept: Record<string, Partial<ModelCapabilities>> = {};
+  for (const [id, caps] of Object.entries(capabilities)) {
+    const stale = caps.provider === provider && caps.source !== 'manual' && !listedIds.has(id);
+    if (!stale) kept[id] = caps;
+  }
+  return kept;
+}
+
 /** A token count usable in a cost calculation: finite and not negative. */
 function tokenCount(value: number | undefined): number {
   return Number.isFinite(value) && (value as number) > 0 ? Math.floor(value as number) : 0;
@@ -260,4 +279,5 @@ export {
   parseAnthropicModels,
   parseOllamaModel,
   mergeCapabilities,
+  pruneUnlistedCapabilities,
 };
