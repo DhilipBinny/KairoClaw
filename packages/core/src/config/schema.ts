@@ -6,6 +6,8 @@ import {
   ALERT_REPEAT_CRITICAL_MS, ALERT_REPEAT_WARNING_MS, ALERT_RESOLUTION_DELAY_MS,
   ALERT_FAILURE_THRESHOLD, ALERT_RECOVERY_THRESHOLD,
   IMAGE_GEN_DEFAULTS,
+  COMPATIBLE_ENDPOINT_ID_PATTERN, COMPATIBLE_ENDPOINT_NAME_MAX, COMPATIBLE_ENDPOINTS_MAX, MODEL_REF_MAX_LENGTH,
+  RESERVED_PROVIDER_IDS,
 } from '../constants.js';
 
 // ──────────────────────────────────────────────
@@ -46,11 +48,22 @@ const kairoPremiumSchema = z.object({
   defaultModel: z.string().default('claude-sonnet-4-6'),
 });
 
+const compatibleEndpointSchema = z.object({
+  id: z.string().regex(COMPATIBLE_ENDPOINT_ID_PATTERN)
+    .refine(id => !RESERVED_PROVIDER_IDS.includes(id), 'This id is reserved for a built-in provider'),
+  name: z.string().trim().min(1).max(COMPATIBLE_ENDPOINT_NAME_MAX),
+  defaultModel: z.string().max(MODEL_REF_MAX_LENGTH).optional(),
+  localNetwork: z.boolean().optional(),
+});
+
 const providersSchema = z.object({
   anthropic: withObjectDefault(anthropicProviderSchema),
   openai: withObjectDefault(openaiProviderSchema),
   ollama: withObjectDefault(ollamaProviderSchema),
   kairoPremium: withObjectDefault(kairoPremiumSchema),
+  compatible: z.array(compatibleEndpointSchema).max(COMPATIBLE_ENDPOINTS_MAX)
+    .refine(list => new Set(list.map(e => e.id)).size === list.length, 'Endpoint ids must be unique')
+    .default([]),
 });
 
 const gatewayNetworkSchema = z.object({
@@ -357,6 +370,7 @@ const modelCapabilityEntrySchema = z.object({
 
 const modelsCatalogSchema = z.object({
   capabilities: z.record(z.string(), modelCapabilityEntrySchema).default({}),
+  compatibleCapabilities: z.record(z.string(), z.record(z.string(), modelCapabilityEntrySchema)).default({}),
 });
 
 const mcpServerConfigSchema = z.object({
@@ -481,6 +495,7 @@ export const configDefaults: GatewayConfig = {
       baseUrl: '${OLLAMA_BASE_URL}',
       defaultModel: 'llama3.3',
     },
+    compatible: [],
   },
   model: {
     primary: 'anthropic/claude-sonnet-4-6',
@@ -588,6 +603,7 @@ export const configDefaults: GatewayConfig = {
   },
   models: {
     capabilities: {},
+    compatibleCapabilities: {},
   },
   mcp: {
     servers: {},
