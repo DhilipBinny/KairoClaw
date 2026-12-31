@@ -1,5 +1,5 @@
 import type { DatabaseAdapter } from '../index.js';
-import { IMAGE_USAGE_PROVIDER_SUFFIX } from '../../constants.js';
+import { CRON_CHAT_PREFIX, IMAGE_USAGE_PROVIDER_SUFFIX } from '../../constants.js';
 
 export interface UsageRow {
   id: string;
@@ -31,6 +31,19 @@ export function providerSuffixPattern(suffix: string): string {
   return `%${suffix.replace(/[\\%_]/g, '\\$&')}`;
 }
 
+/**
+ * Read summed usage columns as numbers. PostgreSQL returns SUM/COUNT of
+ * integers as strings, which would otherwise concatenate instead of add.
+ */
+function usageTotals(row: Record<string, unknown> | undefined): { input: number; output: number; cost: number; requests: number } {
+  return {
+    input: Number(row?.input ?? 0),
+    output: Number(row?.output ?? 0),
+    cost: Number(row?.cost ?? 0),
+    requests: Number(row?.requests ?? 0),
+  };
+}
+
 export class UsageRepository {
   constructor(private db: DatabaseAdapter) {}
 
@@ -48,9 +61,11 @@ export class UsageRepository {
   }): Promise<void> {
     const now = usage.createdAt ?? new Date().toISOString();
 
+    // The session or user may have been deleted while the reply was generating;
+    // the charge is kept without the dangling reference (sub-select yields NULL).
     await this.db.run(
       `INSERT INTO usage_records (tenant_id, user_id, session_id, model, provider, input_tokens, output_tokens, cost_usd, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+       VALUES (?, (SELECT id FROM users WHERE id = ?), (SELECT id FROM sessions WHERE id = ?), ?, ?, ?, ?, ?, ?)`,
       [
         usage.tenantId,
         usage.userId ?? null,
@@ -89,106 +104,44 @@ export class UsageRepository {
   }
 
   async summarizeByTenant(tenantId: string, days = 30): Promise<UsageSummary> {
-    const cutoff = new Date(Date.now() - days * MS_PER_DAY).toISOString();
-
-    const totals = await this.db.get<{
-      total_input: number; total_output: number; total_cost: number; total_requests: number;
-    }>(
-      `SELECT COALESCE(SUM(input_tokens), 0) as total_input,
-              COALESCE(SUM(output_tokens), 0) as total_output,
-              COALESCE(SUM(cost_usd), 0) as total_cost,
-              COUNT(*) as total_requests
-       FROM usage_records WHERE tenant_id = ? AND created_at >= ?`,
-      [tenantId, cutoff],
-    );
-
-    const byModelRows = await this.db.query<{
-      model: string; input: number; output: number; cost: number; requests: number;
-    }>(
-      `SELECT model,
-              COALESCE(SUM(input_tokens), 0) as input,
-              COALESCE(SUM(output_tokens), 0) as output,
-              COALESCE(SUM(cost_usd), 0) as cost,
-              COUNT(*) as requests
-       FROM usage_records WHERE tenant_id = ? AND created_at >= ?
-       GROUP BY model
-       ORDER BY cost DESC`,
-      [tenantId, cutoff],
-    );
-
-    const byDayRows = await this.db.query<{
-      date: string; input: number; output: number; cost: number; requests: number;
-    }>(
-      `SELECT DATE(created_at) as date,
-              COALESCE(SUM(input_tokens), 0) as input,
-              COALESCE(SUM(output_tokens), 0) as output,
-              COALESCE(SUM(cost_usd), 0) as cost,
-              COUNT(*) as requests
-       FROM usage_records WHERE tenant_id = ? AND created_at >= ?
-       GROUP BY DATE(created_at)
-       ORDER BY date ASC`,
-      [tenantId, cutoff],
-    );
-
-    return {
-      totalInput: totals?.total_input ?? 0,
-      totalOutput: totals?.total_output ?? 0,
-      totalCost: totals?.total_cost ?? 0,
-      totalRequests: totals?.total_requests ?? 0,
-      byModel: byModelRows,
-      byDay: byDayRows,
-    };
+    return this.summarize(tenantId, days);
   }
 
   async summarizeByUser(tenantId: string, userId: string, days = 30): Promise<UsageSummary> {
+    return this.summarize(tenantId, days, userId);
+  }
+
+  /** Totals, per-model and per-day (UTC) usage for a tenant, optionally one user. */
+  private async summarize(tenantId: string, days: number, userId?: string): Promise<UsageSummary> {
     const cutoff = new Date(Date.now() - days * MS_PER_DAY).toISOString();
-
-    const totals = await this.db.get<{
-      total_input: number; total_output: number; total_cost: number; total_requests: number;
-    }>(
-      `SELECT COALESCE(SUM(input_tokens), 0) as total_input,
-              COALESCE(SUM(output_tokens), 0) as total_output,
-              COALESCE(SUM(cost_usd), 0) as total_cost,
-              COUNT(*) as total_requests
-       FROM usage_records WHERE tenant_id = ? AND user_id = ? AND created_at >= ?`,
-      [tenantId, userId, cutoff],
-    );
-
-    const byModelRows = await this.db.query<{
-      model: string; input: number; output: number; cost: number; requests: number;
-    }>(
-      `SELECT model,
-              COALESCE(SUM(input_tokens), 0) as input,
+    const where = `tenant_id = ? AND created_at >= ?${userId ? ' AND user_id = ?' : ''}`;
+    const params: unknown[] = userId ? [tenantId, cutoff, userId] : [tenantId, cutoff];
+    const sums = `COALESCE(SUM(input_tokens), 0) as input,
               COALESCE(SUM(output_tokens), 0) as output,
               COALESCE(SUM(cost_usd), 0) as cost,
-              COUNT(*) as requests
-       FROM usage_records WHERE tenant_id = ? AND user_id = ? AND created_at >= ?
-       GROUP BY model
-       ORDER BY cost DESC`,
-      [tenantId, userId, cutoff],
+              COUNT(*) as requests`;
+
+    const totals = await this.db.get<Record<string, unknown>>(`SELECT ${sums} FROM usage_records WHERE ${where}`, params);
+    const byModel = await this.db.query<Record<string, unknown>>(
+      `SELECT model, ${sums} FROM usage_records WHERE ${where} GROUP BY model ORDER BY cost DESC`,
+      params,
+    );
+    // created_at is ISO-8601 text on both databases, so its first 10 characters
+    // are the UTC date as a plain string (DATE() returns a Date object on PostgreSQL).
+    const byDay = await this.db.query<Record<string, unknown>>(
+      `SELECT SUBSTR(created_at, 1, 10) as date, ${sums} FROM usage_records WHERE ${where}
+       GROUP BY SUBSTR(created_at, 1, 10) ORDER BY date ASC`,
+      params,
     );
 
-    const byDayRows = await this.db.query<{
-      date: string; input: number; output: number; cost: number; requests: number;
-    }>(
-      `SELECT DATE(created_at) as date,
-              COALESCE(SUM(input_tokens), 0) as input,
-              COALESCE(SUM(output_tokens), 0) as output,
-              COALESCE(SUM(cost_usd), 0) as cost,
-              COUNT(*) as requests
-       FROM usage_records WHERE tenant_id = ? AND user_id = ? AND created_at >= ?
-       GROUP BY DATE(created_at)
-       ORDER BY date ASC`,
-      [tenantId, userId, cutoff],
-    );
-
+    const t = usageTotals(totals);
     return {
-      totalInput: totals?.total_input ?? 0,
-      totalOutput: totals?.total_output ?? 0,
-      totalCost: totals?.total_cost ?? 0,
-      totalRequests: totals?.total_requests ?? 0,
-      byModel: byModelRows,
-      byDay: byDayRows,
+      totalInput: t.input,
+      totalOutput: t.output,
+      totalCost: t.cost,
+      totalRequests: t.requests,
+      byModel: byModel.map(r => ({ model: String(r.model), ...usageTotals(r) })),
+      byDay: byDay.map(r => ({ date: String(r.date), ...usageTotals(r) })),
     };
   }
 
@@ -212,28 +165,45 @@ export class UsageRepository {
        GROUP BY session_id`,
       sessionIds,
     );
-    return new Map(rows.map(r => [r.session_id, r.cost]));
+    return new Map(rows.map(r => [r.session_id, Number(r.cost)]));
   }
 
+  /**
+   * Lifetime cost, number of runs and the latest run's cost for each cron job.
+   * Every run gets a fresh `cron:<id>` session, so sessions are runs (including
+   * ones that were refused or failed and cost nothing).
+   */
   async costByCronJobs(tenantId: string): Promise<Map<string, { totalCost: number; lastRunCost: number; runs: number }>> {
-    const rows = await this.db.query<{
-      job_id: string; total_cost: number; runs: number; last_run_cost: number;
-    }>(
-      `SELECT
-         REPLACE(s.chat_id, 'cron:', '') as job_id,
-         COALESCE(SUM(ur.cost_usd), 0) as total_cost,
-         COUNT(DISTINCT s.id) as runs,
-         0 as last_run_cost
-       FROM usage_records ur
-       JOIN sessions s ON ur.session_id = s.id
-       WHERE ur.tenant_id = ? AND s.chat_id LIKE 'cron:%'
+    const pattern = `${CRON_CHAT_PREFIX}%`;
+    const totals = await this.db.query<Record<string, unknown>>(
+      `SELECT s.chat_id, COALESCE(SUM(ur.cost_usd), 0) as total_cost, COUNT(DISTINCT s.id) as runs
+       FROM sessions s
+       LEFT JOIN usage_records ur ON ur.session_id = s.id
+       WHERE s.tenant_id = ? AND s.chat_id LIKE ?
        GROUP BY s.chat_id`,
-      [tenantId],
+      [tenantId, pattern],
     );
+    // Latest run per job: one grouped pass, then a join on (chat_id, created_at)
+    // served by idx_sessions_tenant_chat_created.
+    const lastRuns = await this.db.query<Record<string, unknown>>(
+      `SELECT s.chat_id, COALESCE(SUM(ur.cost_usd), 0) as cost
+       FROM (SELECT chat_id, MAX(created_at) as last_at FROM sessions
+             WHERE tenant_id = ? AND chat_id LIKE ? GROUP BY chat_id) latest
+       JOIN sessions s ON s.tenant_id = ? AND s.chat_id = latest.chat_id AND s.created_at = latest.last_at
+       LEFT JOIN usage_records ur ON ur.session_id = s.id
+       GROUP BY s.chat_id`,
+      [tenantId, pattern, tenantId],
+    );
+    const lastCost = new Map(lastRuns.map(r => [String(r.chat_id), Number(r.cost)]));
 
     const result = new Map<string, { totalCost: number; lastRunCost: number; runs: number }>();
-    for (const row of rows) {
-      result.set(row.job_id, { totalCost: row.total_cost, lastRunCost: row.last_run_cost, runs: row.runs });
+    for (const row of totals) {
+      const chatId = String(row.chat_id);
+      result.set(chatId.slice(CRON_CHAT_PREFIX.length), {
+        totalCost: Number(row.total_cost),
+        lastRunCost: lastCost.get(chatId) ?? 0,
+        runs: Number(row.runs),
+      });
     }
     return result;
   }
@@ -244,9 +214,7 @@ export class UsageRepository {
   }>> {
     const cutoff = new Date(Date.now() - days * MS_PER_DAY).toISOString();
 
-    const userRows = await this.db.query<{
-      user_id: string; user_name: string; input: number; output: number; cost: number; requests: number; last_active: string;
-    }>(
+    const userRows = await this.db.query<Record<string, unknown>>(
       `SELECT ur.user_id,
               COALESCE(u.name, 'Unknown') as user_name,
               COALESCE(SUM(ur.input_tokens), 0) as input,
@@ -257,14 +225,12 @@ export class UsageRepository {
        FROM usage_records ur
        LEFT JOIN users u ON ur.user_id = u.id
        WHERE ur.tenant_id = ? AND ur.created_at >= ? AND ur.user_id IS NOT NULL
-       GROUP BY ur.user_id
+       GROUP BY ur.user_id, u.name
        ORDER BY cost DESC`,
       [tenantId, cutoff],
     );
 
-    const channelRows = await this.db.query<{
-      user_id: string; channel: string; cost: number; requests: number;
-    }>(
+    const channelRows = await this.db.query<Record<string, unknown>>(
       `SELECT ur.user_id,
               COALESCE(s.channel, 'unknown') as channel,
               COALESCE(SUM(ur.cost_usd), 0) as cost,
@@ -279,14 +245,19 @@ export class UsageRepository {
 
     const channelMap = new Map<string, Array<{ channel: string; cost: number; requests: number }>>();
     for (const row of channelRows) {
-      const list = channelMap.get(row.user_id) ?? [];
-      list.push({ channel: row.channel, cost: row.cost, requests: row.requests });
-      channelMap.set(row.user_id, list);
+      const userId = String(row.user_id);
+      const { cost, requests } = usageTotals(row);
+      const list = channelMap.get(userId) ?? [];
+      list.push({ channel: String(row.channel), cost, requests });
+      channelMap.set(userId, list);
     }
 
-    return userRows.map(u => ({
-      ...u,
-      byChannel: channelMap.get(u.user_id) ?? [],
+    return userRows.map(row => ({
+      user_id: String(row.user_id),
+      user_name: String(row.user_name),
+      ...usageTotals(row),
+      last_active: String(row.last_active),
+      byChannel: channelMap.get(String(row.user_id)) ?? [],
     }));
   }
 
@@ -312,7 +283,7 @@ export class UsageRepository {
        WHERE tenant_id = ? AND created_at >= ? AND provider NOT LIKE ? ESCAPE '\\'${userClause}`,
       params,
     );
-    return row?.cost ?? 0;
+    return Number(row?.cost ?? 0);
   }
 }
 

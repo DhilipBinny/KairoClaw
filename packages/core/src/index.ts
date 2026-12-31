@@ -92,7 +92,7 @@ import { registerChannelRoutes } from './routes/channels.js';
 import { registerUserRoutes } from './routes/users.js';
 import { webchatPlugin } from './channels/webchat.js';
 import { AuditService } from './security/audit.js';
-import { DAILY_INTERVAL_MS, IMAGE_GEN_TOOL_NAME, SQLITE_BACKUP_RETENTION, SQLITE_BACKUP_STARTUP_DELAY_MS } from './constants.js';
+import { CRON_CHAT_PREFIX, DAILY_INTERVAL_MS, IMAGE_GEN_TOOL_NAME, SQLITE_BACKUP_RETENTION, SQLITE_BACKUP_STARTUP_DELAY_MS } from './constants.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const monorepoRoot = path.resolve(__dirname, '..', '..', '..');
@@ -460,6 +460,10 @@ async function main(): Promise<void> {
     // resolvedUser is still used for per-request permission checking (AgentContext.user).
     const isGroupChat = chatIdStr.startsWith('telegram:-') || chatIdStr.includes('@g.us');
     const validUserId = isGroupChat ? undefined : resolvedUser?.id;
+    // Spend is billed to the real account behind the message, including the
+    // sender in a group chat, so personal limits cannot be bypassed in groups.
+    // System jobs and unlinked senders bill to the workspace only.
+    const billingUserId = resolvedUser?.id;
 
     // Keyed lookup (indexed) — resolves the chat's session regardless of how
     // many sessions exist. The previous linear scan was capped at 500 and
@@ -602,23 +606,21 @@ async function main(): Promise<void> {
     const sessionId = sessionRow.id;
 
     // ── Budget check ──────────────────────────────────────
-    // Runs when a tenant-wide cap is set, or in a private chat with a signed-in
-    // user (who may have their own cap). Personal caps do not apply in group
-    // chats: group usage is not recorded per user, so it cannot be measured.
-    // checkBudget returns at once when no cap applies.
+    // Runs when a workspace cap is set or the message comes from a known account
+    // (who may have a personal cap). checkBudget returns at once when no cap applies.
     const budgetCfg = (config.agent as { budget?: { dailyCapUsd?: number; monthlyCapUsd?: number } } | undefined)?.budget;
     const tenantCapSet = (budgetCfg?.dailyCapUsd ?? 0) > 0 || (budgetCfg?.monthlyCapUsd ?? 0) > 0;
-    if (tenantCapSet || validUserId) {
-      const userSettings = validUserId
-        ? await db.get<{ settings: string }>('SELECT settings FROM users WHERE id = ?', [validUserId])
+    if (tenantCapSet || billingUserId) {
+      const userSettings = billingUserId
+        ? await db.get<{ settings: string }>('SELECT settings FROM users WHERE id = ?', [billingUserId])
         : undefined;
       let parsedSettings: Record<string, unknown> | undefined;
       try {
         parsedSettings = userSettings?.settings ? JSON.parse(userSettings.settings) as Record<string, unknown> : undefined;
       } catch {
-        _agentLog.warn({ userId: validUserId }, 'Ignoring unreadable user settings for the budget check');
+        _agentLog.warn({ userId: billingUserId }, 'Ignoring unreadable user settings for the budget check');
       }
-      const budgetResult = await checkBudget(db, config, tenantId, validUserId, parsedSettings);
+      const budgetResult = await checkBudget(db, config, tenantId, billingUserId, parsedSettings);
       if (!budgetResult.allowed) {
         return { text: budgetResult.reason ?? 'The spending limit has been reached.', error: true };
       }
@@ -631,6 +633,7 @@ async function main(): Promise<void> {
       session: sessionRow,
       tenantId,
       userId: validUserId,
+      billingUserId,
       // User context for tool permissions + scope isolation. Resolved above by
       // resolvePrincipal (#179):
       // - Resolved user → their actual role from DB
@@ -925,7 +928,7 @@ async function main(): Promise<void> {
       const inbound: InboundMessage = {
         text: promptWithContext,
         channel: job.userId ? 'internal' : 'cron',
-        chatId: `cron:${job.id}`,
+        chatId: `${CRON_CHAT_PREFIX}${job.id}`,
         chatType: 'private',
         userId: cronUserId,
         senderName: 'Cron',

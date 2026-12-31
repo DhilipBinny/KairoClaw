@@ -4,6 +4,7 @@ import { UserRepository } from '../repositories/user.js';
 import { SenderLinkRepository } from '../repositories/sender-link.js';
 import { CronJobRepository } from '../repositories/cron-job.js';
 import { ToolPermissionRepository } from '../repositories/tool-permission.js';
+import { SessionRepository } from '../repositories/session.js';
 // import crypto from 'node:crypto';
 
 let db: TestDb;
@@ -90,6 +91,87 @@ describe('UserRepository', () => {
     // Session preserved but user_id nullified
     const sess = await db.get<{ user_id: string | null }>('SELECT user_id FROM sessions WHERE id = ?', ['sess-1']);
     expect(sess!.user_id).toBeNull();
+  });
+
+  it('hard delete keeps the user\'s chat spend, unlinked from the user', async () => {
+    const user = await repo.create({ tenantId: TENANT, name: 'Spender', apiKeyHash: 'h2' });
+    await db.run(
+      `INSERT INTO usage_records (tenant_id, user_id, model, provider, input_tokens, output_tokens, cost_usd) VALUES (?, ?, 'm', 'anthropic', 10, 10, 2.5)`,
+      [TENANT, user.id],
+    );
+    await repo.hardDelete(user.id, TENANT);
+    const row = await db.get<{ cost: number; user_id: string | null }>('SELECT SUM(cost_usd) as cost, MAX(user_id) as user_id FROM usage_records');
+    expect(row).toEqual({ cost: 2.5, user_id: null });
+  });
+
+  it('hard delete succeeds for a user with tool-call history', async () => {
+    const user = await repo.create({ tenantId: TENANT, name: 'Tools', apiKeyHash: 'h3' });
+    await db.run(`INSERT INTO sessions (id, tenant_id, channel, chat_id) VALUES ('s-tools', ?, 'web', 'web:t')`, [TENANT]);
+    await db.run(`INSERT INTO tool_calls (id, session_id, tenant_id, user_id, tool_name) VALUES ('tc-1', 's-tools', ?, ?, 'exec')`, [TENANT, user.id]);
+    await repo.hardDelete(user.id, TENANT);
+    expect(await repo.getById(user.id, TENANT)).toBeUndefined();
+  });
+
+  it('hard delete removes the user\'s cron jobs so they cannot run as system jobs', async () => {
+    const user = await repo.create({ tenantId: TENANT, name: 'Cron', apiKeyHash: 'h4' });
+    await db.run(
+      `INSERT INTO cron_jobs (id, tenant_id, user_id, name, schedule_type, schedule_value, prompt) VALUES ('job-1', ?, ?, 'n', 'cron', '0 7 * * *', 'p')`,
+      [TENANT, user.id],
+    );
+    await repo.hardDelete(user.id, TENANT);
+    const row = await db.get<{ n: number }>('SELECT COUNT(*) as n FROM cron_jobs');
+    expect(row!.n).toBe(0);
+  });
+});
+
+// ── Session Repository ───────────────────────────────────
+
+describe('SessionRepository', () => {
+  let repo: SessionRepository;
+
+  async function sessionWithSpend(id: string, channel: string, chatId: string): Promise<void> {
+    await db.run(`INSERT INTO sessions (id, tenant_id, channel, chat_id) VALUES (?, ?, ?, ?)`, [id, TENANT, channel, chatId]);
+    await db.run(
+      `INSERT INTO usage_records (tenant_id, session_id, model, provider, input_tokens, output_tokens, cost_usd) VALUES (?, ?, 'm', 'anthropic', 10, 10, 1)`,
+      [TENANT, id],
+    );
+  }
+
+  beforeEach(() => {
+    repo = new SessionRepository(db as any);
+  });
+
+  it('keeps user-owned cron sessions and their spend when cleaning up at startup', async () => {
+    await sessionWithSpend('cron-run', 'internal', 'cron:job-1');
+    await repo.cleanupOrphans();
+    const row = await db.get<{ sessions: number; cost: number }>(
+      `SELECT (SELECT COUNT(*) FROM sessions WHERE id = 'cron-run') as sessions, (SELECT SUM(cost_usd) FROM usage_records) as cost`,
+    );
+    expect(row).toEqual({ sessions: 1, cost: 1 });
+  });
+
+  it('removes leftover sub-agent sessions but keeps their spend', async () => {
+    await sessionWithSpend('child', 'internal', 'subagent:abc');
+    const cleaned = await repo.cleanupOrphans();
+    const row = await db.get<{ cost: number; session_id: string | null }>('SELECT SUM(cost_usd) as cost, MAX(session_id) as session_id FROM usage_records');
+    expect([cleaned, row]).toEqual([1, { cost: 1, session_id: null }]);
+  });
+
+  it('lists conversations even when many newer cron sessions exist', async () => {
+    await db.run(`INSERT INTO sessions (id, tenant_id, channel, chat_id, updated_at) VALUES ('web-1', ?, 'web', 'web:1', '2026-01-01T00:00:00.000Z')`, [TENANT]);
+    await db.run(`INSERT INTO sessions (id, tenant_id, channel, chat_id, updated_at) VALUES ('cron-1', ?, 'internal', 'cron:a', '2026-12-01T00:00:00.000Z')`, [TENANT]);
+    await db.run(`INSERT INTO sessions (id, tenant_id, channel, chat_id, updated_at) VALUES ('cron-2', ?, 'cron', 'cron:b', '2026-12-02T00:00:00.000Z')`, [TENANT]);
+    const listed = await repo.listByTenant(TENANT, 1, { excludeChannels: ['internal', 'cron'] });
+    expect(listed.map(s => s.id)).toEqual(['web-1']);
+  });
+
+  it('keeps spend when a conversation is deleted, so budgets are not handed back', async () => {
+    await sessionWithSpend('chat', 'web', 'web:1');
+    await repo.deleteWithCascade('chat');
+    const row = await db.get<{ sessions: number; cost: number }>(
+      `SELECT (SELECT COUNT(*) FROM sessions) as sessions, (SELECT SUM(cost_usd) FROM usage_records) as cost`,
+    );
+    expect(row).toEqual({ sessions: 0, cost: 1 });
   });
 });
 

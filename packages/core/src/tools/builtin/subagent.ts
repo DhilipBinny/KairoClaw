@@ -16,6 +16,7 @@ import type { SubAgentRegistry } from '../../agent/subagent-registry.js';
 import { backgroundTaskRegistry, type BackgroundTaskRegistry } from '../../agent/background-task-registry.js';
 import { createModuleLogger } from '../../observability/logger.js';
 import { textEnvelope } from '@agw/tool-platform';
+import { SUBAGENT_CHAT_PREFIX } from '../../constants.js';
 
 const log = createModuleLogger('tool');
 
@@ -118,7 +119,7 @@ export const subagentTools: ToolRegistration[] = [
           tenant_id: tenantId,
           user_id: null,
           channel: 'internal',
-          chat_id: `subagent:${childId}`,
+          chat_id: `${SUBAGENT_CHAT_PREFIX}${childId}`,
           model: modelOverride || config.model.primary,
           input_tokens: 0,
           output_tokens: 0,
@@ -132,7 +133,7 @@ export const subagentTools: ToolRegistration[] = [
         const inbound: InboundMessage = {
           text: task,
           channel: 'internal',
-          chatId: `subagent:${childId}`,
+          chatId: `${SUBAGENT_CHAT_PREFIX}${childId}`,
           chatType: 'private',
           userId: 'subagent',
           senderName: 'Parent Agent',

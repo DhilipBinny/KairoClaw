@@ -120,6 +120,12 @@ export class OpenAIProvider implements ProviderInterface {
 
       for await (const chunk of stream) {
         streamTimeout.onActivity();
+        // The usage chunk (stream_options.include_usage) arrives last with an
+        // empty choices array, so read it before skipping chunks without a delta.
+        if (chunk.usage) {
+          inputTokens = chunk.usage.prompt_tokens || 0;
+          outputTokens = chunk.usage.completion_tokens || 0;
+        }
         const delta = chunk.choices?.[0]?.delta;
         if (!delta) continue;
 
@@ -145,11 +151,6 @@ export class OpenAIProvider implements ProviderInterface {
               if (tc.function?.arguments) toolCalls[tc.index].function.arguments += tc.function.arguments;
             }
           }
-        }
-
-        if (chunk.usage) {
-          inputTokens = chunk.usage.prompt_tokens || 0;
-          outputTokens = chunk.usage.completion_tokens || 0;
         }
       }
 

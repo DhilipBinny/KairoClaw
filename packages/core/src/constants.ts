@@ -104,3 +104,17 @@ export const IMAGE_GEN_TOOL_NAME = 'image_generate';
 export const IMAGE_GEN_MAX_INPUT_IMAGES = 10;
 /** Headroom over the provider request timeout, so the tool timeout never fires while a paid call is still running. */
 export const IMAGE_GEN_TOOL_TIMEOUT_MARGIN_MS = 30_000;
+
+/** Chat id prefix of sub-agent sessions (they run in memory; old versions persisted them). */
+export const SUBAGENT_CHAT_PREFIX = 'subagent:';
+
+/** Chat id prefix of cron job sessions (`cron:<jobId>`). */
+export const CRON_CHAT_PREFIX = 'cron:';
+
+/** Allowed range and default for the Usage page reporting window, in days. */
+export const USAGE_DAYS_DEFAULT = 30;
+export const USAGE_DAYS_MAX = 366;
+
+/** Session list page size: default and upper bound for the `limit` query value. */
+export const SESSION_LIST_DEFAULT = 50;
+export const SESSION_LIST_MAX = 200;

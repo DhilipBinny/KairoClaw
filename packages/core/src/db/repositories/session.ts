@@ -1,4 +1,5 @@
 import type { DatabaseAdapter } from '../index.js';
+import { SUBAGENT_CHAT_PREFIX } from '../../constants.js';
 
 export interface SessionRow {
   id: string;
@@ -68,10 +69,27 @@ export class SessionRepository {
     );
   }
 
-  async listByTenant(tenantId: string, limit = 100): Promise<SessionRow[]> {
+  /**
+   * Most recently updated sessions. Filters are applied in SQL before the limit,
+   * so retained cron and sub-agent sessions cannot push conversations out of the list.
+   */
+  async listByTenant(
+    tenantId: string,
+    limit = 100,
+    filter: { excludeChannels?: string[]; channel?: string; userId?: string } = {},
+  ): Promise<SessionRow[]> {
+    const clauses = ['tenant_id = ?'];
+    const params: unknown[] = [tenantId];
+    if (filter.excludeChannels?.length) {
+      clauses.push(`channel NOT IN (${filter.excludeChannels.map(() => '?').join(',')})`);
+      params.push(...filter.excludeChannels);
+    }
+    if (filter.channel) { clauses.push('channel = ?'); params.push(filter.channel); }
+    if (filter.userId) { clauses.push('user_id = ?'); params.push(filter.userId); }
+    params.push(limit);
     return await this.db.query<SessionRow>(
-      'SELECT * FROM sessions WHERE tenant_id = ? ORDER BY updated_at DESC LIMIT ?',
-      [tenantId, limit],
+      `SELECT * FROM sessions WHERE ${clauses.join(' AND ')} ORDER BY updated_at DESC LIMIT ?`,
+      params,
     );
   }
 
@@ -117,19 +135,31 @@ export class SessionRepository {
     }
   }
 
-  /** Delete a session and all child records (tool_calls, usage_records, messages). */
+  /**
+   * Delete a session and its conversation records (tool_calls, messages).
+   * Usage records are kept and only unlinked: spending is a financial record,
+   * and deleting it would hand back budget and erase it from Usage.
+   */
   async deleteWithCascade(id: string): Promise<void> {
     await this.db.transaction(async () => {
       await this.db.run('DELETE FROM tool_calls WHERE session_id = ?', [id]);
-      await this.db.run('DELETE FROM usage_records WHERE session_id = ?', [id]);
+      await this.db.run('UPDATE usage_records SET session_id = NULL WHERE session_id = ?', [id]);
       await this.db.run('DELETE FROM messages WHERE session_id = ?', [id]);
       await this.db.run('DELETE FROM sessions WHERE id = ?', [id]);
     });
   }
 
-  /** Clean up orphaned internal sessions (sub-agents that didn't clean up). Returns count cleaned. */
+  /**
+   * Clean up sub-agent sessions left in the database by older versions (sub-agents
+   * now run in memory). Only `subagent:` chats are touched: user-owned cron jobs
+   * also run on the internal channel and their sessions must survive restarts.
+   * Returns count cleaned.
+   */
   async cleanupOrphans(): Promise<number> {
-    const orphaned = await this.db.query<{ id: string }>('SELECT id FROM sessions WHERE channel = ?', ['internal']);
+    const orphaned = await this.db.query<{ id: string }>(
+      'SELECT id FROM sessions WHERE channel = ? AND chat_id LIKE ?',
+      ['internal', `${SUBAGENT_CHAT_PREFIX}%`],
+    );
     for (const { id } of orphaned) {
       await this.deleteWithCascade(id);
     }
