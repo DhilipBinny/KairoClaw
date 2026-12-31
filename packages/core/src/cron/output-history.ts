@@ -1,6 +1,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import type { ToolExecutionContext } from '@agw/types';
 import type { ToolRegistration } from '@agw/tool-platform';
+import { CRON_CHAT_PREFIX } from '../constants.js';
 
 const CRON_OUTPUT_DIR = 'cron-output';
 const MAX_SUMMARY_LINES = 200;
@@ -87,13 +89,26 @@ export function recordTheme(stateDir: string, jobId: string, theme: string): voi
   trimSummaryFile(summaryPath);
 }
 
+/** Finds a cron job by id (the scheduler's `get`). */
+export type CronJobLookup = (jobId: string) => { variety?: boolean } | null;
+
 /**
- * Create the record_theme tool registration for cron contexts.
- *
- * This tool is only injected during cron execution — it lets the agent
- * declare what theme/topic it chose so future runs can avoid repeating it.
+ * The cron job a tool call belongs to, when it runs inside a variety job.
+ * Derived from the run's own session (chat `cron:<jobId>`), never from the
+ * model's arguments, so concurrent runs each record to their own job.
  */
-export function createRecordThemeTool(stateDir: string, jobId: string): ToolRegistration {
+export function varietyJobId(context: ToolExecutionContext, getJob: CronJobLookup): string | null {
+  const chatId = (context.session as { chat_id?: unknown } | undefined)?.chat_id;
+  if (typeof chatId !== 'string' || !chatId.startsWith(CRON_CHAT_PREFIX)) return null;
+  const jobId = chatId.slice(CRON_CHAT_PREFIX.length);
+  return getJob(jobId)?.variety ? jobId : null;
+}
+
+/**
+ * The record_theme tool, registered once. It lets a variety cron run declare
+ * the theme it chose so future runs of the same job avoid repeating it.
+ */
+export function createRecordThemeTool(stateDir: string, getJob: CronJobLookup): ToolRegistration {
   return {
     definition: {
       name: 'record_theme',
@@ -114,7 +129,9 @@ export function createRecordThemeTool(stateDir: string, jobId: string): ToolRegi
         required: ['theme'],
       },
     },
-    executor: async (args) => {
+    executor: async (args, context) => {
+      const jobId = varietyJobId(context, getJob);
+      if (!jobId) return { error: 'record_theme only works in scheduled tasks with variety turned on' };
       const theme = (args.theme as string || '').trim();
       if (!theme) return { error: 'theme is required' };
       recordTheme(stateDir, jobId, theme);
