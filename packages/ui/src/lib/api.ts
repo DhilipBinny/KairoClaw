@@ -318,6 +318,11 @@ export async function getUsage(days = 30): Promise<Record<string, unknown>> {
   return request(`/admin/usage?days=${days}`);
 }
 
+/** Price calls recorded without a cost, at the current model prices. */
+export async function priceUnpricedUsage(): Promise<{ priced: number; remaining: number; unpricedModels: string[] }> {
+  return request('/admin/usage/price-unpriced', { method: 'POST' });
+}
+
 // ── Admin: Logs ───────────────────────────
 export interface LogEntry { level: string; msg: string; time: number; [key: string]: unknown; }
 export interface LogFile { date: string; file: string; sizeBytes: number; }
