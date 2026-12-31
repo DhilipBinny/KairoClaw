@@ -4,6 +4,7 @@ import os from 'node:os';
 import dotenv from 'dotenv';
 import type { GatewayConfig } from '@agw/types';
 import { configDefaults, parseConfig } from './schema.js';
+import { CREDENTIAL_CONFIG_PATHS } from './credential-env.js';
 
 // ──────────────────────────────────────────────
 // Paths
@@ -33,25 +34,31 @@ for (const envPath of envPaths) {
 
 const ENV_VAR_PATTERN = /\$\{([A-Z_][A-Z0-9_]*)\}/;
 
+/** Config section whose `${VAR}` templates are left for the MCP bridge to fill from saved server secrets. */
+const MCP_CONFIG_SECTION = 'mcp';
+
 /**
- * Resolve `${VAR}` references in config values.
- * Missing env vars resolve to empty string.
+ * Resolve `${VAR}` references in config values. Missing env vars resolve to
+ * an empty string. Placeholders in credential fields always resolve to an
+ * empty string: those values come only from the secrets store. MCP server
+ * templates are kept as written; the bridge resolves them from saved secrets.
  */
-export function resolveEnvVars(obj: unknown): unknown {
+export function resolveEnvVars(obj: unknown, path: readonly string[] = []): unknown {
+  if (path.length === 1 && path[0] === MCP_CONFIG_SECTION) return obj;
   if (typeof obj === 'string') {
-    if (ENV_VAR_PATTERN.test(obj)) {
-      return obj.replace(new RegExp(ENV_VAR_PATTERN.source, 'g'), (_, key: string) => {
-        if (!process.env[key]) console.warn(`[config] Warning: \${${key}} not found in environment`);
-        return process.env[key] || '';
-      });
-    }
-    return obj;
+    if (!ENV_VAR_PATTERN.test(obj)) return obj;
+    const credentialField = CREDENTIAL_CONFIG_PATHS.has(path.join('.'));
+    return obj.replace(new RegExp(ENV_VAR_PATTERN.source, 'g'), (_, key: string) => {
+      if (credentialField) return '';
+      if (!process.env[key]) console.warn(`[config] Warning: \${${key}} not found in environment`);
+      return process.env[key] || '';
+    });
   }
-  if (Array.isArray(obj)) return obj.map((v) => resolveEnvVars(v));
+  if (Array.isArray(obj)) return obj.map((v, i) => resolveEnvVars(v, [...path, String(i)]));
   if (obj && typeof obj === 'object') {
     const out: Record<string, unknown> = {};
     for (const [k, v] of Object.entries(obj as Record<string, unknown>)) {
-      out[k] = resolveEnvVars(v);
+      out[k] = resolveEnvVars(v, [...path, k]);
     }
     return out;
   }

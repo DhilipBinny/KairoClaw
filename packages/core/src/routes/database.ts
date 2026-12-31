@@ -8,6 +8,7 @@ import type { FastifyPluginAsync } from 'fastify';
 import { requireRole } from '../auth/middleware.js';
 import { getDb, getConfig } from './utils.js';
 import { UsageRepository } from '../db/repositories/usage.js';
+import { databaseUrlFromEnv } from '../config/bootstrap-env.js';
 
 // Tables to migrate in FK-safe order
 const MIGRATE_TABLES = [
@@ -24,7 +25,8 @@ export const registerDatabaseRoutes: FastifyPluginAsync = async (app) => {
     const db = getDb(request);
     const stateDir = config._stateDir || '';
 
-    const isPostgres = !!process.env.AGW_DATABASE_URL;
+    const databaseUrl = databaseUrlFromEnv();
+    const isPostgres = !!databaseUrl;
     const sqliteDbPath = path.join(stateDir, 'gateway.db');
     const sqliteExists = fs.existsSync(sqliteDbPath);
     const sqliteMigratedPath = sqliteDbPath + '.migrated';
@@ -68,7 +70,7 @@ export const registerDatabaseRoutes: FastifyPluginAsync = async (app) => {
 
     return {
       type: isPostgres ? 'postgres' : 'sqlite',
-      url: isPostgres ? process.env.AGW_DATABASE_URL?.replace(/:[^:@]+@/, ':***@') : undefined,
+      url: isPostgres ? databaseUrl?.replace(/:[^:@]+@/, ':***@') : undefined,
       counts,
       migration: isPostgres ? {
         available: sqliteExists && !sqliteMigrated,
@@ -86,7 +88,7 @@ export const registerDatabaseRoutes: FastifyPluginAsync = async (app) => {
     const db = getDb(request);
     const stateDir = config._stateDir || '';
 
-    if (!process.env.AGW_DATABASE_URL) {
+    if (!databaseUrlFromEnv()) {
       return reply.code(400).send({ error: 'AGW_DATABASE_URL not set — cannot migrate to PostgreSQL' });
     }
 

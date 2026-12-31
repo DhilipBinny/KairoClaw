@@ -92,8 +92,8 @@ function newOpenAICustomAddress(baseUrl: string | undefined, config: GatewayConf
 
 /**
  * Blank a provider's key and address in config.json so they stay removed after
- * a restart. Blank rather than delete: a missing field is refilled from the
- * built-in defaults, which point at environment variables such as OPENAI_API_KEY.
+ * a restart. Blank rather than delete, so a removed value is never refilled
+ * from the built-in defaults.
  * Returns false when the file could not be updated.
  */
 function removeProviderCredentialsFromFile(config: GatewayConfig, id: RemovableProvider): boolean {
