@@ -36,6 +36,11 @@ export interface ToolCall {
     /** JSON-encoded arguments string. */
     arguments: string;
   };
+  /**
+   * Opaque signature a provider attached to this call (Gemini thinking models),
+   * sent back unchanged when the conversation continues.
+   */
+  thoughtSignature?: string;
 }
 
 /**

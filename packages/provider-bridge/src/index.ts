@@ -1,6 +1,11 @@
 export { ProviderRegistry, type SecretsResolver, type ProviderInfo } from './registry.js';
 export { AnthropicProvider } from './anthropic.js';
 export { OpenAIProvider } from './openai.js';
+export {
+  GeminiProvider, GeminiApiError, geminiError, GEMINI_PROVIDER_ID, GEMINI_SECRETS_NAMESPACE, GEMINI_API_BASE_URL,
+  GEMINI_API_KEY_HEADER, GEMINI_DEFAULT_MODEL, isValidGeminiKeyFormat,
+} from './gemini.js';
+export { isGeminiChatModelId, parseGeminiModels } from './gemini-models.js';
 export { createStreamingTimeout, type StreamingTimeout, type StreamingTimeoutOptions } from './streaming-timeout.js';
 export {
   classifyError, logClassifiedError, getBackoffDelay, setErrorsLogger, CompactionNeededError,
