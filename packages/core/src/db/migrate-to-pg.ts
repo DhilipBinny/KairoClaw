@@ -5,7 +5,7 @@
  * BEHAVIOR:
  *
  *   Triggers when ALL of these are true:
- *   1. AGW_DATABASE_URL is set (PostgreSQL mode)
+ *   1. AGW_DATABASE_URL (or AGW_DATABASE_URL_FILE) is set (PostgreSQL mode)
  *   2. gateway.db exists in stateDir
  *   3. gateway.db.migrated does NOT exist (not already migrated)
  *   4. PostgreSQL tenants table is empty (fresh PG, no data yet)
@@ -47,6 +47,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { DatabaseAdapter } from './index.js';
 import { UsageRepository } from './repositories/usage.js';
+import { databaseUrlFromEnv } from '../config/bootstrap-env.js';
 
 // Tables to migrate in FK-safe order
 const MIGRATE_TABLES = [
@@ -97,7 +98,7 @@ export async function autoMigrateSqliteToPg(
   // ── Guard: only run when all conditions met ──────────
 
   // 1. Must be PostgreSQL mode
-  if (!process.env.AGW_DATABASE_URL) {
+  if (!databaseUrlFromEnv()) {
     return { migrated: false, tables: {}, totalRows: 0 };
   }
 

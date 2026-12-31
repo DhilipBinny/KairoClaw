@@ -36,20 +36,21 @@ describe('resolveProviderEndpoint', () => {
     expect(endpoint.host).toBe('integrate.api.nvidia.com');
   });
 
-  it('includes the environment default the OpenAI SDK would use', () => {
+  it('ignores an OpenAI address set in the environment', () => {
     vi.stubEnv('OPENAI_BASE_URL', 'https://gateway.example/v1');
-    expect(resolveProviderEndpoint('openai', configWith()).host).toBe('gateway.example');
+    expect(resolveProviderEndpoint('openai', configWith())).toMatchObject({ host: 'api.openai.com', official: true });
   });
 
-  it('prefers config over the environment for OpenAI, like the chat registry', () => {
-    vi.stubEnv('OPENAI_BASE_URL', 'https://env.example/v1');
-    expect(resolveProviderEndpoint('openai', configWith({ baseUrl: 'https://config.example/v1' })).host).toBe('config.example');
+  it('ignores an Anthropic address set in the environment', () => {
+    vi.stubEnv('ANTHROPIC_BASE_URL', 'https://env.example');
+    const config = { providers: { anthropic: { apiKey: '', baseUrl: '' } } } as unknown as GatewayConfig;
+    expect(resolveProviderEndpoint('anthropic', config)).toMatchObject({ host: 'api.anthropic.com', official: true });
   });
 
-  it('prefers the environment over config for Anthropic, like the chat registry', () => {
+  it('uses a config address for Anthropic even with an environment address set', () => {
     vi.stubEnv('ANTHROPIC_BASE_URL', 'https://env.example');
     const config = { providers: { anthropic: { apiKey: '', baseUrl: 'https://config.example' } } } as unknown as GatewayConfig;
-    expect(resolveProviderEndpoint('anthropic', config).host).toBe('env.example');
+    expect(resolveProviderEndpoint('anthropic', config).host).toBe('config.example');
   });
 
   it('keeps an explicitly stored official address ahead of the environment', () => {

@@ -73,7 +73,7 @@ export const registerMCPRoutes: FastifyPluginAsync<{ auditService?: AuditService
       const secretsSet = bridge.secretsStore?.getServerSecrets(id) || {};
       const missing = catalogEntry.envVars
         .filter(v => v.required)
-        .filter(v => !userEnv[v.key] && !secretsSet[v.key] && !process.env[v.key]);
+        .filter(v => !userEnv[v.key] && !secretsSet[v.key]);
       if (missing.length > 0) {
         return reply.code(400).send({
           error: `Missing required: ${missing.map(v => v.label).join(', ')}`,
@@ -173,7 +173,7 @@ export const registerMCPRoutes: FastifyPluginAsync<{ auditService?: AuditService
       const secretKeys = bridge.secretsStore?.getSetKeys(id) || {};
       const envStatus: Record<string, boolean> = {};
       for (const spec of entry.envVars) {
-        envStatus[spec.key] = !!secretKeys[spec.key] || !!process.env[spec.key];
+        envStatus[spec.key] = !!secretKeys[spec.key];
       }
       return {
         id,

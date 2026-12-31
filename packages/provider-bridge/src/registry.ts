@@ -61,7 +61,7 @@ export class ProviderRegistry {
     const anthropicApiKey = this.secretsResolver?.get('providers.anthropic', 'apiKey')
       || cfg.anthropic?.apiKey || '';
     const anthropicBaseUrl = this.secretsResolver?.get('providers.anthropic', 'baseUrl')
-      || process.env.ANTHROPIC_BASE_URL || cfg.anthropic?.baseUrl || '';
+      || cfg.anthropic?.baseUrl || '';
 
     if (anthropicApiKey) {
       this.providers.anthropic = new AnthropicProvider(

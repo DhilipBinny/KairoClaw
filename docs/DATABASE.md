@@ -16,6 +16,10 @@ Set one environment variable:
 AGW_DATABASE_URL=postgres://user:password@host:5432/kairoclaw
 ```
 
+To keep the password out of the environment, put the URL in a mounted file
+(for example a Docker or Swarm secret) and point `AGW_DATABASE_URL_FILE` at it.
+The file wins when both are set.
+
 That's it. On first start, tables are created and data is seeded.
 
 ---

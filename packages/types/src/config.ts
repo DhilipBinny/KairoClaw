@@ -12,7 +12,7 @@
 
 /** Anthropic provider configuration. */
 export interface AnthropicProviderConfig {
-  /** API key (standard billing). Resolved from `${ANTHROPIC_API_KEY}`. */
+  /** API key (standard billing). Normally saved in the secrets store from the admin page; never read from the environment. */
   apiKey: string;
   /** Optional proxy base URL. */
   baseUrl: string;
@@ -24,7 +24,7 @@ export interface AnthropicProviderConfig {
 
 /** OpenAI provider configuration. */
 export interface OpenAIProviderConfig {
-  /** API key. Resolved from `${OPENAI_API_KEY}`. */
+  /** API key. Normally saved in the secrets store from the admin page; never read from the environment. */
   apiKey: string;
   /** Optional custom base URL for OpenAI-compatible APIs (NVIDIA, Azure, Together, vLLM). */
   baseUrl: string;
@@ -36,7 +36,7 @@ export interface OpenAIProviderConfig {
 
 /** Ollama provider configuration. */
 export interface OllamaProviderConfig {
-  /** Ollama server URL. Resolved from `${OLLAMA_BASE_URL}`. */
+  /** Ollama server URL. Normally saved in the secrets store from the admin page; never read from the environment. */
   baseUrl: string;
   /** Default model ID. */
   defaultModel: string;
@@ -93,7 +93,7 @@ export interface ProvidersConfig {
 export interface TelegramChannelConfig {
   /** Whether the Telegram bot is enabled. */
   enabled: boolean;
-  /** Bot token. Resolved from `${TELEGRAM_BOT_TOKEN}`. */
+  /** Bot token. Normally saved in the secrets store from the admin page; never read from the environment. */
   botToken: string;
   /** Allowed user/group IDs. Empty array means no restriction. */
   allowFrom: number[];
@@ -194,7 +194,7 @@ export interface ExecToolConfig {
 export interface WebSearchToolConfig {
   /** Whether web search is enabled. */
   enabled: boolean;
-  /** Brave Search API key. Resolved from `${BRAVE_API_KEY}`. */
+  /** Brave Search API key. Normally saved in the secrets store from the admin page; never read from the environment. */
   apiKey: string;
   /** Path to a file containing the API key. */
   apiKeyFile?: string;

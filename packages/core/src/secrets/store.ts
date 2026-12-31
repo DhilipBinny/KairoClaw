@@ -24,6 +24,11 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
+
+/** `${VAR}` reference in an MCP server's env or header values. */
+const MCP_TEMPLATE_PATTERN = /\$\{([A-Z_][A-Z0-9_]*)\}/g;
+/** Characters a header value may not hold (line breaks, NUL). */
+const HEADER_FORBIDDEN_CHARS = /[\r\n\0]/;
 import {
   encryptStore,
   decryptStore,
@@ -71,7 +76,7 @@ export class SecretsStore {
 
   /**
    * One-time migration: plaintext secrets.json → encrypted secrets.enc.
-   * Only runs if secrets.enc doesn't exist and secrets.json does.
+   * Runs whenever secrets.enc doesn't exist yet, including on a fresh install.
    */
   private _migrateToEncrypted(): void {
     if (!this.kek) return;
@@ -85,17 +90,16 @@ export class SecretsStore {
       return;
     }
 
-    // No plaintext to migrate — fresh install
-    if (!fs.existsSync(this.plaintextPath)) return;
-
-    // Read plaintext
+    // Read plaintext. A fresh install (no file, or the empty file the legacy
+    // migration leaves) starts encrypted with no secrets, so keys saved later
+    // are never written in plaintext.
     let plainData: Record<string, Record<string, string>>;
     try {
-      const raw = fs.readFileSync(this.plaintextPath, 'utf8');
-      plainData = JSON.parse(raw);
+      const raw = fs.existsSync(this.plaintextPath) ? fs.readFileSync(this.plaintextPath, 'utf8') : '';
+      plainData = raw.trim() ? JSON.parse(raw) : {};
       if (!plainData || typeof plainData !== 'object') return;
     } catch {
-      return; // corrupt or empty — skip migration
+      return; // corrupt — keep the plaintext file untouched
     }
 
     // Encrypt
@@ -131,7 +135,7 @@ export class SecretsStore {
 
     // Verification passed — delete plaintext
     try { fs.unlinkSync(this.plaintextPath); } catch { /* ignore */ }
-    console.log('[secrets] Migrated secrets to encrypted store (secrets.enc)');
+    console.info('[secrets] Migrated secrets to encrypted store (secrets.enc)');
   }
 
   // ── Core read/write ─────────────────────────────────────
@@ -297,37 +301,42 @@ export class SecretsStore {
 
   /**
    * Resolve env vars for an MCP server.
-   * Priority: secrets store > process.env
-   * Also resolves ${VAR} references in configEnv values.
+   * ${VAR} references in configEnv values resolve from this server's saved
+   * secrets only, never from the gateway's own environment.
    */
   resolveEnv(serverId: string, configEnv: Record<string, string>): Record<string, string> {
     const secrets = this.getServerSecrets(serverId);
-    const resolved: Record<string, string> = {};
+    // Overlay secrets — secrets always win
+    return { ...this.resolveTemplates(serverId, configEnv, secrets), ...secrets };
+  }
 
-    for (const [k, v] of Object.entries(configEnv)) {
-      if (typeof v === 'string') {
-        resolved[k] = v.replace(
-          /\$\{([A-Z_][A-Z0-9_]*)\}/g,
-          (_, ref: string) => {
-            const value = secrets[ref] || process.env[ref] || '';
-            if (!value) {
-              console.warn(
-                `[secrets] resolveEnv(${serverId}): template variable \${${ref}} in key "${k}" could not be resolved`,
-              );
-            }
-            return value;
-          },
-        );
-      } else {
-        resolved[k] = v;
+  /** Resolve ${VAR} templates in an MCP server's HTTP headers from its saved secrets. */
+  resolveHeaders(serverId: string, headers: Record<string, string>): Record<string, string> {
+    const resolved = this.resolveTemplates(serverId, headers, this.getServerSecrets(serverId));
+    for (const [name, value] of Object.entries(resolved)) {
+      // Refuse before fetch sees it: its error message would echo the secret.
+      if (HEADER_FORBIDDEN_CHARS.test(value)) {
+        throw new Error(`MCP server "${serverId}": header "${name}" contains a line break or NUL character`);
       }
     }
+    return resolved;
+  }
 
-    // Overlay secrets — secrets always win
-    for (const [k, v] of Object.entries(secrets)) {
-      resolved[k] = v;
+  private resolveTemplates(
+    serverId: string,
+    values: Record<string, string>,
+    secrets: Record<string, string>,
+  ): Record<string, string> {
+    const resolved: Record<string, string> = {};
+    for (const [k, v] of Object.entries(values)) {
+      resolved[k] = typeof v !== 'string' ? v : v.replace(MCP_TEMPLATE_PATTERN, (_, ref: string) => {
+        const value = secrets[ref] || '';
+        if (!value) {
+          console.warn(`[secrets] ${serverId}: template variable \${${ref}} in key "${k}" could not be resolved`);
+        }
+        return value;
+      });
     }
-
     return resolved;
   }
 }

@@ -12,6 +12,8 @@ async function hasBinary(cmd: string): Promise<boolean> {
 import type { InboundMessage, AgentCallbacks, AgentResult } from '@agw/types';
 import type { Logger } from 'pino';
 import { loadConfig, CONFIG_PATH } from './config/loader.js';
+import { clearCredentialEnv } from './config/credential-env.js';
+import { databaseUrlFromEnv } from './config/bootstrap-env.js';
 import { createDatabase, runMigrations } from './db/index.js';
 import { seedDatabase } from './db/seed.js';
 import { migrateV1Data, migrateDbMcpToConfig } from './db/migrate-v1.js';
@@ -132,8 +134,8 @@ async function main(): Promise<void> {
   }
   const stateDir = process.env.AGW_STATE_DIR || path.join(home!, '.agw');
 
-  // Database config: AGW_DATABASE_URL env var → config.database → default SQLite
-  const dbUrl = process.env.AGW_DATABASE_URL || (config as unknown as Record<string, unknown>).databaseUrl as string | undefined;
+  // Database config: AGW_DATABASE_URL(_FILE) → config.databaseUrl → default SQLite
+  const dbUrl = databaseUrlFromEnv() || (config as unknown as Record<string, unknown>).databaseUrl as string | undefined;
   const dbDialect = dbUrl ? 'postgres' as const : 'sqlite' as const;
   const db = dbUrl
     ? createDatabase({ type: 'postgres', url: dbUrl })
@@ -150,7 +152,7 @@ async function main(): Promise<void> {
       console.error('  POSTGRESQL CONNECTION FAILED');
       console.error(`  ${msg}`);
       console.error('');
-      console.error('  Check AGW_DATABASE_URL:');
+      console.error('  Check AGW_DATABASE_URL (or AGW_DATABASE_URL_FILE):');
       console.error(`  ${dbUrl?.replace(/:[^:@]+@/, ':***@')}`);
       console.error('');
       console.error('  Ensure PostgreSQL is running and accessible.');
@@ -186,15 +188,17 @@ async function main(): Promise<void> {
   } catch { /* non-critical */ }
 
   // 4. Seed database (first run — skipped if migration populated tenants)
-  const { apiKey, isFirstRun } = await seedDatabase(db);
-  if (isFirstRun && apiKey) {
+  const { apiKey, isFirstRun, keyChosen } = await seedDatabase(db);
+  if (isFirstRun && keyChosen) {
+    _bootLog.info('First run: admin created with the key from AGW_ADMIN_KEY');
+  } else if (isFirstRun && apiKey) {
     _bootLog.info([
       '', '='.repeat(60),
       '  FIRST RUN — Your admin API key:',
       `  ${apiKey}`,
       '',
       '  Save this key! It will not be shown again.',
-      '  Tip: Set AGW_ADMIN_KEY env var to choose your own key.',
+      '  Tip: Set AGW_ADMIN_KEY (or AGW_ADMIN_KEY_FILE) to choose your own key.',
       '='.repeat(60), '',
     ].join('\n'));
   }
@@ -260,15 +264,14 @@ async function main(): Promise<void> {
     _bootLog.info('Secrets: encrypted (AES-256-GCM envelope encryption)');
   }
 
-  // 6a. Clear sensitive env vars — secrets are now in encrypted store, not process.env
-  // This prevents leaking tokens to child processes (e.g., Agent SDK subprocess)
-  const sensitiveEnvVars = [
-    'ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN',
-    'OPENAI_API_KEY',
-    'TELEGRAM_BOT_TOKEN', 'BRAVE_API_KEY',
-  ];
-  for (const key of sensitiveEnvVars) {
-    if (process.env[key]) delete process.env[key];
+  // 6a. Credentials come only from the secrets store. Drop the old credential
+  // env vars so the provider SDKs and child processes never pick them up.
+  const ignoredCredentialEnv = clearCredentialEnv();
+  if (ignoredCredentialEnv.length > 0) {
+    _bootLog.warn(
+      { ignored: ignoredCredentialEnv },
+      'Ignoring credential environment variables; enter these keys on the admin pages instead',
+    );
   }
 
   // 6c. Migrate OAuth token from old namespace to kairo premium namespace
@@ -735,7 +738,7 @@ async function main(): Promise<void> {
           broadcastToAdmins,
           checkOutboundAllowed: (channel: 'whatsapp' | 'telegram', recipient: string) =>
             checkOutboundAllowed(channel, recipient, config, db),  // already returns Promise
-          braveApiKey: secretsStore.get('tools.webSearch', 'apiKey') || config.tools?.webSearch?.apiKey || process.env.BRAVE_API_KEY || '',
+          braveApiKey: secretsStore.get('tools.webSearch', 'apiKey') || config.tools?.webSearch?.apiKey || '',
           pluginReloader: () => reloadPlugins(config, toolRegistry, secretsStore, pluginLogger, mediaStore),
           mediaStore,
         };
