@@ -36,17 +36,24 @@ export interface RecordingDependencies {
 const RECORDING = Symbol('recordingCaller');
 type RecordingCaller = CallLLMFn & { [RECORDING]?: true };
 
+/** Provider part of a `provider/model` id. */
+export function usageProvider(model: string): string {
+  return model.split('/')[0] || 'unknown';
+}
+
+/** Local models are free unless an admin has given them a price. */
+export function isFreeModel(model: string, config: GatewayConfig): boolean {
+  return FREE_USAGE_PROVIDERS.includes(usageProvider(model)) && !getModelCapabilities(model, config).costPer1M;
+}
+
 /** What one response cost, and whether that cost is known. */
 export function priceResponse(
   model: string,
   response: ProviderResponse,
   config: GatewayConfig,
 ): { provider: string; costUsd: number; priced: boolean } {
-  const provider = model.split('/')[0] || 'unknown';
-  // Local models are free unless an admin has given them a price.
-  if (FREE_USAGE_PROVIDERS.includes(provider) && !getModelCapabilities(model, config).costPer1M) {
-    return { provider, costUsd: 0, priced: true };
-  }
+  const provider = usageProvider(model);
+  if (isFreeModel(model, config)) return { provider, costUsd: 0, priced: true };
   const usage = normalizeTokenUsage(response.usage);
   // A response without token counts cannot be priced, whatever the model costs.
   if (usage.inputTokens === 0 && usage.outputTokens === 0) return { provider, costUsd: 0, priced: false };

@@ -140,3 +140,23 @@ describe('usage operations, cache tokens and unpriced calls', () => {
     ]);
   });
 });
+
+describe('per-model and per-user unpriced calls', () => {
+  it('reports cache reads and unpriced calls per model', async () => {
+    await repo.record({ tenantId: TENANT, model: 'm', provider: 'anthropic', inputTokens: 10, outputTokens: 1, cacheReadTokens: 4, costUsd: 0.1, createdAt: '2026-12-30T09:00:00.000Z' });
+    await repo.record({ tenantId: TENANT, model: 'm', provider: 'anthropic', inputTokens: 10, outputTokens: 1, priced: false, createdAt: '2026-12-30T09:00:00.000Z' });
+
+    const summary = await repo.summarizeByTenant(TENANT, 30);
+
+    expect(summary.byModel[0]).toMatchObject({ model: 'm', requests: 2, cacheRead: 4, unpriced: 1 });
+  });
+
+  it('reports unpriced calls per user', async () => {
+    await db.run(`INSERT INTO users (id, tenant_id, name, role, api_key_hash) VALUES ('u1', ?, 'Ana', 'user', 'h')`, [TENANT]);
+    await repo.record({ tenantId: TENANT, userId: 'u1', model: 'm', provider: 'x', inputTokens: 10, outputTokens: 1, priced: false, createdAt: '2026-12-30T09:00:00.000Z' });
+
+    const users = await repo.summarizeAllUsers(TENANT, 30);
+
+    expect(users[0]).toMatchObject({ user_id: 'u1', unpriced: 1 });
+  });
+});
