@@ -112,6 +112,11 @@ export const SUBAGENT_CHAT_PREFIX = 'subagent:';
 export const CRON_CHAT_PREFIX = 'cron:';
 
 /** Allowed range and default for the Usage page reporting window, in days. */
+/** Usage record outcomes: completed, cut short with partial usage, or possibly billed after a failure. */
+export const USAGE_OUTCOMES = ['success', 'partial', 'uncertain'] as const;
+export type UsageOutcome = typeof USAGE_OUTCOMES[number];
+/** Providers whose models run locally and cost nothing per token. */
+export const FREE_USAGE_PROVIDERS: readonly string[] = ['ollama'];
 export const USAGE_DAYS_DEFAULT = 30;
 export const USAGE_DAYS_MAX = 366;
 

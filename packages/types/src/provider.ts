@@ -13,10 +13,36 @@ import type { ToolDefinition } from './tool.js';
  * Token usage information returned by a provider.
  */
 export interface TokenUsage {
-  /** Number of input (prompt) tokens consumed. */
+  /**
+   * Total input (prompt) tokens, including any read from or written to the
+   * prompt cache. The same meaning for every provider.
+   */
   inputTokens: number;
   /** Number of output (completion) tokens consumed. */
   outputTokens: number;
+  /** Input tokens served from the prompt cache (a subset of inputTokens). */
+  cacheReadTokens?: number;
+  /** Input tokens written to the prompt cache (a subset of inputTokens). */
+  cacheWriteTokens?: number;
+}
+
+/**
+ * Why an LLM call was made. Set by the caller so spending can be broken down
+ * by what it paid for; an unset purpose falls back to the caller's context.
+ */
+export type ChatPurpose = 'chat' | 'subagent' | 'compaction' | 'memory' | 'routing';
+
+/** What a usage record paid for: an LLM call purpose, or image generation. */
+export type UsageOperation = ChatPurpose | 'image';
+
+/** USD per 1,000,000 tokens. Cache rates are optional; see estimateUsageCost(). */
+export interface TokenRates {
+  input: number;
+  output: number;
+  /** Rate for input tokens served from the prompt cache. */
+  cacheRead?: number;
+  /** Rate for input tokens written to the prompt cache. */
+  cacheWrite?: number;
 }
 
 /**
@@ -133,6 +159,8 @@ export interface ChatArgs {
    * OAuth providers ignore this (tool calls are returned to the agent loop).
    */
   _executeTool?: (name: string, args: Record<string, unknown>) => Promise<string>;
+  /** Why this call is made, for usage accounting. Never affects the request. */
+  purpose?: ChatPurpose;
   /** Maximum tool rounds — passed to SDK provider for maxTurns. */
   _maxToolRounds?: number;
 }
@@ -162,7 +190,7 @@ export interface ModelCapabilities {
   /** Request timeout in milliseconds. */
   timeoutMs: number;
   /** Cost per 1M tokens, or `null` if unknown. */
-  costPer1M: { input: number; output: number } | null;
+  costPer1M: TokenRates | null;
   /** Provider that serves this model. */
   provider: string;
   /** Whether the model can process images in messages. */

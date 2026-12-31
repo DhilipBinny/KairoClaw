@@ -1,5 +1,6 @@
+import type { UsageOperation } from '@agw/types';
 import type { DatabaseAdapter } from '../index.js';
-import { CRON_CHAT_PREFIX, IMAGE_USAGE_PROVIDER_SUFFIX } from '../../constants.js';
+import { CRON_CHAT_PREFIX, FREE_USAGE_PROVIDERS, IMAGE_USAGE_PROVIDER_SUFFIX, type UsageOutcome } from '../../constants.js';
 
 export interface UsageRow {
   id: string;
@@ -11,6 +12,11 @@ export interface UsageRow {
   input_tokens: number;
   output_tokens: number;
   cost_usd: number;
+  operation: UsageOperation;
+  cache_read_tokens: number;
+  cache_write_tokens: number;
+  priced: number;
+  outcome: UsageOutcome;
   created_at: string;
 }
 
@@ -19,6 +25,11 @@ export interface UsageSummary {
   totalOutput: number;
   totalCost: number;
   totalRequests: number;
+  totalCacheRead: number;
+  totalCacheWrite: number;
+  /** Calls whose cost is unknown (counted in requests, not in cost). */
+  unpricedRequests: number;
+  byOperation: Array<{ operation: string; cost: number; requests: number }>;
   byModel: Array<{ model: string; input: number; output: number; cost: number; requests: number }>;
   byDay: Array<{ date: string; input: number; output: number; cost: number; requests: number }>;
   byUser?: Array<{ user_id: string; user_name: string; input: number; output: number; cost: number; requests: number; last_active: string }>;
@@ -56,6 +67,13 @@ export class UsageRepository {
     inputTokens: number;
     outputTokens: number;
     costUsd?: number;
+    /** What the call paid for; defaults to chat. */
+    operation?: UsageOperation;
+    cacheReadTokens?: number;
+    cacheWriteTokens?: number;
+    /** False when the cost is unknown; costUsd is then stored as 0. */
+    priced?: boolean;
+    outcome?: UsageOutcome;
     /** ISO timestamp the cost belongs to; defaults to now. */
     createdAt?: string;
   }): Promise<void> {
@@ -64,8 +82,9 @@ export class UsageRepository {
     // The session or user may have been deleted while the reply was generating;
     // the charge is kept without the dangling reference (sub-select yields NULL).
     await this.db.run(
-      `INSERT INTO usage_records (tenant_id, user_id, session_id, model, provider, input_tokens, output_tokens, cost_usd, created_at)
-       VALUES (?, (SELECT id FROM users WHERE id = ?), (SELECT id FROM sessions WHERE id = ?), ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO usage_records (tenant_id, user_id, session_id, model, provider, input_tokens, output_tokens, cost_usd,
+         operation, cache_read_tokens, cache_write_tokens, priced, outcome, created_at)
+       VALUES (?, (SELECT id FROM users WHERE id = ?), (SELECT id FROM sessions WHERE id = ?), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         usage.tenantId,
         usage.userId ?? null,
@@ -75,8 +94,31 @@ export class UsageRepository {
         usage.inputTokens,
         usage.outputTokens,
         usage.costUsd ?? 0,
+        usage.operation ?? 'chat',
+        usage.cacheReadTokens ?? 0,
+        usage.cacheWriteTokens ?? 0,
+        usage.priced === false ? 0 : 1,
+        usage.outcome ?? 'success',
         now,
       ],
+    );
+  }
+
+  /**
+   * Classify usage rows copied from a database older than migration 020, which
+   * arrive with the column defaults: mark image rows and $0 chat rows from
+   * paid providers as unpriced, as the migration does for existing rows.
+   */
+  async backfillLegacyUsage(): Promise<void> {
+    await this.db.run(
+      `UPDATE usage_records SET operation = 'image' WHERE provider LIKE ? ESCAPE '\\'`,
+      [providerSuffixPattern(IMAGE_USAGE_PROVIDER_SUFFIX)],
+    );
+    const free = FREE_USAGE_PROVIDERS.map(() => '?').join(', ');
+    await this.db.run(
+      `UPDATE usage_records SET priced = 0
+       WHERE operation = 'chat' AND COALESCE(cost_usd, 0) = 0 AND provider NOT IN (${free})`,
+      [...FREE_USAGE_PROVIDERS],
     );
   }
 
@@ -121,7 +163,18 @@ export class UsageRepository {
               COALESCE(SUM(cost_usd), 0) as cost,
               COUNT(*) as requests`;
 
-    const totals = await this.db.get<Record<string, unknown>>(`SELECT ${sums} FROM usage_records WHERE ${where}`, params);
+    const totals = await this.db.get<Record<string, unknown>>(
+      `SELECT ${sums},
+              COALESCE(SUM(cache_read_tokens), 0) as cache_read,
+              COALESCE(SUM(cache_write_tokens), 0) as cache_write,
+              COALESCE(SUM(1 - priced), 0) as unpriced
+       FROM usage_records WHERE ${where}`,
+      params,
+    );
+    const byOperation = await this.db.query<Record<string, unknown>>(
+      `SELECT operation, ${sums} FROM usage_records WHERE ${where} GROUP BY operation ORDER BY cost DESC`,
+      params,
+    );
     const byModel = await this.db.query<Record<string, unknown>>(
       `SELECT model, ${sums} FROM usage_records WHERE ${where} GROUP BY model ORDER BY cost DESC`,
       params,
@@ -140,16 +193,24 @@ export class UsageRepository {
       totalOutput: t.output,
       totalCost: t.cost,
       totalRequests: t.requests,
+      totalCacheRead: Number(totals?.cache_read ?? 0),
+      totalCacheWrite: Number(totals?.cache_write ?? 0),
+      unpricedRequests: Number(totals?.unpriced ?? 0),
+      byOperation: byOperation.map(r => {
+        const o = usageTotals(r);
+        return { operation: String(r.operation), cost: o.cost, requests: o.requests };
+      }),
       byModel: byModel.map(r => ({ model: String(r.model), ...usageTotals(r) })),
       byDay: byDay.map(r => ({ date: String(r.date), ...usageTotals(r) })),
     };
   }
 
-  async listBySession(sessionId: string): Promise<Array<{
-    model: string; provider: string; input_tokens: number; output_tokens: number; cost_usd: number; created_at: string;
-  }>> {
+  async listBySession(sessionId: string): Promise<Array<Pick<UsageRow,
+    'model' | 'provider' | 'input_tokens' | 'output_tokens' | 'cost_usd' | 'operation' | 'cache_read_tokens'
+    | 'cache_write_tokens' | 'priced' | 'outcome' | 'created_at'>>> {
     return this.db.query(
-      `SELECT model, provider, input_tokens, output_tokens, cost_usd, created_at
+      `SELECT model, provider, input_tokens, output_tokens, cost_usd, operation, cache_read_tokens,
+              cache_write_tokens, priced, outcome, created_at
        FROM usage_records WHERE session_id = ?
        ORDER BY created_at ASC`,
       [sessionId],

@@ -46,6 +46,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import type { DatabaseAdapter } from './index.js';
+import { UsageRepository } from './repositories/usage.js';
 
 // Tables to migrate in FK-safe order
 const MIGRATE_TABLES = [
@@ -119,7 +120,7 @@ export async function autoMigrateSqliteToPg(
 
   // ── All conditions met — migrate ──────────────────────
 
-  console.log('[db] Auto-migrating SQLite → PostgreSQL...');
+  console.info('[db] Auto-migrating SQLite → PostgreSQL...');
 
   // Open SQLite read-only using better-sqlite3 (already a dependency)
   const { createRequire } = await import('node:module');
@@ -137,6 +138,8 @@ export async function autoMigrateSqliteToPg(
     // Disable FK checks (handles orphaned data from SQLite)
     try { await db.run('SET session_replication_role = replica'); } catch { /* SQLite ignores */ }
 
+    // Usage rows from a database older than migration 020 need classifying.
+    let legacyUsage = false;
     for (const table of MIGRATE_TABLES) {
       // Check table exists in SQLite
       const exists = sqliteDb.prepare(
@@ -148,6 +151,7 @@ export async function autoMigrateSqliteToPg(
       if (rows.length === 0) { result[table] = 0; continue; }
 
       const columns = Object.keys(rows[0]);
+      if (table === 'usage_records' && !columns.includes('operation')) legacyUsage = true;
 
       // Clear any partial data in PG (in case of retry after failed attempt)
       await db.run(`DELETE FROM ${table}`);
@@ -175,6 +179,8 @@ export async function autoMigrateSqliteToPg(
       }
     }
 
+    if (legacyUsage) await new UsageRepository(db).backfillLegacyUsage();
+
     // Re-enable FK checks
     try { await db.run('SET session_replication_role = DEFAULT'); } catch { /* ignore */ }
 
@@ -183,9 +189,9 @@ export async function autoMigrateSqliteToPg(
     // Rename gateway.db → gateway.db.migrated (backup, not deleted)
     fs.renameSync(sqliteDbPath, migratedPath);
 
-    console.log(`[db] Migration complete: ${totalRows} rows across ${Object.keys(result).filter(k => result[k] > 0).length} tables`);
+    console.info(`[db] Migration complete: ${totalRows} rows across ${Object.keys(result).filter(k => result[k] > 0).length} tables`);
     for (const [table, count] of Object.entries(result)) {
-      if (count > 0) console.log(`  ${table}: ${count} rows`);
+      if (count > 0) console.info(`  ${table}: ${count} rows`);
     }
 
     return { migrated: true, tables: result, totalRows };

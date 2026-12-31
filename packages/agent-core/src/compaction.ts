@@ -159,6 +159,7 @@ ${conversationText}
 
   try {
     const response = await callLLM({
+      purpose: 'compaction',
       messages: [{ role: 'user', content: summarizationPrompt }],
       model,
       systemPrompt: 'You are a conversation summarizer. First reason through the conversation in <analysis> tags, then produce a structured summary with exactly four markdown sections: ## Active Tasks, ## Resolved Topics, ## Key Facts, ## Current Work. Be factual and concise. Do not add commentary or preamble outside the sections.',

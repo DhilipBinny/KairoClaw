@@ -353,3 +353,30 @@ describe('provider credential removal', () => {
     expect(res.statusCode).toBe(400);
   });
 });
+
+describe('model price overrides', () => {
+  const url = '/api/v1/admin/models/capabilities';
+
+  it('refuses a negative price without saving it', async () => {
+    const res = await send('PATCH', url, { modelId: 'claude-sonnet-4-6', capabilities: { costPer1M: { input: 3, output: 15, cacheRead: -1 } } });
+
+    expect(res.statusCode).toBe(400);
+    const file = JSON.parse(fs.readFileSync(path.join(stateDir, 'config.json'), 'utf8'));
+    expect(file.models?.capabilities?.['claude-sonnet-4-6']).toBeUndefined();
+  });
+
+  it('saves valid prices', async () => {
+    const res = await send('PATCH', url, { modelId: 'claude-sonnet-4-6', capabilities: { costPer1M: { input: 3, output: 15 } } });
+
+    expect(res.statusCode).toBe(200);
+  });
+
+  it('keeps an explicit cache rate when prices are saved again with the same input price', async () => {
+    await send('PATCH', url, { modelId: 'claude-opus-5-6', capabilities: { costPer1M: { input: 4, output: 20, cacheRead: 0.3 } } });
+
+    await send('PATCH', url, { modelId: 'claude-opus-5-6', capabilities: { costPer1M: { input: 4, output: 25 } } });
+
+    const file = JSON.parse(fs.readFileSync(path.join(stateDir, 'config.json'), 'utf8'));
+    expect(file.models.capabilities['claude-opus-5-6'].costPer1M).toEqual({ input: 4, output: 25, cacheRead: 0.3 });
+  });
+});
