@@ -73,6 +73,12 @@ describe('OpenAIImageProvider.generate', () => {
     expect(body.mask).toEqual({ image_url: `data:image/png;base64,${PNG.toString('base64')}` });
   });
 
+  it('defaults to PNG when no format is given, including for a transparent background', async () => {
+    const fetchFn = mockFetch(okImage());
+    await new OpenAIImageProvider({ apiKey: FAKE_KEY }).generate(baseRequest({ format: undefined, background: 'transparent' }));
+    expect(sentBody(fetchFn)).toMatchObject({ output_format: 'png', background: 'transparent' });
+  });
+
   it('asks OpenAI not to store edits of user images', async () => {
     const fetchFn = mockFetch(okImage());
     await new OpenAIImageProvider({ apiKey: FAKE_KEY }).generate(baseRequest({ images: [{ data: PNG, mimeType: 'image/png' }] }));

@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import type { GatewayConfig } from '@agw/types';
-import { resolveImageCredentials, resolveImageProvider, type SecretsReader } from '../provider.js';
+import { resolveImageCredentials, resolveImageProvider, usesCustomImageEndpoint, type SecretsReader } from '../provider.js';
 
 function config(image: string, openaiKey = '', baseUrl = ''): GatewayConfig {
   return {
@@ -45,5 +45,28 @@ describe('resolveImageProvider', () => {
 
   it('returns null for a provider without an image adapter', () => {
     expect(resolveImageProvider(config('anthropic/claude-sonnet-4-6', 'sk-x'))).toBeNull();
+  });
+});
+
+describe('Gemini image credentials', () => {
+  it('reads the key from the secrets store only, with no address', () => {
+    const creds = resolveImageCredentials('gemini', config(''), secrets({ 'providers.gemini.apiKey': 'AIza-secret' }));
+    expect(creds).toEqual({ apiKey: 'AIza-secret' });
+  });
+
+  it('returns null when no Gemini key is saved', () => {
+    expect(resolveImageCredentials('gemini', config('', 'sk-openai'))).toBeNull();
+  });
+
+  it('resolves a gemini/<model> image model to the Gemini adapter', () => {
+    const resolved = resolveImageProvider(config('gemini/gemini-nano-banana-3'), secrets({ 'providers.gemini.apiKey': 'AIza-secret' }));
+    expect([resolved?.provider.id, resolved?.ref.model]).toEqual(['gemini', 'gemini-nano-banana-3']);
+  });
+
+  it('never reports a custom endpoint for Gemini', () => {
+    expect([
+      usesCustomImageEndpoint('gemini', config('')),
+      usesCustomImageEndpoint('openai', config('', 'sk-x', 'https://proxy.example/v1')),
+    ]).toEqual([false, true]);
   });
 });

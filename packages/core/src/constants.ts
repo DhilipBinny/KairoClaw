@@ -117,9 +117,7 @@ export const MODEL_REF_MAX_LENGTH = 100;
 export const COMPATIBLE_MODELS_MAX = 2_000;
 /** Timeout for an OpenAI-compatible endpoint's model list or test request. */
 export const COMPATIBLE_REQUEST_TIMEOUT_MS = 10_000;
-/** Gemini models.list: page size (the API maximum), page cap, and request timeout. */
-export const GEMINI_LIST_PAGE_SIZE = 1_000;
-export const GEMINI_LIST_MAX_PAGES = 5;
+/** Timeout for each Gemini models.list page (key checks, model refresh, diagnostics). */
 export const GEMINI_REQUEST_TIMEOUT_MS = 10_000;
 
 /** Chat id prefix of sub-agent sessions (they run in memory; old versions persisted them). */

@@ -5,7 +5,8 @@ export {
   GeminiProvider, GeminiApiError, geminiError, GEMINI_PROVIDER_ID, GEMINI_SECRETS_NAMESPACE, GEMINI_API_BASE_URL,
   GEMINI_API_KEY_HEADER, GEMINI_DEFAULT_MODEL, isValidGeminiKeyFormat,
 } from './gemini.js';
-export { isGeminiChatModelId, parseGeminiModels } from './gemini-models.js';
+export { isGeminiChatModelId, parseGeminiModels, type GeminiModelInfo } from './gemini-models.js';
+export { fetchGeminiModelList, type GeminiListOptions } from './gemini-list.js';
 export { createStreamingTimeout, type StreamingTimeout, type StreamingTimeoutOptions } from './streaming-timeout.js';
 export {
   classifyError, logClassifiedError, getBackoffDelay, setErrorsLogger, CompactionNeededError,

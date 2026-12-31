@@ -8,16 +8,18 @@
  * API reference: https://developers.openai.com/api/reference/resources/images
  */
 import {
-  OPENAI_DEFAULT_BASE_URL, OPENAI_MAX_INPUT_IMAGES,
-  IMAGE_MAX_PROMPT_CHARS, IMAGE_MAX_INPUT_BYTES, IMAGE_MAX_RESPONSE_BYTES,
+  OPENAI_DEFAULT_BASE_URL, OPENAI_MAX_INPUT_IMAGES, IMAGE_SIZES,
+  IMAGE_MAX_PROMPT_CHARS, IMAGE_MAX_INPUT_BYTES,
   IMAGE_REQUEST_TIMEOUT_MS, IMAGE_LIST_MODELS_TIMEOUT_MS, IMAGE_LOOPBACK_HOSTS, IMAGE_MAX_ERROR_BODY_BYTES,
 } from './constants.js';
+import { fetchImageApi, imageError, readErrorJson, readImageJson, statusMaybeBilled } from './http.js';
 import { sniffImageMime } from './mime.js';
 import { isOpenAIImageModelId } from './models.js';
+import { estimateImageCostUsd, recordedImageCostUsd } from './pricing.js';
 import {
   ImageProviderError,
-  type ImageCapabilities, type ImageInput, type ImageProvider, type ImageProviderCredentials,
-  type ImageRequest, type ImageResult, type ImageErrorCode,
+  type ImageCapabilities, type ImageCostInput, type ImageInput, type ImageProvider, type ImageProviderCredentials,
+  type ImageRequest, type ImageResult, type ImageErrorCode, type ImageUsage,
 } from './types.js';
 
 const CAPABILITIES: ImageCapabilities = {
@@ -25,26 +27,15 @@ const CAPABILITIES: ImageCapabilities = {
   supportsMask: true,
   supportsTransparentBackground: true,
   formats: ['png', 'jpeg', 'webp'],
-  sizes: ['auto', '1024x1024', '1536x1024', '1024x1536'],
+  sizes: IMAGE_SIZES,
 };
+
+const DEFAULT_FORMAT = 'png';
 
 /** Formats that can carry an alpha channel. */
 const TRANSPARENT_FORMATS = new Set(['png', 'webp']);
 
 const MODERATION_CODES = new Set(['moderation_blocked', 'content_policy_violation']);
-
-/**
- * Gateway errors from a proxy in front of the provider: the upstream request
- * may still have completed and been billed.
- */
-const AMBIGUOUS_GATEWAY_STATUSES = new Set([502, 504]);
-
-/** Network errors raised before the request left this machine, so nothing can have been billed. */
-const PRE_SEND_NETWORK_CODES = new Set([
-  'ECONNREFUSED', 'ENOTFOUND', 'EAI_AGAIN', 'EHOSTUNREACH', 'ENETUNREACH', 'UND_ERR_CONNECT_TIMEOUT',
-  'CERT_HAS_EXPIRED', 'DEPTH_ZERO_SELF_SIGNED_CERT', 'SELF_SIGNED_CERT_IN_CHAIN', 'UNABLE_TO_VERIFY_LEAF_SIGNATURE',
-  'ERR_TLS_CERT_ALTNAME_INVALID',
-]);
 
 interface OpenAIImageResponse {
   data?: Array<{ b64_json?: string }>;
@@ -75,7 +66,7 @@ function validateRequest(req: ImageRequest): void {
   if (req.mask && req.mask.mimeType !== 'image/png') {
     throw new ImageProviderError('invalid_request', 'The mask must be a PNG with transparency');
   }
-  if (req.background === 'transparent' && !TRANSPARENT_FORMATS.has(req.format)) {
+  if (req.background === 'transparent' && !TRANSPARENT_FORMATS.has(req.format ?? DEFAULT_FORMAT)) {
     throw new ImageProviderError('invalid_request', 'A transparent background needs PNG or WebP output');
   }
   for (const image of [...images, ...(req.mask ? [req.mask] : [])]) {
@@ -92,7 +83,7 @@ function buildBody(req: ImageRequest): Record<string, unknown> {
     n: 1,
     size: req.size,
     quality: req.quality,
-    output_format: req.format,
+    output_format: req.format ?? DEFAULT_FORMAT,
     background: req.background,
   };
   if (req.safetyIdentifier) body.safety_identifier = req.safetyIdentifier;
@@ -117,33 +108,6 @@ function codeForStatus(status: number, errorBody: OpenAIErrorBody | null): Image
   return 'unavailable';
 }
 
-const MESSAGES: Record<ImageErrorCode, string> = {
-  not_configured: 'Image generation is not configured',
-  auth: 'The image provider rejected the API key',
-  rate_limited: 'The image provider is rate limiting requests; try again shortly',
-  content_blocked: 'The request was blocked by the image provider\'s safety system',
-  invalid_request: 'The image provider rejected the request',
-  timeout: 'The image provider took too long to respond',
-  unavailable: 'The image provider is unavailable right now',
-};
-
-async function readErrorBody(res: Response): Promise<OpenAIErrorBody | null> {
-  try {
-    return JSON.parse(await readCapped(res, IMAGE_MAX_ERROR_BODY_BYTES)) as OpenAIErrorBody;
-  } catch {
-    return null;
-  }
-}
-
-function isAbort(e: unknown): boolean {
-  return e instanceof Error && (e.name === 'AbortError' || e.name === 'TimeoutError');
-}
-
-function networkCode(e: unknown): string {
-  const cause = (e as { cause?: { code?: unknown } } | undefined)?.cause;
-  return typeof cause?.code === 'string' ? cause.code : '';
-}
-
 /** A custom endpoint must use HTTPS, except on this machine; the API key and images travel in the request. */
 export function isAllowedImageBaseUrl(baseUrl: string): boolean {
   try {
@@ -154,34 +118,8 @@ export function isAllowedImageBaseUrl(baseUrl: string): boolean {
   }
 }
 
-/** Read a response body as text, stopping once it passes the size limit instead of buffering it all. */
-async function readCapped(res: Response, limit: number): Promise<string> {
-  if (!res.body) return '';
-  const declared = Number(res.headers.get('content-length') || 0);
-  if (declared > limit) {
-    await res.body.cancel();
-    throw new Error('response too large');
-  }
-  const reader = res.body.getReader();
-  const chunks: Uint8Array[] = [];
-  let total = 0;
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    total += value.byteLength;
-    if (total > limit) {
-      await reader.cancel();
-      throw new Error('response too large');
-    }
-    chunks.push(value);
-  }
-  // TextDecoder drops a leading byte-order mark, as Response.text() does.
-  return new TextDecoder('utf-8').decode(Buffer.concat(chunks));
-}
-
 export class OpenAIImageProvider implements ImageProvider {
   readonly id = 'openai';
-  readonly capabilities = CAPABILITIES;
   private readonly apiKey: string;
   private readonly baseUrl: string;
 
@@ -190,17 +128,29 @@ export class OpenAIImageProvider implements ImageProvider {
     this.baseUrl = (credentials.baseUrl || OPENAI_DEFAULT_BASE_URL).replace(/\/+$/, '');
   }
 
+  capabilitiesFor(): ImageCapabilities {
+    return CAPABILITIES;
+  }
+
+  estimateCostUsd(input: ImageCostInput): number {
+    return estimateImageCostUsd(input);
+  }
+
+  recordedCostUsd(_model: string, estimateUsd: number, usage: ImageUsage): number {
+    return recordedImageCostUsd(estimateUsd, usage);
+  }
+
   async generate(req: ImageRequest): Promise<ImageResult> {
     validateRequest(req);
     const endpoint = (req.images?.length ?? 0) > 0 ? 'images/edits' : 'images/generations';
     const res = await this.post(endpoint, buildBody(req), req.signal);
-    const body = await this.readJson<OpenAIImageResponse>(res, true);
+    const body = await readImageJson<OpenAIImageResponse>(res, true);
     return this.toResult(body, req);
   }
 
   async listModels(signal?: AbortSignal): Promise<string[]> {
     const res = await this.request('models', { method: 'GET' }, signal, IMAGE_LIST_MODELS_TIMEOUT_MS, false);
-    const body = await this.readJson<{ data?: Array<{ id?: unknown }> }>(res, false);
+    const body = await readImageJson<{ data?: Array<{ id?: unknown }> }>(res, false);
     return (body.data ?? [])
       .map(m => (typeof m.id === 'string' ? m.id : ''))
       .filter(isOpenAIImageModelId)
@@ -219,39 +169,16 @@ export class OpenAIImageProvider implements ImageProvider {
   private async request(
     endpoint: string, init: RequestInit, signal: AbortSignal | undefined, timeoutMs: number, billable: boolean,
   ): Promise<Response> {
-    if (!this.apiKey || !isAllowedImageBaseUrl(this.baseUrl)) {
-      throw new ImageProviderError('not_configured', MESSAGES.not_configured);
-    }
-    // Cancelled before sending: nothing reached the provider, so nothing was billed.
-    if (signal?.aborted) throw new ImageProviderError('timeout', MESSAGES.timeout);
-    const timeout = AbortSignal.timeout(timeoutMs);
-    let res: Response;
-    try {
-      res = await fetch(`${this.baseUrl}/${endpoint}`, {
-        ...init,
-        headers: { ...(init.headers as Record<string, string> | undefined), Authorization: `Bearer ${this.apiKey}` },
-        signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
-        redirect: 'error',
-      });
-    } catch (e) {
-      const sent = billable && !PRE_SEND_NETWORK_CODES.has(networkCode(e));
-      if (isAbort(e)) throw new ImageProviderError('timeout', MESSAGES.timeout, undefined, sent);
-      throw new ImageProviderError('unavailable', MESSAGES.unavailable, undefined, sent);
-    }
+    if (!this.apiKey || !isAllowedImageBaseUrl(this.baseUrl)) throw imageError('not_configured');
+    const res = await fetchImageApi(`${this.baseUrl}/${endpoint}`, {
+      ...init,
+      headers: { ...(init.headers as Record<string, string> | undefined), Authorization: `Bearer ${this.apiKey}` },
+    }, { signal, timeoutMs, billable });
     if (!res.ok) {
-      const code = codeForStatus(res.status, await readErrorBody(res));
-      throw new ImageProviderError(code, MESSAGES[code], res.status, billable && AMBIGUOUS_GATEWAY_STATUSES.has(res.status));
+      const code = codeForStatus(res.status, await readErrorJson<OpenAIErrorBody>(res, IMAGE_MAX_ERROR_BODY_BYTES));
+      throw imageError(code, res.status, statusMaybeBilled(res.status, billable));
     }
     return res;
-  }
-
-  private async readJson<T>(res: Response, billable: boolean): Promise<T> {
-    try {
-      return JSON.parse(await readCapped(res, IMAGE_MAX_RESPONSE_BYTES)) as T;
-    } catch (e) {
-      if (isAbort(e)) throw new ImageProviderError('timeout', MESSAGES.timeout, res.status, billable);
-      throw new ImageProviderError('unavailable', MESSAGES.unavailable, res.status, billable);
-    }
   }
 
   private toResult(body: OpenAIImageResponse, req: ImageRequest): ImageResult {
@@ -262,7 +189,7 @@ export class OpenAIImageProvider implements ImageProvider {
       return mimeType ? [{ data, mimeType }] : [];
     });
     // A 200 with no usable image was still generated, and billed, by the provider.
-    if (images.length === 0) throw new ImageProviderError('unavailable', MESSAGES.unavailable, undefined, true);
+    if (images.length === 0) throw imageError('unavailable', undefined, true);
     return {
       images,
       model: typeof body.model === 'string' && body.model ? body.model : req.model,

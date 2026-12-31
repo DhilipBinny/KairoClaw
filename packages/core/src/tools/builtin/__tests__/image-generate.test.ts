@@ -255,12 +255,86 @@ describe('parseArgs', () => {
 
   it('falls back to safe defaults for unknown option values', () => {
     expect(parseArgs({ prompt: 'x', size: '9999x9999', format: 'gif', background: 'rainbow' }, { ...IMAGE_GEN_DEFAULTS }))
-      .toMatchObject({ size: 'auto', format: 'png', background: 'auto' });
+      .toMatchObject({ size: 'auto', format: undefined, background: 'auto' });
   });
 });
 
 describe('capQuality', () => {
   it('keeps a quality at or below the ceiling', () => {
     expect([capQuality('low', 'medium'), capQuality('medium', 'medium')]).toEqual(['low', 'medium']);
+  });
+});
+
+describe('image_generate with a Gemini model', () => {
+  const GEMINI_KEY = 'AIza-tool-test-key';
+  const JPEG = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0, 0, 1, 2]);
+
+  function geminiCtx(model = 'gemini-3.1-flash-lite-image') {
+    const base = ctx();
+    return {
+      ...base,
+      config: { ...base.config, model: { ...base.config.model, image: `gemini/${model}` } },
+      secretsStore: { get: (ns: string, key: string) => (ns === 'providers.gemini' && key === 'apiKey' ? GEMINI_KEY : undefined) },
+    };
+  }
+
+  function stubGemini() {
+    const body = {
+      candidates: [{ content: { parts: [{ inlineData: { mimeType: 'image/jpeg', data: JPEG.toString('base64') } }] }, finishReason: 'STOP' }],
+      usageMetadata: { promptTokenCount: 13, candidatesTokenCount: 1481, candidatesTokensDetails: [{ modality: 'IMAGE', tokenCount: 1120 }] },
+      modelVersion: 'gemini-3.1-flash-lite-image',
+    };
+    const fn = vi.fn(async (_url: string, _init?: RequestInit) => new Response(JSON.stringify(body), { status: 200 }));
+    vi.stubGlobal('fetch', fn);
+    return fn;
+  }
+
+  it('saves the JPEG Gemini returns and reports its type', async () => {
+    stubGemini();
+    const result = await tool.executor({ prompt: 'an apple' }, geminiCtx() as never) as Record<string, any>;
+    expect([result.success, result.mimeType, path.extname(result.path)]).toEqual([true, 'image/jpeg', '.jpg']);
+  });
+
+  it('records the cost at Gemini rates as gemini:image usage', async () => {
+    stubGemini();
+    await tool.executor({ prompt: 'an apple' }, geminiCtx() as never);
+    const row = await db.get<{ provider: string; cost_usd: number; output_tokens: number }>(
+      'SELECT provider, cost_usd, output_tokens FROM usage_records WHERE tenant_id = ?', ['test-tenant'],
+    );
+    expect(row).toMatchObject({ provider: 'gemini:image', output_tokens: 1481 });
+    expect(row!.cost_usd).toBeCloseTo((1_120 * 30 + 361 * 1.5 + 13 * 0.25) / 1_000_000, 9);
+  });
+
+  it('ignores a requested format the model cannot choose', async () => {
+    const fetchFn = stubGemini();
+    const result = await tool.executor({ prompt: 'an apple', format: 'webp' }, geminiCtx() as never);
+    expect(result).toMatchObject({ success: true });
+    expect((fetchFn.mock.calls[0]![1] as RequestInit).body as string).not.toContain('webp');
+  });
+
+  it('refuses a transparent background on a model without it, before reserving or calling', async () => {
+    const fetchFn = stubGemini();
+    const result = await tool.executor({ prompt: 'an icon', background: 'transparent', format: 'png' }, geminiCtx() as never);
+    expect(result).toMatchObject({ error: expect.stringContaining('transparent') });
+    expect(fetchFn).not.toHaveBeenCalled();
+  });
+
+  it('tells the agent a safety block happened, even when the blocked call may have been billed', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({
+      candidates: [{ content: { parts: [] }, finishReason: 'IMAGE_SAFETY' }],
+      usageMetadata: { promptTokenCount: 10, thoughtsTokenCount: 300 },
+    }), { status: 200 })));
+    const result = await tool.executor({ prompt: 'x' }, geminiCtx() as never);
+    const row = await db.get<{ outcome: string }>('SELECT outcome FROM usage_records WHERE provider = ?', ['gemini:image']);
+    expect([result, row?.outcome]).toEqual([{ error: expect.stringContaining('safety') }, 'uncertain']);
+  });
+
+  it('refuses a mask, which Gemini does not support', async () => {
+    const fetchFn = stubGemini();
+    fs.mkdirSync(path.join(workspace, 'scopes', 'user-1', 'media'), { recursive: true });
+    fs.writeFileSync(path.join(workspace, 'scopes', 'user-1', 'media', 'a.png'), PNG);
+    const result = await tool.executor({ prompt: 'x', images: ['scopes/user-1/media/a.png'], mask: 'scopes/user-1/media/a.png' }, geminiCtx() as never);
+    expect(result).toMatchObject({ error: expect.stringContaining('masks') });
+    expect(fetchFn).not.toHaveBeenCalled();
   });
 });
