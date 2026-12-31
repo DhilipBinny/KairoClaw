@@ -8,6 +8,8 @@ import path from 'node:path';
 import type { FastifyPluginAsync } from 'fastify';
 import type { GatewayConfig, TokenRates } from '@agw/types';
 import { requireRole } from '../auth/middleware.js';
+import { modelRolesUsing } from '../providers/model-roles.js';
+import { capabilityLocation, displayCapabilities } from '../providers/compatible-models.js';
 import { createModuleLogger } from '../observability/logger.js';
 import { getConfig, atomicWriteJson, configFilePath } from './utils.js';
 import { getModelCapabilities, inheritCacheRates, isOpenAIImageModelId, validTokenRates } from '@agw/provider-bridge';
@@ -58,23 +60,14 @@ function isRemovableProvider(id: string): id is RemovableProvider {
   return (REMOVABLE_PROVIDERS as readonly string[]).includes(id);
 }
 
-const MODEL_ROLE_LABELS = {
-  primary: 'default', fallback: 'fallback', image: 'image', routing: 'routing', extraction: 'memory extraction',
-} as const;
-
-/** Model roles whose model ref points at this provider (removing it would break them). */
-function modelRolesUsing(id: RemovableProvider, config: GatewayConfig): string[] {
-  const model = config.model ?? {};
-  const routing = config.agent?.routing;
-  // A bare provider name (no `/model`) means that provider's default model.
-  const uses = (ref: string | undefined) => !!ref && (ref === id || ref.startsWith(`${id}/`));
-  const roles: string[] = [];
-  if (uses(model.primary)) roles.push(MODEL_ROLE_LABELS.primary);
-  if (uses(model.fallback) || (model.fallbackChain ?? []).some(uses)) roles.push(MODEL_ROLE_LABELS.fallback);
-  if (uses(model.image)) roles.push(MODEL_ROLE_LABELS.image);
-  if (routing && [routing.forceModel, routing.fastModel, routing.powerfulModel].some(uses)) roles.push(MODEL_ROLE_LABELS.routing);
-  if (uses(config.agent?.sessionMemory?.extractionModel)) roles.push(MODEL_ROLE_LABELS.extraction);
-  return roles;
+/**
+ * True when a save would point the OpenAI card at a non-OpenAI address for the
+ * first time. Other services belong under OpenAI-compatible endpoints; a setup
+ * that already uses a custom address keeps working and can still be edited.
+ */
+function newOpenAICustomAddress(baseUrl: string | undefined, config: GatewayConfig, secrets: SecretsStore): boolean {
+  if (baseUrl === undefined || describeBaseUrl('openai', baseUrl).official || !baseUrl.trim()) return false;
+  return resolveProviderEndpoint('openai', config, secrets).official;
 }
 
 /**
@@ -596,6 +589,9 @@ export const registerSystemRoutes: FastifyPluginAsync<{ providerRegistry?: Provi
       return reply.code(400).send({ error: `Use Remove ${clearsOllama ? 'address' : 'key'} to clear saved credentials` });
     }
 
+    if (id === 'openai' && newOpenAICustomAddress(body.baseUrl, config, secretsStore)) {
+      return reply.code(400).send({ error: 'Add other OpenAI-compatible services under OpenAI-compatible endpoints; this card is for the OpenAI API.' });
+    }
     if (id === 'openai' || id === 'anthropic') {
       const problem = credentialChangeError(id, body, savedBaseUrl(id, config, secretsStore));
       if (problem) return reply.code(400).send({ error: problem });
@@ -847,17 +843,15 @@ export const registerSystemRoutes: FastifyPluginAsync<{ providerRegistry?: Provi
       return reply.code(500).send({ error: 'Failed to read config file' });
     }
 
-    // Update models.capabilities
+    // Compatible endpoint models are saved in their endpoint's own map.
     if (!rawConfig.models) rawConfig.models = {};
-    const models = rawConfig.models as Record<string, unknown>;
-    if (!models.capabilities) models.capabilities = {};
-    const capabilities = models.capabilities as Record<string, Record<string, unknown>>;
+    const fileEntry = capabilityLocation(rawConfig.models as Record<string, never>, body.modelId, config, body.capabilities.provider);
     // The price editor saves input/output only; keep explicit cache rates
     // saved earlier while the input price is unchanged.
     const update = { ...body.capabilities };
-    const existingCost = capabilities[body.modelId]?.costPer1M as TokenRates | null | undefined;
+    const existingCost = fileEntry.map[fileEntry.key]?.costPer1M as TokenRates | null | undefined;
     if (update.costPer1M && existingCost) update.costPer1M = inheritCacheRates(update.costPer1M, existingCost);
-    capabilities[body.modelId] = { ...(capabilities[body.modelId] || {}), ...update, source: 'manual' };
+    fileEntry.map[fileEntry.key] = { ...(fileEntry.map[fileEntry.key] || {}), ...update, source: 'manual' };
 
     // Write back
     try {
@@ -868,14 +862,10 @@ export const registerSystemRoutes: FastifyPluginAsync<{ providerRegistry?: Provi
 
     // Update in-memory config
     if (!config.models) (config as any).models = { capabilities: {} };
-    if (!config.models.capabilities) config.models.capabilities = {};
-    config.models.capabilities[body.modelId] = {
-      ...(config.models.capabilities[body.modelId] || {}),
-      ...update,
-      source: 'manual',
-    };
+    const memoryEntry = capabilityLocation(config.models, body.modelId, config, body.capabilities.provider);
+    memoryEntry.map[memoryEntry.key] = { ...(memoryEntry.map[memoryEntry.key] || {}), ...update, source: 'manual' };
 
-    return { success: true, modelId: body.modelId, capabilities: capabilities[body.modelId] };
+    return { success: true, modelId: body.modelId, capabilities: fileEntry.map[fileEntry.key] };
   });
 
   // POST /api/v1/admin/models/refresh — auto-fetch capabilities from all provider APIs
@@ -883,13 +873,13 @@ export const registerSystemRoutes: FastifyPluginAsync<{ providerRegistry?: Provi
     const config = getConfig(request);
     const { refreshModelCapabilities } = await import('../models/refresh.js');
     const result = await refreshModelCapabilities(config, secretsStore);
-    return { success: true, ...result, capabilities: config.models?.capabilities || {} };
+    return { success: true, ...result, capabilities: displayCapabilities(config) };
   });
 
   // GET /api/v1/admin/models/capabilities — get all model capabilities
   app.get('/api/v1/admin/models/capabilities', { preHandler: [requireRole('admin')] }, async (request) => {
     const config = getConfig(request);
-    return { capabilities: config.models?.capabilities || {} };
+    return { capabilities: displayCapabilities(config) };
   });
 
   // ── Export/Import state directory ──────────────────────

@@ -52,12 +52,30 @@ export interface KairoPremiumProviderConfig {
   defaultModel: string;
 }
 
+/**
+ * One OpenAI-compatible endpoint (NVIDIA, OpenRouter, vLLM...). Its base URL
+ * and API key live in the secrets store under `providers.compatible.<id>`;
+ * models are referenced as `<id>/<model>`.
+ */
+export interface CompatibleEndpointConfig {
+  /** Stable id used as the model-reference prefix; never changes once created. */
+  id: string;
+  /** Display name. */
+  name: string;
+  /** Default model id on this endpoint. */
+  defaultModel?: string;
+  /** Allow private/loopback addresses and plain HTTP (self-hosted servers). */
+  localNetwork?: boolean;
+}
+
 /** All configured LLM providers. */
 export interface ProvidersConfig {
   anthropic: AnthropicProviderConfig;
   openai: OpenAIProviderConfig;
   ollama: OllamaProviderConfig;
   kairoPremium?: KairoPremiumProviderConfig;
+  /** OpenAI-compatible endpoints, each its own provider. */
+  compatible?: CompatibleEndpointConfig[];
 }
 
 // ──────────────────────────────────────────────
@@ -389,6 +407,12 @@ export interface AgentConfig {
 export interface ModelsCatalogConfig {
   /** Model capabilities keyed by model ID (e.g. "claude-opus-4-7", "gpt-4o"). */
   capabilities: Record<string, Partial<import('./provider.js').ModelCapabilities>>;
+  /**
+   * Capabilities of OpenAI-compatible endpoint models, by endpoint id then model
+   * id. Kept apart from `capabilities` so an endpoint never shares or overwrites
+   * another provider's entry (or price) for the same model id.
+   */
+  compatibleCapabilities?: Record<string, Record<string, Partial<import('./provider.js').ModelCapabilities>>>;
 }
 
 /** MCP server configuration section. */

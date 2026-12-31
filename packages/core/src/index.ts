@@ -76,6 +76,7 @@ import { registerAuthRoutes } from './routes/auth.js';
 import { registerSessionRoutes } from './routes/sessions.js';
 import { registerConfigRoutes } from './routes/config.js';
 import { registerUsageRoutes } from './routes/usage.js';
+import { registerCompatibleProviderRoutes } from './routes/compatible-providers.js';
 import { registerLogRoutes } from './routes/logs.js';
 import { registerProgressRoutes } from './routes/progress.js';
 import { registerBackgroundTaskRoutes } from './routes/background-tasks.js';
@@ -910,6 +911,7 @@ async function main(): Promise<void> {
   await server.register(chatRoutes, { runner: createRunner });
   await server.register(registerWorkspaceRoutes);
   await server.register(registerSystemRoutes, { providerRegistry, secretsStore });
+  await server.register(registerCompatibleProviderRoutes, { providerRegistry, secretsStore, auditService });
   await server.register(registerImageGenerationRoutes, { secretsStore });
   await server.register(registerDatabaseRoutes);
   await server.register(registerMediaRoutes, { mediaStore });

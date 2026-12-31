@@ -13,11 +13,13 @@ import { parseAnthropicModels, parseOllamaModel, mergeCapabilities, isOpenAIImag
 import { createModuleLogger } from '../observability/logger.js';
 import { ANTHROPIC_API_VERSION } from '../constants.js';
 import { resolveProviderEndpoint } from '../providers/endpoints.js';
+import { fetchAllCompatibleModels } from '../providers/compatible-models.js';
+import { withProviderLock } from '../providers/provider-lock.js';
 
 const log = createModuleLogger('system');
 
-/** Lock to prevent concurrent refreshes from corrupting config. */
-let refreshInProgress: Promise<RefreshResult> | null = null;
+/** A refresh queued behind other provider work and not started yet; later callers share it. */
+let queuedRefresh: Promise<RefreshResult> | null = null;
 
 interface RefreshResult {
   fetched: number;
@@ -26,17 +28,21 @@ interface RefreshResult {
 
 /**
  * Fetch model capabilities from all configured providers and write to config.
- * Concurrent calls are serialized — if a refresh is already running, callers
- * wait for it to finish and share its result.
+ * Runs behind any provider change already in progress. A call made while a
+ * refresh is running queues one more refresh (shared by every caller until it
+ * starts), so the latest provider setup is always the one written.
  */
 export function refreshModelCapabilities(
   config: GatewayConfig,
   secretsStore?: SecretsStore,
 ): Promise<RefreshResult> {
-  // Serialize concurrent calls — share the same promise
-  if (refreshInProgress) return refreshInProgress;
-  refreshInProgress = doRefresh(config, secretsStore).finally(() => { refreshInProgress = null; });
-  return refreshInProgress;
+  if (queuedRefresh) return queuedRefresh;
+  const refresh = withProviderLock(() => {
+    queuedRefresh = null;
+    return doRefresh(config, secretsStore);
+  });
+  queuedRefresh = refresh;
+  return refresh;
 }
 
 async function doRefresh(
@@ -185,31 +191,45 @@ async function doRefresh(
     }
   }
 
-  if (Object.keys(allFetched).length === 0) {
-    return { fetched: 0, providers };
-  }
+  // 5. OpenAI-compatible endpoints, each kept in its own namespace.
+  const compatibleFetched = await fetchAllCompatibleModels(config, secretsStore);
+  providers.push(...Object.keys(compatibleFetched));
+  const compatibleCount = Object.values(compatibleFetched).reduce((n, m) => n + Object.keys(m).length, 0);
+
+  const fetched = Object.keys(allFetched).length + compatibleCount;
+  if (fetched === 0) return { fetched: 0, providers };
 
   // Merge with existing (preserves manual entries)
   const merged = mergeCapabilities(existing, allFetched);
-
-  // Write to config.json
-  try {
-    const configPath = path.join(stateDir, 'config.json');
-    if (fs.existsSync(configPath)) {
-      const raw = JSON.parse(fs.readFileSync(configPath, 'utf8'));
-      if (!raw.models) raw.models = {};
-      raw.models.capabilities = merged;
-      fs.writeFileSync(configPath, JSON.stringify(raw, null, 2), { mode: 0o600 });
-    }
-  } catch (e) {
-    log.warn({ err: (e as Error).message }, 'Failed to persist model capabilities to config');
+  const mergedCompatible = { ...(config.models?.compatibleCapabilities ?? {}) };
+  for (const [endpointId, models] of Object.entries(compatibleFetched)) {
+    mergedCompatible[endpointId] = mergeCapabilities(mergedCompatible[endpointId] ?? {}, models);
   }
+
+  persistCapabilities(stateDir, merged, mergedCompatible);
 
   // Update in-memory config
   if (!config.models) (config as unknown as Record<string, unknown>).models = { capabilities: {} };
   config.models.capabilities = merged;
+  config.models.compatibleCapabilities = mergedCompatible;
 
-  log.info({ total: Object.keys(merged).length, fetched: Object.keys(allFetched).length, providers }, 'Model capabilities refreshed');
+  log.info({ total: Object.keys(merged).length, fetched, providers }, 'Model capabilities refreshed');
 
-  return { fetched: Object.keys(allFetched).length, providers };
+  return { fetched, providers };
+}
+
+type CapabilityMap = Record<string, Partial<ModelCapabilities>>;
+
+function persistCapabilities(stateDir: string, capabilities: CapabilityMap, compatible: Record<string, CapabilityMap>): void {
+  try {
+    const configPath = path.join(stateDir, 'config.json');
+    if (!fs.existsSync(configPath)) return;
+    const raw = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+    if (!raw.models) raw.models = {};
+    raw.models.capabilities = capabilities;
+    raw.models.compatibleCapabilities = compatible;
+    fs.writeFileSync(configPath, JSON.stringify(raw, null, 2), { mode: 0o600 });
+  } catch (e) {
+    log.warn({ err: (e as Error).message }, 'Failed to persist model capabilities to config');
+  }
 }

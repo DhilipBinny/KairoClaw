@@ -1,9 +1,13 @@
-import OpenAI from 'openai';
+import OpenAI, { type ClientOptions } from 'openai';
 import type { ProviderInterface, ProviderResponse, ChatArgs } from './types.js';
 import type { ProviderOptions } from './types.js';
 import type { ToolCall, AgwLogger } from '@agw/types';
 import { noopLogger } from '@agw/types';
 import { createStreamingTimeout } from './streaming-timeout.js';
+
+/** A redirect could send the request (and its key) somewhere the admin never approved. */
+const fetchWithoutRedirects = (url: string | URL | Request, init?: RequestInit): Promise<Response> =>
+  fetch(url, { ...init, redirect: 'error' });
 
 export class OpenAIProvider implements ProviderInterface {
   readonly name: string;
@@ -18,6 +22,7 @@ export class OpenAIProvider implements ProviderInterface {
     this.client = new OpenAI({
       apiKey: apiKey || 'ollama',
       ...(baseUrl ? { baseURL: baseUrl } : {}),
+      ...(options.rejectRedirects ? { fetch: fetchWithoutRedirects as unknown as ClientOptions['fetch'] } : {}),
     });
     this.defaultModel = defaultModel || 'gpt-4o';
     this.name = options.name || (baseUrl ? 'ollama' : 'openai');

@@ -2,6 +2,7 @@ import type { GatewayConfig, ProviderInterface, ProviderResponse, ChatArgs, AgwL
 import { noopLogger, ALERT_TYPES } from '@agw/types';
 import { AnthropicProvider } from './anthropic.js';
 import { OpenAIProvider } from './openai.js';
+import { KEYLESS_API_KEY, compatibleSecretsNamespace } from './compatible.js';
 import { classifyError, logClassifiedError, CompactionNeededError } from './errors.js';
 
 export interface SecretsResolver {
@@ -94,8 +95,31 @@ export class ProviderRegistry {
       this.log.info('Ollama provider initialized');
     }
 
+    this.initCompatibleEndpoints();
+
     if (this.customProviderInit) {
       await this.customProviderInit(this);
+    }
+  }
+
+  /** One provider per OpenAI-compatible endpoint whose address is saved. */
+  private initCompatibleEndpoints(): void {
+    for (const endpoint of this.config.providers?.compatible ?? []) {
+      const namespace = compatibleSecretsNamespace(endpoint.id);
+      const baseUrl = this.secretsResolver?.get(namespace, 'baseUrl');
+      if (!baseUrl) continue;
+      this.providers[endpoint.id] = new OpenAIProvider(
+        {
+          name: endpoint.id,
+          apiKey: this.secretsResolver?.get(namespace, 'apiKey') || KEYLESS_API_KEY,
+          baseUrl,
+          defaultModel: endpoint.defaultModel || '',
+          rejectRedirects: true,
+        },
+        this.config,
+        this.log,
+      );
+      this.log.info({ endpoint: endpoint.id }, 'OpenAI-compatible endpoint initialized');
     }
   }
 
