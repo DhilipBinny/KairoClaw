@@ -42,6 +42,9 @@
   const OLLAMA_DEFAULT_URL = 'http://localhost:11434';
   /** Providers whose key can go to either the official API or a custom (compatible) address. */
   const ENDPOINT_PROVIDERS = new Set(['openai', 'anthropic']);
+  /** Gemini has only a key: requests always go to Google's official API. */
+  const GEMINI_ID = 'gemini';
+  const GEMINI_API_HOST = 'generativelanguage.googleapis.com';
   const OFFICIAL_ENDPOINT_LABEL: Record<string, string> = {
     openai: 'Official OpenAI (api.openai.com)',
     anthropic: 'Official Anthropic (api.anthropic.com)',
@@ -288,6 +291,7 @@
   const providers = [
     { id: 'anthropic', name: 'Anthropic', description: 'Claude models (Sonnet, Opus, Haiku)', color: 'var(--accent)' },
     { id: 'openai', name: 'OpenAI', description: 'GPT-4, o1, o3, o4 models', color: 'var(--green)' },
+    { id: 'gemini', name: 'Gemini', description: 'Google Gemini models', color: 'var(--blue)' },
     { id: 'ollama', name: 'Ollama', description: 'Local models via Ollama', color: 'var(--agent)' },
   ];
 
@@ -420,6 +424,8 @@
         const compatible = !!endpoint && !endpoint.official;
         const mode: EndpointMode = compatible ? 'custom' : 'official';
         credForm[providerId] = { apiKey: '', baseUrl: compatible ? endpoint.baseUrl : '', endpointMode: mode };
+      } else if (providerId === GEMINI_ID) {
+        credForm[providerId] = { apiKey: '' };
       } else if (providerId === 'ollama') {
         // Start from the saved address so saving does not replace a working remote one.
         credForm[providerId] = { baseUrl: providerStatus.ollama?.baseUrl || OLLAMA_DEFAULT_URL };
@@ -434,6 +440,7 @@
    */
   function credentialPayload(providerId: string, form: Record<string, string>): { apiKey?: string; baseUrl?: string } {
     if (providerId === 'ollama') return { baseUrl: form.baseUrl };
+    if (providerId === GEMINI_ID) return { apiKey: form.apiKey.trim() };
     const payload: { apiKey?: string; baseUrl?: string } = {
       baseUrl: form.endpointMode === 'custom' ? form.baseUrl.trim() : '',
     };
@@ -448,6 +455,10 @@
       const form = credForm[providerId];
       if (form.endpointMode === 'custom' && !form.baseUrl.trim()) {
         credMsg[providerId] = { text: 'Enter the Base URL of the compatible endpoint', ok: false };
+        return;
+      }
+      if (providerId === GEMINI_ID && !form.apiKey.trim()) {
+        credMsg[providerId] = { text: 'Enter the Gemini API key', ok: false };
         return;
       }
       await saveProviderCredentials(providerId, credentialPayload(providerId, form));
@@ -469,7 +480,13 @@
   /** OpenAI and Anthropic can drop a saved key; Ollama can drop its saved address. */
   function canRemove(providerId: string): boolean {
     if (providerId === 'ollama') return !!providerStatus.ollama?.hasBaseUrl;
+    if (providerId === GEMINI_ID) return !!providerStatus.gemini?.hasApiKey;
     return ENDPOINT_PROVIDERS.has(providerId) && !!providerStatus[providerId]?.hasApiKey;
+  }
+
+  function removedText(providerId: string): string {
+    if (providerId === 'ollama') return 'Address removed';
+    return providerId === GEMINI_ID ? 'Key removed' : 'Key and address removed';
   }
 
   async function handleRemoveCredentials(providerId: string) {
@@ -486,7 +503,7 @@
       const [data, status] = await Promise.all([getConfig(), getProviderStatus()]);
       config = data.config;
       providerStatus = status;
-      removeMsg[providerId] = { text: providerId === 'ollama' ? 'Address removed' : 'Key and address removed', ok: true };
+      removeMsg[providerId] = { text: removedText(providerId), ok: true };
     } catch (e: unknown) {
       removeMsg[providerId] = { text: e instanceof Error ? e.message : 'Failed to remove', ok: false };
     } finally {
@@ -688,6 +705,16 @@
                   </div>
                 {/if}
               {/if}
+              {#if provider.id === GEMINI_ID}
+                <div class="detail-row">
+                  <span class="detail-label">API Key:</span>
+                  <span class="detail-value">saved</span>
+                </div>
+                <div class="detail-row">
+                  <span class="detail-label">Sends to:</span>
+                  <span class="detail-value">{GEMINI_API_HOST} (official API)</span>
+                </div>
+              {/if}
               {#if provider.id === 'ollama'}
                 {@const pc = getProviderConfig('ollama')}
                 <div class="detail-row">
@@ -773,6 +800,18 @@
                     </button>
                   </div>
                   <span class="cred-hint">Changing where requests go needs the key entered again, so a saved key is never sent to a new address.</span>
+                </div>
+              {:else if provider.id === GEMINI_ID}
+                {@const keyId = 'gemini-apikey'}
+                <div class="cred-field">
+                  <label class="cred-label" for={keyId}>API Key</label>
+                  <div class="cred-input-row">
+                    <input id={keyId} type={showPassword[keyId] ? 'text' : 'password'} class="cred-input" bind:value={credForm[provider.id].apiKey} placeholder={isConfigured(provider.id) ? 'Paste a new key to replace the saved one' : 'Paste the API key'} />
+                    <button class="btn btn-xs" type="button" onclick={() => showPassword[keyId] = !showPassword[keyId]}>
+                      {showPassword[keyId] ? 'Hide' : 'Show'}
+                    </button>
+                  </div>
+                  <span class="cred-hint">Create a key in Google AI Studio. It is checked with Google before it is saved.</span>
                 </div>
               {:else if provider.id === 'ollama'}
                 <div class="cred-field">

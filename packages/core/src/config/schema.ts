@@ -42,6 +42,10 @@ const ollamaProviderSchema = z.object({
   defaultModel: z.string().default('llama3.3'),
 });
 
+const geminiProviderSchema = z.object({
+  defaultModel: z.string().max(MODEL_REF_MAX_LENGTH).optional(),
+});
+
 const kairoPremiumSchema = z.object({
   enabled: z.boolean().default(false),
   mode: z.enum(['oauth', 'sdk']).default('oauth'),
@@ -61,6 +65,7 @@ const providersSchema = z.object({
   openai: withObjectDefault(openaiProviderSchema),
   ollama: withObjectDefault(ollamaProviderSchema),
   kairoPremium: withObjectDefault(kairoPremiumSchema),
+  gemini: geminiProviderSchema.optional(),
   compatible: z.array(compatibleEndpointSchema).max(COMPATIBLE_ENDPOINTS_MAX)
     .refine(list => new Set(list.map(e => e.id)).size === list.length, 'Endpoint ids must be unique')
     .default([]),

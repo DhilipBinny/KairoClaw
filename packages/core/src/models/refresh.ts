@@ -9,7 +9,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { GatewayConfig, ModelCapabilities } from '@agw/types';
 import type { SecretsStore } from '../secrets/store.js';
-import { parseAnthropicModels, parseOllamaModel, mergeCapabilities, isOpenAIImageModelId } from '@agw/provider-bridge';
+import { parseAnthropicModels, parseOllamaModel, parseGeminiModels, mergeCapabilities, isOpenAIImageModelId } from '@agw/provider-bridge';
+import { listGeminiModels, savedGeminiKey } from '../providers/gemini.js';
 import { createModuleLogger } from '../observability/logger.js';
 import { ANTHROPIC_API_VERSION } from '../constants.js';
 import { resolveProviderEndpoint } from '../providers/endpoints.js';
@@ -191,7 +192,21 @@ async function doRefresh(
     }
   }
 
-  // 5. OpenAI-compatible endpoints, each kept in its own namespace.
+  // 5. Gemini (chat models only; capabilities come from models.list).
+  const geminiKey = savedGeminiKey(secretsStore);
+  if (geminiKey) {
+    try {
+      const parsed = parseGeminiModels(await listGeminiModels(geminiKey));
+      // Native Gemini describes its own models best, even if another provider listed the same id.
+      Object.assign(allFetched, parsed);
+      if (Object.keys(parsed).length > 0) providers.push('gemini');
+      log.info({ count: Object.keys(parsed).length }, 'Fetched Gemini model list');
+    } catch (e) {
+      log.warn({ err: (e as Error).message }, 'Failed to fetch Gemini models');
+    }
+  }
+
+  // 6. OpenAI-compatible endpoints, each kept in its own namespace.
   const compatibleFetched = await fetchAllCompatibleModels(config, secretsStore);
   providers.push(...Object.keys(compatibleFetched));
   const compatibleCount = Object.values(compatibleFetched).reduce((n, m) => n + Object.keys(m).length, 0);

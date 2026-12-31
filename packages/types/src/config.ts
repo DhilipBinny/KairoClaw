@@ -42,6 +42,12 @@ export interface OllamaProviderConfig {
   defaultModel: string;
 }
 
+/** Gemini provider configuration. The API key lives only in the secrets store (`providers.gemini`). */
+export interface GeminiProviderConfig {
+  /** Default model ID. */
+  defaultModel?: string;
+}
+
 /** Kairo Premium provider configuration (proprietary auth via kairo-auth binary). */
 export interface KairoPremiumProviderConfig {
   /** Enable/disable premium provider. */
@@ -74,6 +80,7 @@ export interface ProvidersConfig {
   openai: OpenAIProviderConfig;
   ollama: OllamaProviderConfig;
   kairoPremium?: KairoPremiumProviderConfig;
+  gemini?: GeminiProviderConfig;
   /** OpenAI-compatible endpoints, each its own provider. */
   compatible?: CompatibleEndpointConfig[];
 }

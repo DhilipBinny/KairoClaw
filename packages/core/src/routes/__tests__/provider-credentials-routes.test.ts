@@ -380,3 +380,146 @@ describe('model price overrides', () => {
     expect(file.models.capabilities['claude-opus-5-6'].costPer1M).toEqual({ input: 4, output: 25, cacheRead: 0.3 });
   });
 });
+
+describe('Gemini provider', () => {
+  const GEMINI_KEY = 'test-gemini-key';
+  const geminiUrl = '/api/v1/admin/providers/gemini/credentials';
+  const modelList = { models: [
+    { name: 'models/gemini-3.8-flash', displayName: 'Gemini 3.8 Flash', supportedGenerationMethods: ['generateContent'], inputTokenLimit: 1048576 },
+    { name: 'models/gemini-3.8-flash-tts', supportedGenerationMethods: ['generateContent'] },
+  ] };
+  const listing = () => vi.fn(async () => new Response(JSON.stringify(modelList)));
+  const invalidKey = () => vi.fn(async () => new Response(JSON.stringify({
+    error: { code: 400, message: 'API key not valid. Please pass a valid API key.', status: 'INVALID_ARGUMENT', details: [{ reason: 'API_KEY_INVALID' }] },
+  }), { status: 400 }));
+
+  it('checks a new key with Google and saves it', async () => {
+    vi.stubGlobal('fetch', listing());
+
+    const res = await send('PATCH', geminiUrl, { apiKey: ` ${GEMINI_KEY} ` });
+
+    expect(res.statusCode).toBe(200);
+    expect(saved.get('providers.gemini.apiKey')).toBe(GEMINI_KEY);
+    const keyedHosts = vi.mocked(fetch).mock.calls
+      .filter(([, init]) => (init?.headers as Record<string, string> | undefined)?.['x-goog-api-key'] === GEMINI_KEY)
+      .map(([url]) => new URL(String(url)).hostname);
+    expect(new Set(keyedHosts)).toEqual(new Set(['generativelanguage.googleapis.com']));
+  });
+
+  it('does not save a key Google rejects', async () => {
+    vi.stubGlobal('fetch', invalidKey());
+
+    const res = await send('PATCH', geminiUrl, { apiKey: GEMINI_KEY });
+
+    expect([res.statusCode, saved.get('providers.gemini.apiKey')]).toEqual([400, undefined]);
+    expect(res.json().error).toContain('API key not valid');
+  });
+
+  it('refuses an address, since Gemini always uses Google\'s API', async () => {
+    const res = await send('PATCH', geminiUrl, { apiKey: GEMINI_KEY, baseUrl: 'https://elsewhere.example' });
+
+    expect(res.statusCode).toBe(400);
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it('cannot clear the key through the save endpoint', async () => {
+    saved.set('providers.gemini.apiKey', GEMINI_KEY);
+
+    const res = await send('PATCH', geminiUrl, { apiKey: ' ' });
+
+    expect([res.statusCode, saved.get('providers.gemini.apiKey')]).toEqual([400, GEMINI_KEY]);
+  });
+
+  it('lists only chat models when testing the saved key', async () => {
+    saved.set('providers.gemini.apiKey', GEMINI_KEY);
+    vi.stubGlobal('fetch', listing());
+
+    const res = await send('POST', '/api/v1/admin/providers/test', { provider: 'gemini', useExisting: true });
+
+    expect(res.json()).toMatchObject({ success: true, keyVerified: true, models: [{ id: 'gemini-3.8-flash', name: 'Gemini 3.8 Flash' }] });
+    expect(res.json().models).toHaveLength(1);
+  });
+
+  it('reports a failed test without saving anything', async () => {
+    vi.stubGlobal('fetch', invalidKey());
+
+    const res = await send('POST', '/api/v1/admin/providers/test', { provider: 'gemini', apiKey: GEMINI_KEY });
+
+    expect(res.json()).toMatchObject({ success: false });
+    expect(saved.get('providers.gemini.apiKey')).toBeUndefined();
+  });
+
+  it('shows the key as saved without returning it', async () => {
+    saved.set('providers.gemini.apiKey', GEMINI_KEY);
+
+    const res = await send('GET', '/api/v1/admin/providers/status');
+
+    expect(res.json().gemini).toEqual({ hasApiKey: true, configured: true });
+    expect(res.body).not.toContain(GEMINI_KEY);
+  });
+
+  it('removes the key', async () => {
+    saved.set('providers.gemini.apiKey', GEMINI_KEY);
+
+    const res = await send('DELETE', geminiUrl);
+
+    expect([res.statusCode, saved.get('providers.gemini.apiKey')]).toEqual([200, undefined]);
+  });
+
+  it('refuses removal while the default model uses Gemini', async () => {
+    saved.set('providers.gemini.apiKey', GEMINI_KEY);
+    config.model.primary = 'gemini/gemini-3.8-flash';
+
+    const res = await send('DELETE', geminiUrl);
+    config.model.primary = 'anthropic/claude-sonnet-4-6';
+
+    expect([res.statusCode, saved.get('providers.gemini.apiKey')]).toEqual([409, GEMINI_KEY]);
+  });
+
+  it('adds Gemini chat models to the model list on refresh', async () => {
+    saved.set('providers.gemini.apiKey', GEMINI_KEY);
+    saved.delete('providers.openai.apiKey');
+    saved.delete('providers.openai.baseUrl');
+    vi.stubGlobal('fetch', listing());
+
+    await refreshModelCapabilities(config as never, secretsStore);
+    const caps = config.models.capabilities as Record<string, { provider?: string; contextWindow?: number }>;
+
+    expect(caps['gemini-3.8-flash']).toMatchObject({ provider: 'gemini', contextWindow: 1048576 });
+    expect(caps['gemini-3.8-flash-tts']).toBeUndefined();
+  });
+
+  it('rejects a key save by a non-admin user', async () => {
+    const res = await app.inject({ method: 'PATCH', url: geminiUrl, payload: { apiKey: GEMINI_KEY }, headers: { authorization: `Bearer ${userKey}` } });
+
+    expect(res.statusCode).toBe(403);
+    expect(saved.get('providers.gemini.apiKey')).toBeUndefined();
+  });
+});
+
+describe('Gemini key handling', () => {
+  it('refuses a pasted key with a line break without echoing it', async () => {
+    const pasted = 'first-part\nsecond-part';
+
+    const res = await send('PATCH', '/api/v1/admin/providers/gemini/credentials', { apiKey: pasted });
+
+    expect(res.statusCode).toBe(400);
+    expect(res.body).not.toContain('first-part');
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it('keeps the key removed when a removal arrives while a save is being checked', async () => {
+    saved.set('providers.gemini.apiKey', 'old-gemini-key');
+    let release: () => void = () => {};
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    vi.stubGlobal('fetch', vi.fn(async () => { await gate; return new Response(JSON.stringify({ models: [] })); }));
+
+    const save = send('PATCH', '/api/v1/admin/providers/gemini/credentials', { apiKey: 'new-gemini-key' });
+    await new Promise((r) => setTimeout(r, 10));
+    const removal = send('DELETE', '/api/v1/admin/providers/gemini/credentials');
+    release();
+    await Promise.all([save, removal]);
+
+    expect(saved.get('providers.gemini.apiKey')).toBeUndefined();
+  });
+});

@@ -2,6 +2,7 @@ import type { GatewayConfig, ProviderInterface, ProviderResponse, ChatArgs, AgwL
 import { noopLogger, ALERT_TYPES } from '@agw/types';
 import { AnthropicProvider } from './anthropic.js';
 import { OpenAIProvider } from './openai.js';
+import { GeminiProvider, GEMINI_PROVIDER_ID, GEMINI_SECRETS_NAMESPACE } from './gemini.js';
 import { KEYLESS_API_KEY, compatibleSecretsNamespace } from './compatible.js';
 import { classifyError, logClassifiedError, CompactionNeededError } from './errors.js';
 
@@ -93,6 +94,16 @@ export class ProviderRegistry {
         this.log,
       );
       this.log.info('Ollama provider initialized');
+    }
+
+    const geminiApiKey = this.secretsResolver?.get(GEMINI_SECRETS_NAMESPACE, 'apiKey') || '';
+    if (geminiApiKey) {
+      this.providers[GEMINI_PROVIDER_ID] = new GeminiProvider(
+        { name: GEMINI_PROVIDER_ID, apiKey: geminiApiKey, defaultModel: cfg.gemini?.defaultModel || '' },
+        this.config,
+        this.log,
+      );
+      this.log.info('Gemini provider initialized');
     }
 
     this.initCompatibleEndpoints();
