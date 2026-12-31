@@ -182,7 +182,7 @@ describe('Admin-only endpoints reject non-admin', () => {
 
   it('POST /api/v1/admin/usage/price-unpriced → 200 for admin', async () => {
     const res = await inject('POST', '/api/v1/admin/usage/price-unpriced', adminKey);
-    expect(res.json()).toEqual({ priced: 0, remaining: 0, unpricedModels: [] });
+    expect(res.json()).toEqual({ priced: 0, remaining: 0, modelsNeedingPrice: [], withoutTokens: 0 });
   });
 
   it('PUT /api/v1/admin/tool-permissions/user → 403 for user', async () => {

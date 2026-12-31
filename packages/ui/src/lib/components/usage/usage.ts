@@ -20,7 +20,7 @@ export interface UsageSummary {
   byDay: DayUsage[];
 }
 
-export interface RepricingResult { priced: number; remaining: number; unpricedModels: string[] }
+export interface RepricingResult { priced: number; remaining: number; modelsNeedingPrice: string[]; withoutTokens: number }
 
 /** Admin page where model prices are set. */
 export const MODEL_PRICES_PATH = '/admin/providers';

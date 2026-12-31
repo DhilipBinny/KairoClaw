@@ -15,10 +15,12 @@ const FREE_RATES: Required<TokenRates> = { input: 0, output: 0, cacheRead: 0, ca
 export interface RepricingResult {
   /** Calls given a cost. */
   priced: number;
-  /** Calls still without a cost (no price for the model, or no token counts). */
+  /** Calls still without a cost. */
   remaining: number;
-  /** Models that still have calls without a cost. */
-  unpricedModels: string[];
+  /** Models whose calls could be priced once the model has a price. */
+  modelsNeedingPrice: string[];
+  /** Calls recorded without token counts, which no price can fix. */
+  withoutTokens: number;
 }
 
 /** Price every unpriced chat call whose model now has a price. One update per model. */
@@ -36,6 +38,7 @@ export async function priceUnpricedUsage(
   return {
     priced,
     remaining: left.reduce((sum, m) => sum + m.requests, 0),
-    unpricedModels: left.map(m => m.model),
+    modelsNeedingPrice: left.filter(m => m.withTokens > 0).map(m => m.model),
+    withoutTokens: left.reduce((sum, m) => sum + m.requests - m.withTokens, 0),
   };
 }

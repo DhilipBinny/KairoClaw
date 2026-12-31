@@ -39,7 +39,7 @@ describe('pricing unpriced usage', () => {
 
     const result = await priceUnpricedUsage(repo, configWith(), TENANT);
 
-    expect(result).toEqual({ priced: 1, remaining: 0, unpricedModels: [] });
+    expect(result).toEqual({ priced: 1, remaining: 0, modelsNeedingPrice: [], withoutTokens: 0 });
     expect((await rows())[0]).toMatchObject({ cost_usd: 24, priced: 1 });
   });
 
@@ -56,7 +56,7 @@ describe('pricing unpriced usage', () => {
 
     const result = await priceUnpricedUsage(repo, configWith(), TENANT);
 
-    expect(result).toEqual({ priced: 0, remaining: 1, unpricedModels: ['acme/mystery-model'] });
+    expect(result).toEqual({ priced: 0, remaining: 1, modelsNeedingPrice: ['acme/mystery-model'], withoutTokens: 0 });
   });
 
   it('uses a price an admin set for the model', async () => {
@@ -72,7 +72,7 @@ describe('pricing unpriced usage', () => {
 
     const result = await priceUnpricedUsage(repo, configWith(), TENANT);
 
-    expect(result.remaining).toBe(1);
+    expect(result).toEqual({ priced: 0, remaining: 1, modelsNeedingPrice: [], withoutTokens: 1 });
   });
 
   it('never touches another workspace', async () => {
