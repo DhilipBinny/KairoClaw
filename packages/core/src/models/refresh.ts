@@ -9,7 +9,10 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { GatewayConfig, ModelCapabilities } from '@agw/types';
 import type { SecretsStore } from '../secrets/store.js';
-import { parseAnthropicModels, parseOllamaModel, parseGeminiModels, mergeCapabilities, isOpenAIImageModelId } from '@agw/provider-bridge';
+import {
+  parseAnthropicModels, parseOllamaModel, parseGeminiModels, mergeCapabilities, pruneUnlistedCapabilities, isOpenAIImageModelId,
+  GEMINI_PROVIDER_ID,
+} from '@agw/provider-bridge';
 import { listGeminiModels, savedGeminiKey } from '../providers/gemini.js';
 import { createModuleLogger } from '../observability/logger.js';
 import { ANTHROPIC_API_VERSION } from '../constants.js';
@@ -56,6 +59,8 @@ async function doRefresh(
   const existing = config.models?.capabilities || {};
   let allFetched: Record<string, Partial<ModelCapabilities>> = {};
   const providers: string[] = [];
+  /** Model ids from each provider whose list came back complete; only these providers are pruned. */
+  const listings = new Map<string, Set<string>>();
 
   // 1. Anthropic (API key)
   const anthropicKey = secretsStore?.get('providers.anthropic', 'apiKey')
@@ -66,12 +71,13 @@ async function doRefresh(
       const headers = { 'anthropic-version': ANTHROPIC_API_VERSION, 'x-api-key': anthropicKey };
       const allModels: Array<Record<string, unknown>> = [];
       let afterId: string | undefined;
+      let complete = true;
 
       // Paginate through all models
       do {
         const url = `${baseUrl}/v1/models?limit=100${afterId ? `&after_id=${afterId}` : ''}`;
         const resp = await fetch(url, { headers, redirect: 'error', signal: AbortSignal.timeout(15000) });
-        if (!resp.ok) break;
+        if (!resp.ok) { complete = false; break; }
         const page = await resp.json() as { data?: Array<Record<string, unknown>>; has_more?: boolean; last_id?: string };
         allModels.push(...(page.data || []));
         afterId = page.has_more ? page.last_id as string : undefined;
@@ -81,6 +87,7 @@ async function doRefresh(
         const parsed = parseAnthropicModels({ data: allModels });
         allFetched = { ...allFetched, ...parsed };
         providers.push('anthropic');
+        if (complete) listings.set('anthropic', new Set(Object.keys(parsed)));
         log.info({ count: Object.keys(parsed).length }, 'Fetched Anthropic model capabilities');
       }
     } catch (e) {
@@ -107,6 +114,8 @@ async function doRefresh(
           const parsed = parseAnthropicModels({ data: apiFormat });
           allFetched = { ...allFetched, ...parsed };
           providers.push('kairo-premium');
+          // Kairo Premium lists the same Anthropic catalogue, filed under provider "anthropic".
+          listings.set('anthropic', new Set(Object.keys(parsed)));
           log.info({ count: Object.keys(parsed).length }, 'Fetched Kairo Premium model capabilities');
         }
       } catch (e) {
@@ -141,7 +150,10 @@ async function doRefresh(
             // Individual model fetch failure — skip
           }
         }
-        if (modelNames.length > 0) providers.push('ollama');
+        if (modelNames.length > 0) {
+          providers.push('ollama');
+          listings.set('ollama', new Set(modelNames));
+        }
         log.info({ count: modelNames.length }, 'Fetched Ollama model capabilities');
       }
     } catch (e) {
@@ -184,7 +196,10 @@ async function doRefresh(
             };
           }
         }
-        if (chatModels.length > 0) providers.push('openai');
+        if (chatModels.length > 0) {
+          providers.push('openai');
+          listings.set('openai', new Set(chatModels.map(m => m.id)));
+        }
         log.info({ count: chatModels.length }, 'Fetched OpenAI model list');
       }
     } catch (e) {
@@ -199,7 +214,10 @@ async function doRefresh(
       const parsed = parseGeminiModels(await listGeminiModels(geminiKey));
       // Native Gemini describes its own models best, even if another provider listed the same id.
       Object.assign(allFetched, parsed);
-      if (Object.keys(parsed).length > 0) providers.push('gemini');
+      if (Object.keys(parsed).length > 0) {
+        providers.push('gemini');
+        listings.set(GEMINI_PROVIDER_ID, new Set(Object.keys(parsed)));
+      }
       log.info({ count: Object.keys(parsed).length }, 'Fetched Gemini model list');
     } catch (e) {
       log.warn({ err: (e as Error).message }, 'Failed to fetch Gemini models');
@@ -214,11 +232,14 @@ async function doRefresh(
   const fetched = Object.keys(allFetched).length + compatibleCount;
   if (fetched === 0) return { fetched: 0, providers };
 
-  // Merge with existing (preserves manual entries)
-  const merged = mergeCapabilities(existing, allFetched);
+  // Merge with existing (preserves manual entries), then drop models a provider no longer lists.
+  let merged = mergeCapabilities(existing, allFetched);
+  for (const [provider, ids] of listings) merged = pruneUnlistedCapabilities(merged, provider, ids);
   const mergedCompatible = { ...(config.models?.compatibleCapabilities ?? {}) };
   for (const [endpointId, models] of Object.entries(compatibleFetched)) {
-    mergedCompatible[endpointId] = mergeCapabilities(mergedCompatible[endpointId] ?? {}, models);
+    const endpointMerged = mergeCapabilities(mergedCompatible[endpointId] ?? {}, models);
+    const listed = new Set(Object.keys(models));
+    mergedCompatible[endpointId] = listed.size > 0 ? pruneUnlistedCapabilities(endpointMerged, endpointId, listed) : endpointMerged;
   }
 
   persistCapabilities(stateDir, merged, mergedCompatible);
