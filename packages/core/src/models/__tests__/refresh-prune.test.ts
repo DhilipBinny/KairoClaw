@@ -107,3 +107,16 @@ describe('model refresh pruning', () => {
     expect(Object.keys(onDisk.models.capabilities)).toEqual(['gpt-6-astra']);
   });
 });
+
+describe('OpenAI model listing', () => {
+  it('lists chat models only, leaving out realtime, audio and speech models', async () => {
+    saved.set('providers.openai.apiKey', 'test-openai-key');
+    const config = makeConfig({ 'gpt-realtime-2': auto('openai') });
+    const listed = ['gpt-6-astra', 'gpt-realtime-2', 'gpt-audio-1.5', 'gpt-4o-mini-tts', 'gpt-image-2'].map(id => ({ id }));
+    vi.stubGlobal('fetch', routes({ 'https://api.openai.com/v1/models': () => json({ data: listed }) }));
+
+    await refreshModelCapabilities(config as never, secretsStore);
+
+    expect(Object.keys(config.models.capabilities)).toEqual(['gpt-6-astra']);
+  });
+});

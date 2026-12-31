@@ -12,7 +12,9 @@ import { modelRolesUsing } from '../providers/model-roles.js';
 import { capabilityLocation, displayCapabilities } from '../providers/compatible-models.js';
 import { createModuleLogger } from '../observability/logger.js';
 import { getConfig, atomicWriteJson, configFilePath } from './utils.js';
-import { GEMINI_SECRETS_NAMESPACE, getModelCapabilities, inheritCacheRates, isOpenAIImageModelId, validTokenRates } from '@agw/provider-bridge';
+import {
+  GEMINI_SECRETS_NAMESPACE, getModelCapabilities, inheritCacheRates, isOpenAIChatModelId, isOpenAIImageModelId, validTokenRates,
+} from '@agw/provider-bridge';
 import { geminiChatModels, geminiDoctorCheck, geminiErrorText, listGeminiModels, savedGeminiKey } from '../providers/gemini.js';
 import { withProviderLock } from '../providers/provider-lock.js';
 import type { ProviderRegistry } from '../providers/registry.js';
@@ -448,12 +450,7 @@ export const registerSystemRoutes: FastifyPluginAsync<{ providerRegistry?: Provi
           .filter((m) => {
             if (seen.has(m.id)) return false;
             seen.add(m.id);
-            if (isOpenAIImageModelId(m.id)) return false;
-            return isCustomEndpoint ||
-              m.id.includes('gpt') ||
-              m.id.includes('o1') ||
-              m.id.includes('o3') ||
-              m.id.includes('o4');
+            return isCustomEndpoint ? !isOpenAIImageModelId(m.id) : isOpenAIChatModelId(m.id);
           })
           .map((m) => ({ id: m.id, name: m.id, capabilities: getModelCapabilities(m.id, config) }))
           .sort((a, b) => a.id.localeCompare(b.id));
