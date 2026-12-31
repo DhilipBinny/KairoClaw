@@ -11,6 +11,7 @@ import type { GatewayConfig, ModelCapabilities } from '@agw/types';
 import type { SecretsStore } from '../secrets/store.js';
 import {
   parseAnthropicModels, parseOllamaModel, parseGeminiModels, mergeCapabilities, pruneUnlistedCapabilities, isOpenAIImageModelId,
+  isOpenAIChatModelId,
   GEMINI_PROVIDER_ID,
 } from '@agw/provider-bridge';
 import { listGeminiModels, savedGeminiKey } from '../providers/gemini.js';
@@ -179,11 +180,7 @@ async function doRefresh(
       if (resp.ok) {
         const data = await resp.json() as { data?: Array<{ id: string }> };
         const chatModels = (data.data || [])
-          .filter(m => !isOpenAIImageModelId(m.id) && (
-            isCustomOpenai ||
-            m.id.startsWith('gpt-') || m.id.startsWith('o1') ||
-            m.id.startsWith('o3') || m.id.startsWith('o4')
-          ));
+          .filter(m => (isCustomOpenai ? !isOpenAIImageModelId(m.id) : isOpenAIChatModelId(m.id)));
         for (const m of chatModels) {
           if (!allFetched[m.id]) {
             allFetched[m.id] = {

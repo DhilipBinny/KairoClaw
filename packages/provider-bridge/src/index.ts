@@ -6,6 +6,7 @@ export {
   GEMINI_API_KEY_HEADER, GEMINI_DEFAULT_MODEL, isValidGeminiKeyFormat,
 } from './gemini.js';
 export { isGeminiChatModelId, parseGeminiModels, type GeminiModelInfo } from './gemini-models.js';
+export { isOpenAIChatModelId } from './openai-models.js';
 export { fetchGeminiModelList, type GeminiListOptions } from './gemini-list.js';
 export { createStreamingTimeout, type StreamingTimeout, type StreamingTimeoutOptions } from './streaming-timeout.js';
 export {
