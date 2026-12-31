@@ -845,7 +845,7 @@ export const registerSystemRoutes: FastifyPluginAsync<{ providerRegistry?: Provi
 
     // Compatible endpoint models are saved in their endpoint's own map.
     if (!rawConfig.models) rawConfig.models = {};
-    const fileEntry = capabilityLocation(rawConfig.models as Record<string, never>, body.modelId, config);
+    const fileEntry = capabilityLocation(rawConfig.models as Record<string, never>, body.modelId, config, body.capabilities.provider);
     // The price editor saves input/output only; keep explicit cache rates
     // saved earlier while the input price is unchanged.
     const update = { ...body.capabilities };
@@ -862,7 +862,7 @@ export const registerSystemRoutes: FastifyPluginAsync<{ providerRegistry?: Provi
 
     // Update in-memory config
     if (!config.models) (config as any).models = { capabilities: {} };
-    const memoryEntry = capabilityLocation(config.models, body.modelId, config);
+    const memoryEntry = capabilityLocation(config.models, body.modelId, config, body.capabilities.provider);
     memoryEntry.map[memoryEntry.key] = { ...(memoryEntry.map[memoryEntry.key] || {}), ...update, source: 'manual' };
 
     return { success: true, modelId: body.modelId, capabilities: fileEntry.map[fileEntry.key] };

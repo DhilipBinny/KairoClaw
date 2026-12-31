@@ -5,11 +5,14 @@ import type { GatewayConfig, ModelCapabilities } from '@agw/types';
 import { compatibleSecretsNamespace, findCompatibleEndpoint, isOpenAIImageModelId } from '@agw/provider-bridge';
 import type { SecretsStore } from '../secrets/store.js';
 import { createModuleLogger } from '../observability/logger.js';
-import { COMPATIBLE_MODELS_MAX, COMPATIBLE_REQUEST_TIMEOUT_MS } from '../constants.js';
+import { COMPATIBLE_MODELS_MAX, COMPATIBLE_REQUEST_TIMEOUT_MS, RESERVED_PROVIDER_IDS } from '../constants.js';
 
 const log = createModuleLogger('system');
 
 type CapabilityMap = Record<string, Partial<ModelCapabilities>>;
+
+/** Provider a shared model is listed under when its entry names no built-in provider. */
+const DEFAULT_SHARED_PROVIDER = 'openai';
 
 /**
  * Chat model ids an endpoint lists. Redirects are refused so the key is never
@@ -30,27 +33,63 @@ export async function fetchCompatibleModelIds(baseUrl: string, apiKey?: string):
     .slice(0, COMPATIBLE_MODELS_MAX);
 }
 
+/** The endpoint id a model reference starts with, when it names a current endpoint. */
+function endpointPrefix(modelRef: string, config: GatewayConfig): string | undefined {
+  const slash = modelRef.indexOf('/');
+  const id = slash > 0 ? modelRef.slice(0, slash) : '';
+  return id && findCompatibleEndpoint(id, config) ? id : undefined;
+}
+
+/**
+ * The provider a shared entry is listed under when its own model id starts with
+ * an endpoint id (a custom-address OpenAI setup can list such ids). Listing it
+ * as `<provider>/<id>` keeps it apart from the endpoint's `<id>/<model>` refs.
+ */
+function sharedListingProvider(key: string, entry: Partial<ModelCapabilities>, config: GatewayConfig): string | undefined {
+  if (!endpointPrefix(key, config)) return undefined;
+  const provider = typeof entry.provider === 'string' ? entry.provider : '';
+  return RESERVED_PROVIDER_IDS.includes(provider) ? provider : DEFAULT_SHARED_PROVIDER;
+}
+
 /**
  * Where a model's capability entry lives: compatible endpoint models in their
  * endpoint's own map (keyed by model id), every other model in the shared map.
+ * `provider` is the built-in provider an edit came from, when known; a model of
+ * a built-in provider is never filed under an endpoint, even when its id starts
+ * with one.
  */
 export function capabilityLocation(
   models: { capabilities?: CapabilityMap; compatibleCapabilities?: Record<string, CapabilityMap> },
   modelRef: string,
   config: GatewayConfig,
+  provider?: string,
 ): { map: CapabilityMap; key: string } {
+  const shared = (models.capabilities ??= {});
   const slash = modelRef.indexOf('/');
-  const endpointId = slash > 0 ? modelRef.slice(0, slash) : '';
-  if (endpointId && findCompatibleEndpoint(endpointId, config)) {
+  const head = slash > 0 ? modelRef.slice(0, slash) : '';
+  const rest = modelRef.slice(slash + 1);
+  // `openai/<endpoint>/<model>` is how such a shared entry is listed.
+  if (RESERVED_PROVIDER_IDS.includes(head) && endpointPrefix(rest, config)) return { map: shared, key: rest };
+  if (provider && RESERVED_PROVIDER_IDS.includes(provider)) return { map: shared, key: modelRef };
+  const endpointId = endpointPrefix(modelRef, config);
+  if (endpointId) {
     models.compatibleCapabilities ??= {};
-    return { map: (models.compatibleCapabilities[endpointId] ??= {}), key: modelRef.slice(slash + 1) };
+    return { map: (models.compatibleCapabilities[endpointId] ??= {}), key: rest };
   }
-  return { map: (models.capabilities ??= {}), key: modelRef };
+  return { map: shared, key: modelRef };
 }
 
-/** Every capability entry for display: compatible endpoint models appear under their full `<id>/<model>` ref. */
+/**
+ * Every capability entry for display, each under a distinct ref: compatible
+ * endpoint models as `<id>/<model>`, and shared entries whose id starts with an
+ * endpoint id as `<provider>/<id>`.
+ */
 export function displayCapabilities(config: GatewayConfig): CapabilityMap {
-  const all: CapabilityMap = { ...(config.models?.capabilities ?? {}) };
+  const all: CapabilityMap = {};
+  for (const [key, entry] of Object.entries(config.models?.capabilities ?? {})) {
+    const provider = sharedListingProvider(key, entry, config);
+    all[provider ? `${provider}/${key}` : key] = entry;
+  }
   for (const [endpointId, models] of Object.entries(config.models?.compatibleCapabilities ?? {})) {
     if (!findCompatibleEndpoint(endpointId, config)) continue;
     for (const [id, entry] of Object.entries(models)) all[`${endpointId}/${id}`] = entry;
