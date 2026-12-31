@@ -6,11 +6,11 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import type { FastifyPluginAsync } from 'fastify';
-import type { GatewayConfig } from '@agw/types';
+import type { GatewayConfig, TokenRates } from '@agw/types';
 import { requireRole } from '../auth/middleware.js';
 import { createModuleLogger } from '../observability/logger.js';
 import { getConfig, atomicWriteJson, configFilePath } from './utils.js';
-import { getModelCapabilities, isOpenAIImageModelId } from '@agw/provider-bridge';
+import { getModelCapabilities, inheritCacheRates, isOpenAIImageModelId, validTokenRates } from '@agw/provider-bridge';
 import type { ProviderRegistry } from '../providers/registry.js';
 import type { SecretsStore } from '../secrets/store.js';
 import { resolveMasterKey, readEncryptedStore, decryptStore, encryptStore, writeEncryptedStore } from '../secrets/crypto.js';
@@ -825,13 +825,17 @@ export const registerSystemRoutes: FastifyPluginAsync<{ providerRegistry?: Provi
         supportsToolCalling: boolean;
         supportsStreaming: boolean;
         timeoutMs: number;
-        costPer1M: { input: number; output: number } | null;
+        costPer1M: TokenRates | null;
         provider: string;
       }>;
     };
 
     if (!body.modelId || !body.capabilities) {
       return reply.code(400).send({ error: 'modelId and capabilities are required' });
+    }
+    const cost = body.capabilities.costPer1M;
+    if (cost != null && (typeof cost !== 'object' || !validTokenRates(cost) || cost.input === undefined || cost.output === undefined)) {
+      return reply.code(400).send({ error: 'Prices must be non-negative numbers' });
     }
 
     // Read raw config from disk to avoid saving resolved env vars
@@ -848,7 +852,12 @@ export const registerSystemRoutes: FastifyPluginAsync<{ providerRegistry?: Provi
     const models = rawConfig.models as Record<string, unknown>;
     if (!models.capabilities) models.capabilities = {};
     const capabilities = models.capabilities as Record<string, Record<string, unknown>>;
-    capabilities[body.modelId] = { ...(capabilities[body.modelId] || {}), ...body.capabilities, source: 'manual' };
+    // The price editor saves input/output only; keep explicit cache rates
+    // saved earlier while the input price is unchanged.
+    const update = { ...body.capabilities };
+    const existingCost = capabilities[body.modelId]?.costPer1M as TokenRates | null | undefined;
+    if (update.costPer1M && existingCost) update.costPer1M = inheritCacheRates(update.costPer1M, existingCost);
+    capabilities[body.modelId] = { ...(capabilities[body.modelId] || {}), ...update, source: 'manual' };
 
     // Write back
     try {
@@ -862,7 +871,7 @@ export const registerSystemRoutes: FastifyPluginAsync<{ providerRegistry?: Provi
     if (!config.models.capabilities) config.models.capabilities = {};
     config.models.capabilities[body.modelId] = {
       ...(config.models.capabilities[body.modelId] || {}),
-      ...body.capabilities,
+      ...update,
       source: 'manual',
     };
 

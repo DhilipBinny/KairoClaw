@@ -169,6 +169,12 @@ describe('classifyByRules', () => {
 // ── classifyByLLM ──────────────────────────────────────────
 
 describe('classifyByLLM', () => {
+  it('marks the classifier call as routing, for usage accounting', async () => {
+    const mockLLM = vi.fn().mockResolvedValue({ text: 'SIMPLE' });
+    await classifyByLLM('hello there', mockLLM, 'haiku');
+    expect(mockLLM.mock.calls[0][0].purpose).toBe('routing');
+  });
+
   it('SIMPLE → fast', async () => {
     const mockLLM = vi.fn().mockResolvedValue({ text: 'SIMPLE' });
     const result = await classifyByLLM('hello there', mockLLM, 'haiku');

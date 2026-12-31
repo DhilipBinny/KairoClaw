@@ -1,3 +1,5 @@
+import type { TokenRates } from '@agw/types';
+
 /**
  * Built-in model pricing — USD per 1,000,000 tokens.
  *
@@ -18,20 +20,37 @@
  * MAINTENANCE: update the table and bump PRICING_AS_OF.
  * Sources: https://www.anthropic.com/pricing  ·  https://openai.com/api/pricing
  */
-export const PRICING_AS_OF = '2026-06-14';
+export const PRICING_AS_OF = '2026-12-30';
 
-export interface TokenRate {
-  /** USD per 1M input tokens. */
-  input: number;
-  /** USD per 1M output tokens. */
-  output: number;
-}
+export type TokenRate = TokenRates;
+
+/**
+ * Anthropic prompt-cache multipliers on the base input rate, used when a Claude
+ * model has no explicit cache rate. Writes use the 5-minute cache (the only one
+ * the Anthropic adapter requests); reads use the standard multiplier, which
+ * newer models undercut — those carry an explicit cacheRead below.
+ */
+export const ANTHROPIC_CACHE_WRITE_MULTIPLIER = 1.25;
+export const ANTHROPIC_CACHE_READ_MULTIPLIER = 0.1;
+const CLAUDE_MODEL_PREFIX = 'claude-';
 
 export const MODEL_PRICING: Record<string, TokenRate> = {
   // ── Anthropic (published list prices) ──
+  'claude-fable-5-2': { input: 8, output: 40, cacheRead: 0.2 },
+  'claude-mythos-5-2': { input: 8, output: 40, cacheRead: 0.2 },
+  'claude-fable-5-1': { input: 10, output: 50, cacheRead: 0.25 },
+  'claude-mythos-5-1': { input: 10, output: 50, cacheRead: 0.25 },
   'claude-fable-5': { input: 10, output: 50 },
   'claude-mythos-5': { input: 10, output: 50 },
-  'claude-opus-4': { input: 5, output: 25 },      // Opus 4.6/4.7/4.8
+  'claude-opus-5-6': { input: 4, output: 20, cacheRead: 0.2 },
+  'claude-opus-5-5': { input: 4, output: 20, cacheRead: 0.2 },
+  'claude-opus-5': { input: 5, output: 25 },
+  'claude-sonnet-5-6': { input: 2, output: 10, cacheRead: 0.1 },
+  'claude-sonnet-5-5': { input: 2, output: 10, cacheRead: 0.1 },
+  'claude-sonnet-5': { input: 2, output: 10 },
+  'claude-haiku-5-5': { input: 0.1, output: 0.5 },  // prompts up to 100k tokens
+  'claude-opus-4-1': { input: 15, output: 75 },
+  'claude-opus-4': { input: 5, output: 25 },      // Opus 4.5–4.8
   'claude-sonnet-4': { input: 3, output: 15 },    // Sonnet 4.x
   'claude-haiku-4': { input: 1, output: 5 },      // Haiku 4.x
   'claude-3-7-sonnet': { input: 3, output: 15 },
@@ -39,7 +58,7 @@ export const MODEL_PRICING: Record<string, TokenRate> = {
   'claude-3-5-haiku': { input: 0.8, output: 4 },
   'claude-3-opus': { input: 15, output: 75 },     // retired Claude 3 Opus
   'claude-3-haiku': { input: 0.25, output: 1.25 },
-  // ── OpenAI (public list-price estimates) ──
+  // ── OpenAI (public list-price estimates; no cached-input rate assumed) ──
   'gpt-4o-mini': { input: 0.15, output: 0.6 },
   'gpt-4o': { input: 2.5, output: 10 },
   'gpt-4.1-nano': { input: 0.1, output: 0.4 },
@@ -49,6 +68,41 @@ export const MODEL_PRICING: Record<string, TokenRate> = {
   'o3-mini': { input: 1.1, output: 4.4 },
   'o1-mini': { input: 1.1, output: 4.4 },
 };
+
+/** True when every rate present is a finite, non-negative number. */
+export function validTokenRates(rates: TokenRate): boolean {
+  return [rates.input, rates.output, rates.cacheRead, rates.cacheWrite]
+    .every(r => r === undefined || (typeof r === 'number' && Number.isFinite(r) && r >= 0));
+}
+
+/**
+ * Keep a model's published cache rates under an admin price override that
+ * leaves the base input rate unchanged (the price editor only saves
+ * input/output). A changed input rate drops them, so they are re-derived.
+ */
+export function inheritCacheRates(configured: TokenRate, builtIn: TokenRate | null): TokenRate {
+  if (!builtIn || configured.input !== builtIn.input) return configured;
+  return {
+    ...configured,
+    cacheRead: configured.cacheRead ?? builtIn.cacheRead,
+    cacheWrite: configured.cacheWrite ?? builtIn.cacheWrite,
+  };
+}
+
+/**
+ * Fill in missing cache rates. Claude models use Anthropic's published
+ * multipliers; any other model prices cached tokens at the full input rate,
+ * so a missing rate can overstate spend but never understate it.
+ */
+export function completeCacheRates(bareId: string, rates: TokenRate): Required<TokenRate> {
+  const isClaude = bareId.startsWith(CLAUDE_MODEL_PREFIX);
+  return {
+    input: rates.input,
+    output: rates.output,
+    cacheRead: rates.cacheRead ?? (isClaude ? rates.input * ANTHROPIC_CACHE_READ_MULTIPLIER : rates.input),
+    cacheWrite: rates.cacheWrite ?? (isClaude ? rates.input * ANTHROPIC_CACHE_WRITE_MULTIPLIER : rates.input),
+  };
+}
 
 const ALNUM = /[A-Za-z0-9]/;
 

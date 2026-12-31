@@ -1,5 +1,6 @@
+import type { TokenRates, UsageOperation } from '@agw/types';
 import type { DatabaseAdapter } from '../index.js';
-import { CRON_CHAT_PREFIX, IMAGE_USAGE_PROVIDER_SUFFIX } from '../../constants.js';
+import { CRON_CHAT_PREFIX, FREE_USAGE_PROVIDERS, IMAGE_USAGE_PROVIDER_SUFFIX, type UsageOutcome } from '../../constants.js';
 
 export interface UsageRow {
   id: string;
@@ -11,6 +12,11 @@ export interface UsageRow {
   input_tokens: number;
   output_tokens: number;
   cost_usd: number;
+  operation: UsageOperation;
+  cache_read_tokens: number;
+  cache_write_tokens: number;
+  priced: number;
+  outcome: UsageOutcome;
   created_at: string;
 }
 
@@ -19,12 +25,23 @@ export interface UsageSummary {
   totalOutput: number;
   totalCost: number;
   totalRequests: number;
-  byModel: Array<{ model: string; input: number; output: number; cost: number; requests: number }>;
+  totalCacheRead: number;
+  totalCacheWrite: number;
+  /** Calls whose cost is unknown (counted in requests, not in cost). */
+  unpricedRequests: number;
+  byOperation: Array<{ operation: string; cost: number; requests: number }>;
+  byModel: Array<{ model: string; input: number; output: number; cost: number; requests: number; cacheRead: number; unpriced: number }>;
   byDay: Array<{ date: string; input: number; output: number; cost: number; requests: number }>;
   byUser?: Array<{ user_id: string; user_name: string; input: number; output: number; cost: number; requests: number; last_active: string }>;
 }
 
 const MS_PER_DAY = 86_400_000;
+/** Prices are per million tokens. */
+const TOKENS_PER_PRICE_UNIT = 1_000_000;
+/** Image calls are priced per image when they run and are never re-priced from tokens. */
+const IMAGE_OPERATION: UsageOperation = 'image';
+/** Upper bound on distinct models listed as unpriced. */
+const UNPRICED_MODELS_LIMIT = 200;
 
 /** LIKE pattern (used with ESCAPE '\\') matching providers that end with the given suffix, e.g. `:image`. */
 export function providerSuffixPattern(suffix: string): string {
@@ -56,6 +73,13 @@ export class UsageRepository {
     inputTokens: number;
     outputTokens: number;
     costUsd?: number;
+    /** What the call paid for; defaults to chat. */
+    operation?: UsageOperation;
+    cacheReadTokens?: number;
+    cacheWriteTokens?: number;
+    /** False when the cost is unknown; costUsd is then stored as 0. */
+    priced?: boolean;
+    outcome?: UsageOutcome;
     /** ISO timestamp the cost belongs to; defaults to now. */
     createdAt?: string;
   }): Promise<void> {
@@ -64,8 +88,9 @@ export class UsageRepository {
     // The session or user may have been deleted while the reply was generating;
     // the charge is kept without the dangling reference (sub-select yields NULL).
     await this.db.run(
-      `INSERT INTO usage_records (tenant_id, user_id, session_id, model, provider, input_tokens, output_tokens, cost_usd, created_at)
-       VALUES (?, (SELECT id FROM users WHERE id = ?), (SELECT id FROM sessions WHERE id = ?), ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO usage_records (tenant_id, user_id, session_id, model, provider, input_tokens, output_tokens, cost_usd,
+         operation, cache_read_tokens, cache_write_tokens, priced, outcome, created_at)
+       VALUES (?, (SELECT id FROM users WHERE id = ?), (SELECT id FROM sessions WHERE id = ?), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         usage.tenantId,
         usage.userId ?? null,
@@ -75,8 +100,31 @@ export class UsageRepository {
         usage.inputTokens,
         usage.outputTokens,
         usage.costUsd ?? 0,
+        usage.operation ?? 'chat',
+        usage.cacheReadTokens ?? 0,
+        usage.cacheWriteTokens ?? 0,
+        usage.priced === false ? 0 : 1,
+        usage.outcome ?? 'success',
         now,
       ],
+    );
+  }
+
+  /**
+   * Classify usage rows copied from a database older than migration 020, which
+   * arrive with the column defaults: mark image rows and $0 chat rows from
+   * paid providers as unpriced, as the migration does for existing rows.
+   */
+  async backfillLegacyUsage(): Promise<void> {
+    await this.db.run(
+      `UPDATE usage_records SET operation = 'image' WHERE provider LIKE ? ESCAPE '\\'`,
+      [providerSuffixPattern(IMAGE_USAGE_PROVIDER_SUFFIX)],
+    );
+    const free = FREE_USAGE_PROVIDERS.map(() => '?').join(', ');
+    await this.db.run(
+      `UPDATE usage_records SET priced = 0
+       WHERE operation = 'chat' AND COALESCE(cost_usd, 0) = 0 AND provider NOT IN (${free})`,
+      [...FREE_USAGE_PROVIDERS],
     );
   }
 
@@ -121,9 +169,23 @@ export class UsageRepository {
               COALESCE(SUM(cost_usd), 0) as cost,
               COUNT(*) as requests`;
 
-    const totals = await this.db.get<Record<string, unknown>>(`SELECT ${sums} FROM usage_records WHERE ${where}`, params);
+    const totals = await this.db.get<Record<string, unknown>>(
+      `SELECT ${sums},
+              COALESCE(SUM(cache_read_tokens), 0) as cache_read,
+              COALESCE(SUM(cache_write_tokens), 0) as cache_write,
+              COALESCE(SUM(1 - priced), 0) as unpriced
+       FROM usage_records WHERE ${where}`,
+      params,
+    );
+    const byOperation = await this.db.query<Record<string, unknown>>(
+      `SELECT operation, ${sums} FROM usage_records WHERE ${where} GROUP BY operation ORDER BY cost DESC`,
+      params,
+    );
     const byModel = await this.db.query<Record<string, unknown>>(
-      `SELECT model, ${sums} FROM usage_records WHERE ${where} GROUP BY model ORDER BY cost DESC`,
+      `SELECT model, ${sums},
+              COALESCE(SUM(cache_read_tokens), 0) as cache_read,
+              COALESCE(SUM(1 - priced), 0) as unpriced
+       FROM usage_records WHERE ${where} GROUP BY model ORDER BY cost DESC`,
       params,
     );
     // created_at is ISO-8601 text on both databases, so its first 10 characters
@@ -140,16 +202,64 @@ export class UsageRepository {
       totalOutput: t.output,
       totalCost: t.cost,
       totalRequests: t.requests,
-      byModel: byModel.map(r => ({ model: String(r.model), ...usageTotals(r) })),
+      totalCacheRead: Number(totals?.cache_read ?? 0),
+      totalCacheWrite: Number(totals?.cache_write ?? 0),
+      unpricedRequests: Number(totals?.unpriced ?? 0),
+      byOperation: byOperation.map(r => {
+        const o = usageTotals(r);
+        return { operation: String(r.operation), cost: o.cost, requests: o.requests };
+      }),
+      byModel: byModel.map(r => ({
+        model: String(r.model), ...usageTotals(r), cacheRead: Number(r.cache_read ?? 0), unpriced: Number(r.unpriced ?? 0),
+      })),
       byDay: byDay.map(r => ({ date: String(r.date), ...usageTotals(r) })),
     };
   }
 
-  async listBySession(sessionId: string): Promise<Array<{
-    model: string; provider: string; input_tokens: number; output_tokens: number; cost_usd: number; created_at: string;
-  }>> {
+  /**
+   * Models with chat calls recorded without a cost, most calls first, and how
+   * many of those calls have token counts (only those can ever be priced).
+   */
+  async unpricedModels(tenantId: string): Promise<Array<{ model: string; provider: string; requests: number; withTokens: number }>> {
+    const rows = await this.db.query<Record<string, unknown>>(
+      `SELECT model, MIN(provider) as provider, COUNT(*) as requests,
+              SUM(CASE WHEN input_tokens > 0 OR output_tokens > 0 THEN 1 ELSE 0 END) as with_tokens
+       FROM usage_records
+       WHERE tenant_id = ? AND priced = 0 AND operation <> ?
+       GROUP BY model ORDER BY requests DESC, model ASC LIMIT ?`,
+      [tenantId, IMAGE_OPERATION, UNPRICED_MODELS_LIMIT],
+    );
+    return rows.map(r => ({
+      model: String(r.model), provider: String(r.provider), requests: Number(r.requests), withTokens: Number(r.with_tokens ?? 0),
+    }));
+  }
+
+  /**
+   * Price a model's unpriced chat calls from their stored token counts
+   * (input_tokens is the total input, cache tokens included). Calls without
+   * token counts stay unpriced. Returns how many calls were priced.
+   */
+  async priceUnpricedCalls(tenantId: string, model: string, rates: Required<TokenRates>): Promise<number> {
+    const result = await this.db.run(
+      `UPDATE usage_records
+       SET cost_usd = ((input_tokens - cache_read_tokens - cache_write_tokens) * CAST(? AS DOUBLE PRECISION)
+                       + cache_read_tokens * CAST(? AS DOUBLE PRECISION)
+                       + cache_write_tokens * CAST(? AS DOUBLE PRECISION)
+                       + output_tokens * CAST(? AS DOUBLE PRECISION)) / ${TOKENS_PER_PRICE_UNIT},
+           priced = 1
+       WHERE tenant_id = ? AND model = ? AND priced = 0 AND operation <> ?
+         AND (input_tokens > 0 OR output_tokens > 0)`,
+      [rates.input, rates.cacheRead, rates.cacheWrite, rates.output, tenantId, model, IMAGE_OPERATION],
+    );
+    return result.changes;
+  }
+
+  async listBySession(sessionId: string): Promise<Array<Pick<UsageRow,
+    'model' | 'provider' | 'input_tokens' | 'output_tokens' | 'cost_usd' | 'operation' | 'cache_read_tokens'
+    | 'cache_write_tokens' | 'priced' | 'outcome' | 'created_at'>>> {
     return this.db.query(
-      `SELECT model, provider, input_tokens, output_tokens, cost_usd, created_at
+      `SELECT model, provider, input_tokens, output_tokens, cost_usd, operation, cache_read_tokens,
+              cache_write_tokens, priced, outcome, created_at
        FROM usage_records WHERE session_id = ?
        ORDER BY created_at ASC`,
       [sessionId],
@@ -210,6 +320,7 @@ export class UsageRepository {
 
   async summarizeAllUsers(tenantId: string, days = 30): Promise<Array<{
     user_id: string; user_name: string; input: number; output: number; cost: number; requests: number; last_active: string;
+    unpriced: number;
     byChannel: Array<{ channel: string; cost: number; requests: number }>;
   }>> {
     const cutoff = new Date(Date.now() - days * MS_PER_DAY).toISOString();
@@ -221,6 +332,7 @@ export class UsageRepository {
               COALESCE(SUM(ur.output_tokens), 0) as output,
               COALESCE(SUM(ur.cost_usd), 0) as cost,
               COUNT(*) as requests,
+              COALESCE(SUM(1 - ur.priced), 0) as unpriced,
               MAX(ur.created_at) as last_active
        FROM usage_records ur
        LEFT JOIN users u ON ur.user_id = u.id
@@ -257,6 +369,7 @@ export class UsageRepository {
       user_name: String(row.user_name),
       ...usageTotals(row),
       last_active: String(row.last_active),
+      unpriced: Number(row.unpriced ?? 0),
       byChannel: channelMap.get(String(row.user_id)) ?? [],
     }));
   }

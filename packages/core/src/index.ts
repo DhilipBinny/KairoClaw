@@ -60,6 +60,8 @@ import { migrateOutboundAllowlist } from './security/migrate-outbound.js';
 import { createModuleLogger, toAgwLogger, withTraceIdAsync } from './observability/logger.js';
 import { isSessionExpired } from './agent/session-lifecycle.js';
 import { checkBudget } from './agent/budget.js';
+import { createRecordingCaller, type RecordingDependencies } from './usage/recording.js';
+import { UsageRepository } from './db/repositories/usage.js';
 
 // Wire loggers for extracted packages that added setters in PR #120
 const _bootLog = createModuleLogger('system');
@@ -431,6 +433,27 @@ async function main(): Promise<void> {
     // Chromium may not be installed — browse tool will return an error
   }
 
+  // Every LLM call is recorded once, by the caller built for its context.
+  const usageRecording: RecordingDependencies = {
+    call: (args) => providerRegistry.callWithFailover(args),
+    usage: new UsageRepository(db),
+    config,
+  };
+
+  /** Workspace spending limits, plus the account's personal limits when there is one. */
+  const checkAccountBudget = async (userId: string | undefined) => {
+    const row = userId
+      ? await db.get<{ settings: string }>('SELECT settings FROM users WHERE id = ?', [userId])
+      : undefined;
+    let settings: Record<string, unknown> | undefined;
+    try {
+      settings = row?.settings ? JSON.parse(row.settings) as Record<string, unknown> : undefined;
+    } catch {
+      _agentLog.warn({ userId }, 'Ignoring unreadable user settings for the budget check');
+    }
+    return checkBudget(db, config, tenantId, userId, settings);
+  };
+
   const createRunner: AgentRunner = async (
     inbound: InboundMessage,
     callbacks?: AgentCallbacks,
@@ -476,6 +499,7 @@ async function main(): Promise<void> {
     const isCronChannel = inbound.channel === 'cron' || inbound.channel === 'internal';
     let expiredSessionId: string | null = null;
     let expiredSessionTurns = 0;
+    let expiredSessionUserId: string | undefined;
     if (sessionRow && (isCronChannel || isSessionExpired(sessionRow, config.session, config.agent?.timezone))) {
       const reason = isCronChannel ? 'cron-fresh' : 'expired';
       _agentLog.info(
@@ -484,6 +508,7 @@ async function main(): Promise<void> {
       );
       expiredSessionId = sessionRow.id;
       expiredSessionTurns = sessionRow.turns;
+      expiredSessionUserId = sessionRow.user_id ?? undefined;
       sessionRow = undefined;
     }
 
@@ -519,21 +544,6 @@ async function main(): Promise<void> {
       channel: inbound.channel,
       userId: inbound.userId,
     });
-
-    // Session-end memory extraction: flush the outgoing session's knowledge
-    // to disk before it's forgotten. Runs async (non-blocking) — the new
-    // session starts immediately. By the user's 2nd message, extraction
-    // will have completed and files are available for prompt injection.
-    if (expiredSessionId && expiredSessionTurns > 0 && scopeKey) {
-      triggerSessionEndExtraction({
-        sessionId: expiredSessionId,
-        channel: inbound.channel,
-        scopeKey,
-        db,
-        config,
-        providerRegistry,
-      });
-    }
 
     // ── Phase 6 per-turn services ──────────────────────────
     // One instance per createRunner invocation (= one inbound message =
@@ -611,20 +621,45 @@ async function main(): Promise<void> {
     const budgetCfg = (config.agent as { budget?: { dailyCapUsd?: number; monthlyCapUsd?: number } } | undefined)?.budget;
     const tenantCapSet = (budgetCfg?.dailyCapUsd ?? 0) > 0 || (budgetCfg?.monthlyCapUsd ?? 0) > 0;
     if (tenantCapSet || billingUserId) {
-      const userSettings = billingUserId
-        ? await db.get<{ settings: string }>('SELECT settings FROM users WHERE id = ?', [billingUserId])
-        : undefined;
-      let parsedSettings: Record<string, unknown> | undefined;
-      try {
-        parsedSettings = userSettings?.settings ? JSON.parse(userSettings.settings) as Record<string, unknown> : undefined;
-      } catch {
-        _agentLog.warn({ userId: billingUserId }, 'Ignoring unreadable user settings for the budget check');
-      }
-      const budgetResult = await checkBudget(db, config, tenantId, billingUserId, parsedSettings);
+      const budgetResult = await checkAccountBudget(billingUserId);
       if (!budgetResult.allowed) {
+        if (expiredSessionId) {
+          _agentLog.info({ sessionId: expiredSessionId }, 'Session-end memory extraction skipped: spending limit reached');
+        }
         return { text: budgetResult.reason ?? 'The spending limit has been reached.', error: true };
       }
     }
+
+    // Session-end memory extraction: flush the outgoing session's knowledge
+    // to disk before it's forgotten. Runs async (non-blocking) — the new
+    // session starts immediately. By the user's 2nd message, extraction
+    // will have completed and files are available for prompt injection.
+    // Runs after the budget check so an exhausted limit stops it too, and
+    // bills the expired session's owner (group sessions have none), whose own
+    // limits apply when they are not the current sender.
+    const extractionOwnerAllowed = !expiredSessionUserId || expiredSessionUserId === billingUserId
+      || (await checkAccountBudget(expiredSessionUserId)).allowed;
+    if (expiredSessionId && !extractionOwnerAllowed) {
+      _agentLog.info({ sessionId: expiredSessionId }, 'Session-end memory extraction skipped: spending limit reached');
+    }
+    if (expiredSessionId && expiredSessionTurns > 0 && scopeKey && extractionOwnerAllowed) {
+      triggerSessionEndExtraction({
+        sessionId: expiredSessionId,
+        channel: inbound.channel,
+        scopeKey,
+        db,
+        config,
+        callLLM: createRecordingCaller(usageRecording, {
+          tenantId, billingUserId: expiredSessionUserId, sessionId: expiredSessionId, defaultPurpose: 'memory',
+        }),
+      });
+    }
+
+    // Sub-agents (including background ones) bill like the turn that started
+    // them and are attributed to its session; their own sessions are virtual.
+    const turnUsage = { tenantId, billingUserId, sessionId };
+    const turnCallLLM = createRecordingCaller(usageRecording, { ...turnUsage, defaultPurpose: 'chat' });
+    const subagentCallLLM = createRecordingCaller(usageRecording, { ...turnUsage, defaultPurpose: 'subagent' });
 
     try {
     return await runAgent(inbound, callbacks || {}, {
@@ -633,7 +668,6 @@ async function main(): Promise<void> {
       session: sessionRow,
       tenantId,
       userId: validUserId,
-      billingUserId,
       // User context for tool permissions + scope isolation. Resolved above by
       // resolvePrincipal (#179):
       // - Resolved user → their actual role from DB
@@ -645,7 +679,7 @@ async function main(): Promise<void> {
       // Cancellation: a channel (e.g. webchat chat.stop) passes an AbortSignal
       // via callbacks; thread it so kill/stop actually halts the loop (#181).
       signal: callbacks?.signal,
-      callLLM: (args) => providerRegistry.callWithFailover(args),
+      callLLM: turnCallLLM,
       isProviderAvailable: (prefix) => providerRegistry.hasProviderSync(prefix),
       tools: initialTools,
       refreshTools,
@@ -656,7 +690,7 @@ async function main(): Promise<void> {
           db,
           config,
           tenantId,
-          callLLM: (llmArgs: any) => providerRegistry.callWithFailover(llmArgs),
+          callLLM: subagentCallLLM,
           tools: await toolRegistry.getDefinitions({
             userRole: (ctx as Record<string, any>).user?.role || 'user',
             db,
@@ -866,7 +900,7 @@ async function main(): Promise<void> {
 
   await server.register(registerConfigRoutes, { auditService, onConfigChange });
   await server.register(registerSandboxRoutes, { getContainerManager: () => sandboxManager });
-  await server.register(registerUsageRoutes);
+  await server.register(registerUsageRoutes, { auditService });
   await server.register(registerUserRoutes);
   await server.register(registerLogRoutes);
   await server.register(registerProgressRoutes, { progressBus });
@@ -1182,11 +1216,22 @@ async function main(): Promise<void> {
         .filter(d => d.isDirectory())
         .map(d => d.name);
 
+      // Maintenance runs for no one in particular: it bills the workspace and
+      // stops as soon as the workspace limit is reached (checked per scope,
+      // since each consolidation spends).
+      const workspaceBudgetAllows = async (): Promise<boolean> => {
+        if ((await checkBudget(db, config, tenantId)).allowed) return true;
+        _bootLog.info('Memory consolidation stopped: workspace spending limit reached');
+        return false;
+      };
+      const consolidationCallLLM = createRecordingCaller(usageRecording, { tenantId, defaultPurpose: 'memory' });
+
       for (const scopeKey of scopes) {
+        if (!(await workspaceBudgetAllows())) return;
         try {
           await consolidateMemory({
             config,
-            callLLM: (args: any) => providerRegistry.callWithFailover(args),
+            callLLM: consolidationCallLLM,
             scopeKey,
           });
         } catch (e) {
@@ -1196,10 +1241,11 @@ async function main(): Promise<void> {
       }
 
       // Also consolidate global memory (web/API users without scope)
+      if (!(await workspaceBudgetAllows())) return;
       try {
         await consolidateMemory({
           config,
-          callLLM: (args: any) => providerRegistry.callWithFailover(args),
+          callLLM: consolidationCallLLM,
           scopeKey: null,
         });
       } catch { /* non-critical */ }

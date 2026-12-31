@@ -1,6 +1,6 @@
 import type { GatewayConfig } from '@agw/types';
 import type { DatabaseAdapter } from '../db/index.js';
-import type { ProviderRegistry } from '../providers/registry.js';
+import type { CallLLMFn } from '@agw/agent-core';
 import { extractSessionMemory, createInitialState } from './session-memory.js';
 import { maybeExtractToProfile } from './auto-memory.js';
 import { createModuleLogger } from '../observability/logger.js';
@@ -25,12 +25,10 @@ export function triggerSessionEndExtraction(opts: {
   scopeKey: string;
   db: DatabaseAdapter;
   config: GatewayConfig;
-  providerRegistry: ProviderRegistry;
+  /** Records spending for the expired session; see usage/recording.ts. */
+  callLLM: CallLLMFn;
 }): void {
-  const { sessionId, channel, scopeKey, db, config, providerRegistry } = opts;
-
-  const callLLM = (args: Parameters<ProviderRegistry['callWithFailover']>[0]) =>
-    providerRegistry.callWithFailover(args);
+  const { sessionId, channel, scopeKey, db, config, callLLM } = opts;
 
   const run = async () => {
     const isCron = channel === 'cron' || channel === 'internal';

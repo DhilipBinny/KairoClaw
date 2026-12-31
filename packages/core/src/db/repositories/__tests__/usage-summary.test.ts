@@ -107,3 +107,56 @@ describe('usage reporting window', () => {
       .toEqual([30, 30, 30, 30, 30]);
   });
 });
+
+describe('usage operations, cache tokens and unpriced calls', () => {
+  it('reports cache totals, unpriced calls and spend by operation', async () => {
+    const at = '2026-12-30T09:00:00.000Z';
+    await repo.record({ tenantId: TENANT, model: 'm', provider: 'anthropic', inputTokens: 10, outputTokens: 1, costUsd: 0.5, cacheReadTokens: 7, cacheWriteTokens: 2, createdAt: at });
+    await repo.record({ tenantId: TENANT, model: 'm', provider: 'anthropic', operation: 'compaction', inputTokens: 10, outputTokens: 1, costUsd: 0.2, createdAt: at });
+    await repo.record({ tenantId: TENANT, model: 'x', provider: 'other', inputTokens: 10, outputTokens: 1, priced: false, createdAt: at });
+
+    const summary = await repo.summarizeByTenant(TENANT, 30);
+
+    expect(summary).toMatchObject({ totalCacheRead: 7, totalCacheWrite: 2, unpricedRequests: 1, totalRequests: 3 });
+    expect(summary.totalCost).toBeCloseTo(0.7);
+    expect(summary.byOperation).toEqual([
+      { operation: 'chat', cost: 0.5, requests: 2 },
+      { operation: 'compaction', cost: 0.2, requests: 1 },
+    ]);
+  });
+
+  it('classifies rows imported from a database older than migration 020', async () => {
+    await spend(0.1, '2026-12-30T09:00:00.000Z');
+    await spend(0, '2026-12-30T09:00:00.000Z');
+    await db.run(`INSERT INTO usage_records (tenant_id, model, provider, cost_usd) VALUES (?, 'img', 'openai:image', 0.04)`, [TENANT]);
+
+    await repo.backfillLegacyUsage();
+
+    const rows = await db.query('SELECT operation, priced FROM usage_records ORDER BY id');
+    expect(rows).toEqual([
+      { operation: 'chat', priced: 1 },
+      { operation: 'chat', priced: 0 },
+      { operation: 'image', priced: 1 },
+    ]);
+  });
+});
+
+describe('per-model and per-user unpriced calls', () => {
+  it('reports cache reads and unpriced calls per model', async () => {
+    await repo.record({ tenantId: TENANT, model: 'm', provider: 'anthropic', inputTokens: 10, outputTokens: 1, cacheReadTokens: 4, costUsd: 0.1, createdAt: '2026-12-30T09:00:00.000Z' });
+    await repo.record({ tenantId: TENANT, model: 'm', provider: 'anthropic', inputTokens: 10, outputTokens: 1, priced: false, createdAt: '2026-12-30T09:00:00.000Z' });
+
+    const summary = await repo.summarizeByTenant(TENANT, 30);
+
+    expect(summary.byModel[0]).toMatchObject({ model: 'm', requests: 2, cacheRead: 4, unpriced: 1 });
+  });
+
+  it('reports unpriced calls per user', async () => {
+    await db.run(`INSERT INTO users (id, tenant_id, name, role, api_key_hash) VALUES ('u1', ?, 'Ana', 'user', 'h')`, [TENANT]);
+    await repo.record({ tenantId: TENANT, userId: 'u1', model: 'm', provider: 'x', inputTokens: 10, outputTokens: 1, priced: false, createdAt: '2026-12-30T09:00:00.000Z' });
+
+    const users = await repo.summarizeAllUsers(TENANT, 30);
+
+    expect(users[0]).toMatchObject({ user_id: 'u1', unpriced: 1 });
+  });
+});

@@ -108,6 +108,7 @@ export async function autoSummarizeToMemory(opts: {
 
     // Ask LLM to extract ONLY NEW facts — conversation delimited to prevent injection
     const response = await callLLM({
+      purpose: 'memory',
       messages: [{
         role: 'user',
         content: `You are a memory extraction assistant. Extract ONLY NEW facts from the conversation below that are NOT already captured in existing memory.
@@ -222,6 +223,7 @@ export async function maybeExtractToProfile(opts: {
       || config.model.primary;
 
     const response = await callLLM({
+      purpose: 'memory',
       messages: [{
         role: 'user',
         content: `You are a memory extraction assistant. Extract ONLY long-term facts from the session notes below that are NOT already in existing memory.
@@ -317,6 +319,7 @@ export async function consolidateMemory(opts: {
 
   try {
     const response = await callLLM({
+      purpose: 'memory',
       messages: [{
         role: 'user',
         content: `You are a memory consolidation assistant. Merge the session notes into an updated user profile.

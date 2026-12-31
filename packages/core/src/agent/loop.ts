@@ -27,7 +27,6 @@ import type { DatabaseAdapter } from '../db/index.js';
 import type { SessionRow } from '../db/repositories/session.js';
 import { SessionRepository } from '../db/repositories/session.js';
 import { MessageRepository } from '../db/repositories/message.js';
-import { UsageRepository } from '../db/repositories/usage.js';
 import { ToolCallRepository } from '../db/repositories/tool-call.js';
 import {
   buildSystemPrompt,
@@ -42,7 +41,7 @@ import { handleSlashCommand } from './slash-commands.js';
 import { IMAGE_GEN_TOOL_NAME, MAX_TOOL_RESULT_CHARS, MAX_TOTAL_TOOL_RESULTS, TOOL_LOOP_THRESHOLD } from '../constants.js';
 import { SubAgentRegistry } from './subagent-registry.js';
 import { SUBAGENT_PENDING_MARKER } from '../tools/builtin/subagent.js';
-import { getModelCapabilities, estimateCost } from '@agw/provider-bridge';
+import { getModelCapabilities } from '@agw/provider-bridge';
 import { createModuleLogger, getTraceId } from '../observability/logger.js';
 import { filterOutput, containsSecrets, redactSecrets, createStreamingRedactor, checkOutputSafety, detectPromptInjection, neutralizeToolResultDelimiters, sanitizeToolName } from '@agw/security';
 
@@ -128,8 +127,6 @@ export interface AgentContext {
   session: SessionRow;
   tenantId: string;
   userId?: string;
-  /** Account usage is billed to; differs from userId in group chats, where it is the sender. Defaults to userId. */
-  billingUserId?: string;
   /** User info for permission checks (role + elevated toggle). */
   user?: { id: string; role: string; elevated: boolean };
   /** Generic LLM call function — decoupled from specific providers. */
@@ -220,7 +217,6 @@ interface RunState {
   reqLog: typeof log;
   sessionRepo: InstanceType<typeof SessionRepository> | null;
   messageRepo: InstanceType<typeof MessageRepository> | null;
-  usageRepo: InstanceType<typeof UsageRepository> | null;
   toolCallRepo: InstanceType<typeof ToolCallRepository> | null;
 }
 
@@ -784,7 +780,6 @@ export async function runAgent(
   const reqLog = log.child({ requestId, sessionId: session.id, channel: inbound.channel, model, ephemeral });
   const sessionRepo = !ephemeral ? new SessionRepository(db) : null;
   const messageRepo = !ephemeral ? new MessageRepository(db) : null;
-  const usageRepo = !ephemeral ? new UsageRepository(db) : null;
   const toolCallRepo = !ephemeral ? new ToolCallRepository(db) : null;
 
   // ── Slash commands ──────────────────────────────────────
@@ -870,7 +865,7 @@ export async function runAgent(
     reactiveCompactFailures: 0, round: 0, aborted: false, usedUntrustedContent: false, injectionDetected: false,
     hasContextSummary, userContent, thinkingConfig,
     sdkToolExecutor: undefined, reqLog,
-    sessionRepo, messageRepo, usageRepo, toolCallRepo,
+    sessionRepo, messageRepo, toolCallRepo,
   };
   s.sdkToolExecutor = createSdkToolExecutor(s, context, callbacks);
 
@@ -1027,18 +1022,7 @@ export async function runAgent(
       reqLog.info({ round: s.round, responsePreview: response.text.slice(0, 300), responseLen: response.text.length, category: 'llm' }, 'LLM response text');
     }
 
-    // Record usage against the model that ACTUALLY served the response — after a
-    // failover this differs from the requested model, so attribute cost to the
-    // provider that did the work (#183).
-    const servedModel = response.servedModel || model;
-    const provider = servedModel.split('/')[0] ?? 'unknown';
-    const costUsd = estimateCost(servedModel, inTok, outTok, config)?.total ?? 0;
-    if (costUsd > 0) reqLog.info({ round: s.round, costUsd: +costUsd.toFixed(6), category: 'llm' }, 'Round cost');
-    if (s.usageRepo) {
-      try {
-        await s.usageRepo.record({ tenantId, userId: context.billingUserId ?? userId, sessionId: session.id, model: servedModel, provider, inputTokens: inTok, outputTokens: outTok, costUsd });
-      } catch (e: unknown) { reqLog.warn({ err: e instanceof Error ? e.message : String(e) }, 'Failed to record usage (non-critical)'); }
-    }
+    // Spending for this call was recorded by the recording caller (usage/recording.ts).
 
     // Release this round's streamed narration/thinking now that the round's
     // stream is complete, so it reaches the client with the same timing as
