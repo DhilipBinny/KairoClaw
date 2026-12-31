@@ -1,5 +1,6 @@
 import type { GatewayConfig, ModelCapabilities, CostEstimate, TokenRates, TokenUsage } from '@agw/types';
 import { completeCacheRates, inheritCacheRates, lookupModelPricing, validTokenRates } from './pricing.js';
+import { findCompatibleEndpoint } from './compatible.js';
 
 // ══════════════════════════════════════════════
 // Model capabilities registry
@@ -33,6 +34,21 @@ function stripProviderPrefix(modelRef: string): string {
 }
 
 /**
+ * Capabilities of a model on an OpenAI-compatible endpoint, or undefined when
+ * the reference is not for one. Only that endpoint's own entry counts: no
+ * shared, substring or built-in fallback, so it never inherits another
+ * provider's price for the same model id. No entry means no known price.
+ */
+function compatibleModelCapabilities(modelRef: string, config?: GatewayConfig): ModelCapabilities | undefined {
+  const slashIdx = modelRef.indexOf('/');
+  if (slashIdx <= 0) return undefined;
+  const endpointId = modelRef.slice(0, slashIdx);
+  if (!findCompatibleEndpoint(endpointId, config)) return undefined;
+  const entry = config?.models?.compatibleCapabilities?.[endpointId]?.[modelRef.slice(slashIdx + 1)];
+  return { ...MODEL_DEFAULTS, ...entry, provider: endpointId, costPer1M: entry?.costPer1M ?? null };
+}
+
+/**
  * Look up capabilities for a model ID.
  * Priority:
  *   1. config.models.capabilities exact match (by bare model ID)
@@ -46,6 +62,9 @@ function getModelCapabilities(
   config?: GatewayConfig,
 ): ModelCapabilities {
   if (!modelRef) return { ...MODEL_DEFAULTS };
+
+  const compatible = compatibleModelCapabilities(modelRef, config);
+  if (compatible) return compatible;
 
   const bareId = stripProviderPrefix(modelRef);
   const caps = config?.models?.capabilities;
@@ -188,6 +207,16 @@ function resolveTokenRates(modelId: string, config?: GatewayConfig): Required<To
 }
 
 /**
+ * Rates set for exactly this model reference in the shared capabilities, with
+ * cache rates filled in, or null. No bare-id, substring or built-in fallback.
+ */
+function exactTokenRates(modelRef: string, config?: GatewayConfig): Required<TokenRates> | null {
+  const rates = config?.models?.capabilities?.[modelRef]?.costPer1M;
+  if (!rates || !validTokenRates(rates)) return null;
+  return completeCacheRates(stripProviderPrefix(modelRef), rates);
+}
+
+/**
  * Estimate the cost of one call's token usage. `usage.inputTokens` is the total
  * input; cached reads and writes inside it are priced at their own rates.
  * Returns null when the model has no known price (never a fabricated cost).
@@ -226,6 +255,7 @@ export {
   estimateUsageCost,
   normalizeTokenUsage,
   resolveTokenRates,
+  exactTokenRates,
   stripProviderPrefix,
   parseAnthropicModels,
   parseOllamaModel,

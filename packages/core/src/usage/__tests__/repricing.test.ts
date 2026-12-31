@@ -34,6 +34,35 @@ beforeEach(() => {
 afterEach(() => db.close());
 
 describe('pricing unpriced usage', () => {
+  it('leaves calls from a removed compatible endpoint unpriced', async () => {
+    await unpriced('nvidia/gpt-4o-mini');
+
+    const result = await priceUnpricedUsage(repo, configWith(), TENANT);
+
+    expect([result.priced, result.modelsNeedingPrice]).toEqual([0, ['nvidia/gpt-4o-mini']]);
+  });
+
+  it('prices an unfamiliar provider by its exact-name price, not a shared bare-id price', async () => {
+    await unpriced('nvidia/gpt-4o-mini', { input: 1_000_000 });
+    const config = configWith({ 'gpt-4o-mini': { costPer1M: { input: 9, output: 9 } }, 'nvidia/gpt-4o-mini': { costPer1M: { input: 3, output: 6 } } });
+
+    await priceUnpricedUsage(repo, config, TENANT);
+
+    expect((await rows())[0]).toMatchObject({ cost_usd: 3, priced: 1 });
+  });
+
+  it('prices calls from a current compatible endpoint at its own price', async () => {
+    await unpriced('nvidia/gpt-4o-mini', { input: 1_000_000 });
+    const config = {
+      providers: { compatible: [{ id: 'nvidia', name: 'NVIDIA' }] },
+      models: { capabilities: {}, compatibleCapabilities: { nvidia: { 'gpt-4o-mini': { costPer1M: { input: 2, output: 4 } } } } },
+    } as unknown as GatewayConfig;
+
+    await priceUnpricedUsage(repo, config, TENANT);
+
+    expect((await rows())[0]).toMatchObject({ cost_usd: 2, priced: 1 });
+  });
+
   it('prices calls from their stored tokens at the current rates', async () => {
     await unpriced(PRICED_MODEL, { input: 1_000_000, output: 1_000_000 });
 

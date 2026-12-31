@@ -9,4 +9,6 @@ export interface ProviderOptions {
   defaultModel: string;
   timeoutMs?: number;
   name?: string;
+  /** Fail instead of following HTTP redirects (user-supplied endpoints). */
+  rejectRedirects?: boolean;
 }

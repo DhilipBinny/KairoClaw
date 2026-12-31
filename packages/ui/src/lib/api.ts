@@ -291,6 +291,47 @@ export async function removeProviderCredentials(providerId: string): Promise<{ s
   return request(`/admin/providers/${providerId}/credentials`, { method: 'DELETE' });
 }
 
+/** An OpenAI-compatible endpoint as the server describes it (never its key). */
+export interface CompatibleEndpoint {
+  id: string;
+  name: string;
+  localNetwork?: boolean;
+  host: string;
+  baseUrl: string;
+  hasApiKey: boolean;
+  modelCount: number;
+}
+
+export interface CompatibleEndpointInput {
+  id: string;
+  name: string;
+  baseUrl: string;
+  apiKey?: string;
+  localNetwork: boolean;
+}
+
+export async function listCompatibleEndpoints(): Promise<{ endpoints: CompatibleEndpoint[]; max: number }> {
+  return request('/admin/providers/compatible');
+}
+
+/** Check an address (and key) by listing its models; `endpointId` reuses that endpoint's saved key for its saved address. */
+export async function testCompatibleEndpoint(data: { baseUrl: string; apiKey?: string; localNetwork: boolean; endpointId?: string }): Promise<{ success: boolean; models?: string[]; error?: string }> {
+  return request('/admin/providers/compatible/test', { method: 'POST', body: data });
+}
+
+export async function createCompatibleEndpoint(data: CompatibleEndpointInput): Promise<{ endpoint: CompatibleEndpoint; models: string[] }> {
+  return request('/admin/providers/compatible', { method: 'POST', body: data });
+}
+
+/** Omit apiKey to keep the saved key (dropped if the address changes); '' removes it. */
+export async function updateCompatibleEndpoint(id: string, data: Partial<Omit<CompatibleEndpointInput, 'id'>>): Promise<{ endpoint: CompatibleEndpoint }> {
+  return request(`/admin/providers/compatible/${encodeURIComponent(id)}`, { method: 'PATCH', body: data });
+}
+
+export async function deleteCompatibleEndpoint(id: string): Promise<{ success: boolean }> {
+  return request(`/admin/providers/compatible/${encodeURIComponent(id)}`, { method: 'DELETE' });
+}
+
 export async function saveModelCapabilities(
   modelId: string,
   capabilities: Record<string, unknown>,

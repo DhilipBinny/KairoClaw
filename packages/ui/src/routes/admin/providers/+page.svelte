@@ -4,6 +4,7 @@
   import type { ModelInfo, ProviderStatus } from '$lib/api';
   import Badge from '$lib/components/Badge.svelte';
   import ImageGenerationCard from '$lib/components/ImageGenerationCard.svelte';
+  import CompatibleProvidersCard from '$lib/components/compatible/CompatibleProvidersCard.svelte';
 
   interface ProviderConfig {
     apiKey?: string;
@@ -398,6 +399,16 @@
     }
   }
 
+  /**
+   * The OpenAI card is for the OpenAI API; other services go under
+   * OpenAI-compatible endpoints. A custom address saved earlier stays editable.
+   */
+  function allowsCustomBaseUrl(providerId: string): boolean {
+    if (providerId !== 'openai') return true;
+    const endpoint = providerStatus.openai?.endpoint;
+    return !!endpoint && !endpoint.official;
+  }
+
   function toggleCredForm(providerId: string) {
     showCredForm[providerId] = !showCredForm[providerId];
     removeMsg[providerId] = undefined;
@@ -738,15 +749,19 @@
                     <input type="radio" name="{provider.id}-endpoint" value="official" bind:group={credForm[provider.id].endpointMode} />
                     {OFFICIAL_ENDPOINT_LABEL[provider.id]}
                   </label>
-                  <label class="cred-radio">
-                    <input type="radio" name="{provider.id}-endpoint" value="custom" bind:group={credForm[provider.id].endpointMode} />
-                    Compatible endpoint (custom Base URL)
-                  </label>
+                  {#if allowsCustomBaseUrl(provider.id)}
+                    <label class="cred-radio">
+                      <input type="radio" name="{provider.id}-endpoint" value="custom" bind:group={credForm[provider.id].endpointMode} />
+                      Compatible endpoint (custom Base URL)
+                    </label>
+                  {/if}
                   {#if credForm[provider.id].endpointMode === 'custom'}
                     <input id="{provider.id}-baseurl" type="text" class="cred-input" aria-label="Base URL" bind:value={credForm[provider.id].baseUrl} placeholder="https://example.com/v1" />
-                    {#if provider.id === 'openai'}
-                      <span class="cred-hint">For OpenAI-compatible APIs such as NVIDIA, Azure, Together AI, Fireworks or vLLM.</span>
-                    {/if}
+                  {/if}
+                  {#if provider.id === 'openai'}
+                    <span class="cred-hint">{allowsCustomBaseUrl('openai')
+                      ? 'This card uses a custom Base URL saved earlier. It keeps working; to move it, add it under OpenAI-compatible endpoints below, switch models to it, then choose the OpenAI API here.'
+                      : 'For other services that speak the OpenAI API (NVIDIA, OpenRouter, vLLM…), use OpenAI-compatible endpoints below.'}</span>
                   {/if}
                 </fieldset>
                 <div class="cred-field">
@@ -1146,6 +1161,8 @@
         </div>
       {/if}
     </div>
+
+    <CompatibleProvidersCard />
   {/if}
 
   <!-- ── Model Capabilities Section ────────────────────────── -->
