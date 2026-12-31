@@ -1,6 +1,11 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import { getUsage } from '$lib/api';
+  import UnpricedNotice from '$lib/components/usage/UnpricedNotice.svelte';
+  import UsageByPurpose from '$lib/components/usage/UsageByPurpose.svelte';
+  import {
+    DEFAULT_USAGE_DAYS, USAGE_PERIODS, formatCost, formatTokens, type UsageSummary,
+  } from '$lib/components/usage/usage';
 
   interface ChannelUsage {
     channel: string;
@@ -15,39 +20,19 @@
     output: number;
     cost: number;
     requests: number;
+    unpriced: number;
     last_active: string;
     byChannel: ChannelUsage[];
   }
 
-  interface ModelUsage {
-    model: string;
-    input: number;
-    output: number;
-    cost: number;
-    requests: number;
-  }
-
-  interface DayUsage {
-    date: string;
-    input: number;
-    output: number;
-    cost: number;
-    requests: number;
-  }
-
-  interface UsageData {
-    totalInput: number;
-    totalOutput: number;
-    totalCost: number;
-    totalRequests: number;
-    byModel: ModelUsage[];
-    byDay: DayUsage[];
+  interface UsageData extends UsageSummary {
     byUser: UserUsage[];
   }
 
-  let usage: UsageData | null = $state(null);
+  let usage = $state<UsageData | null>(null);
   let loading = $state(true);
-  let days = $state(30);
+  let loadError = $state(false);
+  let days = $state(DEFAULT_USAGE_DAYS);
   let userSortKey: 'cost' | 'requests' | 'last_active' = $state('cost');
   let userSortAsc = $state(false);
 
@@ -93,12 +78,15 @@
     usage?.byDay?.length ? Math.max(...usage.byDay.map(d => d.cost || 0), 0.01) : 1
   );
 
-  async function loadUsage() {
-    loading = true;
+  /** Fetch the summary; a quiet refresh keeps the page (and its notices) on screen. */
+  async function loadUsage(quiet = false) {
+    if (!quiet) loading = true;
+    loadError = false;
     try {
       usage = await getUsage(days) as unknown as UsageData;
     } catch {
       usage = null;
+      loadError = true;
     } finally {
       loading = false;
     }
@@ -116,16 +104,6 @@
   function sortIndicator(key: string): string {
     if (userSortKey !== key) return '';
     return userSortAsc ? ' ▲' : ' ▼';
-  }
-
-  function formatCost(cost: number): string {
-    return `$${cost.toFixed(4)}`;
-  }
-
-  function formatTokens(tokens: number): string {
-    if (tokens >= 1_000_000) return `${(tokens / 1_000_000).toFixed(1)}M`;
-    if (tokens >= 1_000) return `${(tokens / 1_000).toFixed(1)}K`;
-    return tokens.toString();
   }
 
   const CHANNEL_LABELS: Record<string, string> = {
@@ -149,12 +127,7 @@
     }
   }
 
-  function costPercent(cost: number, total: number): number {
-    if (!total) return 0;
-    return Math.round((cost / total) * 100);
-  }
-
-  onMount(loadUsage);
+  onMount(() => loadUsage());
 </script>
 
 <svelte:head>
@@ -168,17 +141,24 @@
       <p class="page-desc">Track token usage and costs across models and users.</p>
     </div>
     <div class="usage-controls">
-      <select class="input" style="width: 140px;" bind:value={days} onchange={loadUsage}>
-        <option value={7}>Last 7 days</option>
-        <option value={30}>Last 30 days</option>
-        <option value={90}>Last 90 days</option>
+      <select class="input period-select" aria-label="Reporting period" bind:value={days} onchange={() => loadUsage()}>
+        {#each USAGE_PERIODS as period (period.days)}
+          <option value={period.days}>{period.label}</option>
+        {/each}
       </select>
     </div>
   </div>
 
   {#if loading}
     <div class="loading"><span class="spinner"></span> Loading usage data...</div>
-  {:else if usage}
+  {:else if loadError}
+    <div class="empty-state">
+      Could not load usage data.
+      <button class="btn btn-sm" onclick={() => loadUsage()}>Retry</button>
+    </div>
+  {:else if usage && usage.totalRequests > 0}
+    <UnpricedNotice count={usage.unpricedRequests} canPrice onpriced={() => loadUsage(true)} />
+
     <!-- Summary cards -->
     <div class="stat-grid">
       <div class="card stat-card stat-cost">
@@ -191,6 +171,9 @@
         <div>
           <div class="stat-label">Total Cost</div>
           <div class="stat-value stat-value-cost">{formatCost(usage.totalCost || 0)}</div>
+          {#if usage.unpricedRequests > 0}
+            <div class="stat-sub">excludes {usage.unpricedRequests.toLocaleString()} unpriced</div>
+          {/if}
         </div>
       </div>
       <div class="card stat-card">
@@ -215,6 +198,9 @@
         <div>
           <div class="stat-label">Input Tokens</div>
           <div class="stat-value">{formatTokens(usage.totalInput || 0)}</div>
+          {#if usage.totalCacheRead > 0}
+            <div class="stat-sub">{formatTokens(usage.totalCacheRead)} read from cache</div>
+          {/if}
         </div>
       </div>
       <div class="card stat-card">
@@ -231,6 +217,8 @@
         </div>
       </div>
     </div>
+
+    <UsageByPurpose rows={usage.byOperation} totalCost={usage.totalCost} />
 
     <!-- By user -->
     {#if sortedUsers.length > 0}
@@ -257,7 +245,10 @@
                     <td>{row.requests.toLocaleString()}</td>
                     <td>{formatTokens(row.input)}</td>
                     <td>{formatTokens(row.output)}</td>
-                    <td class="cost-cell">{formatCost(row.cost)}</td>
+                    <td class="cost-cell">
+                      {formatCost(row.cost)}
+                      {#if row.unpriced > 0}<div class="unpriced-note">+{row.unpriced.toLocaleString()} unpriced</div>{/if}
+                    </td>
                     <td class="channels-cell">
                       {#if row.byChannel && row.byChannel.length > 0}
                         <div class="channel-chips">
@@ -311,6 +302,7 @@
                   <th>Model</th>
                   <th class="sortable" onclick={() => toggleModelSort('requests')}>Requests{modelSortIndicator('requests')}</th>
                   <th>Input Tokens</th>
+                  <th>From Cache</th>
                   <th>Output Tokens</th>
                   <th class="sortable" onclick={() => toggleModelSort('cost')}>Cost{modelSortIndicator('cost')}</th>
                 </tr>
@@ -321,8 +313,16 @@
                     <td class="model-cell">{row.model}</td>
                     <td>{row.requests.toLocaleString()}</td>
                     <td>{formatTokens(row.input)}</td>
+                    <td>{formatTokens(row.cacheRead)}</td>
                     <td>{formatTokens(row.output)}</td>
-                    <td class="cost-cell">{formatCost(row.cost)}</td>
+                    <td class="cost-cell">
+                      {#if row.unpriced === row.requests}
+                        <span class="no-price">No price</span>
+                      {:else}
+                        {formatCost(row.cost)}
+                        {#if row.unpriced > 0}<div class="unpriced-note">+{row.unpriced.toLocaleString()} unpriced</div>{/if}
+                      {/if}
+                    </td>
                   </tr>
                 {/each}
               </tbody>
@@ -371,6 +371,14 @@
   }
   .stat-value { font-size: 22px; font-weight: 700; }
   .stat-value-cost { color: var(--cost); }
+  .stat-sub { font-size: 12px; color: var(--text-muted); margin-top: 2px; }
+  .period-select { width: 160px; min-height: 44px; }
+  .unpriced-note { font-size: 11px; font-weight: 400; color: var(--yellow); }
+  .no-price {
+    font-size: 11px; font-weight: 600; padding: 2px 7px; border-radius: 4px;
+    background: var(--yellow-subtle); color: var(--yellow);
+  }
+  .data-table td, .data-table th { font-variant-numeric: tabular-nums; }
 
   .section { margin-bottom: 32px; }
   .section-title { font-size: 16px; font-weight: 600; margin-bottom: 16px; }

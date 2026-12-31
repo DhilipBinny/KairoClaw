@@ -900,7 +900,7 @@ async function main(): Promise<void> {
 
   await server.register(registerConfigRoutes, { auditService, onConfigChange });
   await server.register(registerSandboxRoutes, { getContainerManager: () => sandboxManager });
-  await server.register(registerUsageRoutes);
+  await server.register(registerUsageRoutes, { auditService });
   await server.register(registerUserRoutes);
   await server.register(registerLogRoutes);
   await server.register(registerProgressRoutes, { progressBus });

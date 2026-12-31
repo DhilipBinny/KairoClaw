@@ -1,4 +1,4 @@
-import type { GatewayConfig, ModelCapabilities, CostEstimate, TokenUsage } from '@agw/types';
+import type { GatewayConfig, ModelCapabilities, CostEstimate, TokenRates, TokenUsage } from '@agw/types';
 import { completeCacheRates, inheritCacheRates, lookupModelPricing, validTokenRates } from './pricing.js';
 
 // ══════════════════════════════════════════════
@@ -177,6 +177,17 @@ function normalizeTokenUsage(usage: TokenUsage | undefined): Required<TokenUsage
 }
 
 /**
+ * Every per-token rate for a model, with cache rates filled in, or null when
+ * the model has no usable price. An invalid (negative or non-numeric) rate
+ * makes the price unknown, never a credit.
+ */
+function resolveTokenRates(modelId: string, config?: GatewayConfig): Required<TokenRates> | null {
+  const rates = getModelCapabilities(modelId, config).costPer1M;
+  if (!rates || !validTokenRates(rates)) return null;
+  return completeCacheRates(stripProviderPrefix(modelId), rates);
+}
+
+/**
  * Estimate the cost of one call's token usage. `usage.inputTokens` is the total
  * input; cached reads and writes inside it are priced at their own rates.
  * Returns null when the model has no known price (never a fabricated cost).
@@ -186,10 +197,8 @@ function estimateUsageCost(
   usage: TokenUsage,
   config?: GatewayConfig,
 ): CostEstimate | null {
-  const rates = getModelCapabilities(modelId, config).costPer1M;
-  // An invalid (negative or non-numeric) rate makes the price unknown, never a credit.
-  if (!rates || !validTokenRates(rates)) return null;
-  const full = completeCacheRates(stripProviderPrefix(modelId), rates);
+  const full = resolveTokenRates(modelId, config);
+  if (!full) return null;
   const t = normalizeTokenUsage(usage);
   const uncached = t.inputTokens - t.cacheReadTokens - t.cacheWriteTokens;
   const inputCost = (uncached * full.input + t.cacheReadTokens * full.cacheRead + t.cacheWriteTokens * full.cacheWrite) / 1_000_000;
@@ -216,6 +225,7 @@ export {
   estimateCost,
   estimateUsageCost,
   normalizeTokenUsage,
+  resolveTokenRates,
   stripProviderPrefix,
   parseAnthropicModels,
   parseOllamaModel,

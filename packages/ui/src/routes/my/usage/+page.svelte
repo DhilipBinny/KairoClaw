@@ -1,36 +1,28 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import { getMyUsage } from '$lib/api';
+  import UnpricedNotice from '$lib/components/usage/UnpricedNotice.svelte';
+  import UsageByPurpose from '$lib/components/usage/UsageByPurpose.svelte';
+  import {
+    DEFAULT_USAGE_DAYS, USAGE_PERIODS, formatCost, formatTokens, type UsageSummary,
+  } from '$lib/components/usage/usage';
 
-  interface MyUsage {
-    totalInput: number;
-    totalOutput: number;
-    totalCost: number;
-    totalRequests: number;
-    byModel: Array<{ model: string; input: number; output: number; cost: number; requests: number }>;
-    byDay: Array<{ date: string; cost: number; requests: number }>;
-  }
-
-  let usage: MyUsage | null = $state(null);
+  let usage = $state<UsageSummary | null>(null);
   let loading = $state(true);
-  let days = $state(30);
+  let loadError = $state(false);
+  let days = $state(DEFAULT_USAGE_DAYS);
 
   async function loadUsage() {
     loading = true;
+    loadError = false;
     try {
-      usage = await getMyUsage(days) as unknown as MyUsage;
-    } catch { /* ignore */ }
-    finally { loading = false; }
-  }
-
-  function formatTokens(tokens: number): string {
-    if (tokens >= 1_000_000) return `${(tokens / 1_000_000).toFixed(1)}M`;
-    if (tokens >= 1_000) return `${(tokens / 1_000).toFixed(1)}K`;
-    return tokens.toString();
-  }
-
-  function formatCost(cost: number): string {
-    return `$${cost.toFixed(4)}`;
+      usage = await getMyUsage(days) as unknown as UsageSummary;
+    } catch {
+      usage = null;
+      loadError = true;
+    } finally {
+      loading = false;
+    }
   }
 
   onMount(loadUsage);
@@ -43,28 +35,37 @@
     <h1 class="page-title">My Usage</h1>
     <p class="subtitle">Track your token usage and costs.</p>
   </div>
-  <select class="input" style="width: 140px;" bind:value={days} onchange={loadUsage}>
-    <option value={7}>Last 7 days</option>
-    <option value={30}>Last 30 days</option>
-    <option value={90}>Last 90 days</option>
+  <select class="input period-select" aria-label="Reporting period" bind:value={days} onchange={loadUsage}>
+    {#each USAGE_PERIODS as period (period.days)}
+      <option value={period.days}>{period.label}</option>
+    {/each}
   </select>
 </div>
 
 {#if loading}
   <div class="loading"><span class="spinner"></span> Loading usage data...</div>
-{:else if usage}
+{:else if loadError}
+  <div class="empty">
+    Could not load usage data.
+    <button class="btn btn-sm" onclick={loadUsage}>Retry</button>
+  </div>
+{:else if usage && usage.totalRequests > 0}
+  <UnpricedNotice count={usage.unpricedRequests} />
+
   <div class="stats-grid">
     <div class="stat-card">
-      <div class="stat-value">${usage.totalCost.toFixed(4)}</div>
+      <div class="stat-value">{formatCost(usage.totalCost)}</div>
       <div class="stat-label">Estimated Cost</div>
     </div>
     <div class="stat-card">
-      <div class="stat-value">{(usage.totalRequests || 0).toLocaleString()}</div>
+      <div class="stat-value">{usage.totalRequests.toLocaleString()}</div>
       <div class="stat-label">Requests</div>
     </div>
     <div class="stat-card">
       <div class="stat-value">{formatTokens(usage.totalInput)}</div>
-      <div class="stat-label">Input Tokens</div>
+      <div class="stat-label">
+        Input Tokens{#if usage.totalCacheRead > 0}&nbsp;· {formatTokens(usage.totalCacheRead)} from cache{/if}
+      </div>
     </div>
     <div class="stat-card">
       <div class="stat-value">{formatTokens(usage.totalOutput)}</div>
@@ -72,19 +73,22 @@
     </div>
   </div>
 
-  {#if usage.byModel && usage.byModel.length > 0}
+  <UsageByPurpose rows={usage.byOperation} totalCost={usage.totalCost} />
+
+  {#if usage.byModel.length > 0}
     <h2 class="section-title">By Model</h2>
     <div class="model-table">
       <div class="model-header">
-        <span>Model</span><span>Requests</span><span>Input</span><span>Output</span><span>Cost</span>
+        <span>Model</span><span class="num">Requests</span><span class="num">Input</span>
+        <span class="num">Output</span><span class="num">Cost</span>
       </div>
-      {#each usage.byModel as row}
+      {#each usage.byModel as row (row.model)}
         <div class="model-row">
           <span class="model-name">{row.model}</span>
-          <span>{row.requests.toLocaleString()}</span>
-          <span>{formatTokens(row.input)}</span>
-          <span>{formatTokens(row.output)}</span>
-          <span>{formatCost(row.cost)}</span>
+          <span class="num">{row.requests.toLocaleString()}</span>
+          <span class="num">{formatTokens(row.input)}</span>
+          <span class="num">{formatTokens(row.output)}</span>
+          <span class="num">{row.unpriced === row.requests ? 'No price' : formatCost(row.cost)}</span>
         </div>
       {/each}
     </div>
@@ -104,9 +108,10 @@
   }
   .page-title { font-size: 24px; font-weight: 700; margin-bottom: 4px; }
   .subtitle { color: var(--text-muted); font-size: 13px; }
+  .period-select { width: 160px; min-height: 44px; }
   .stats-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 12px; margin-bottom: 24px; }
   .stat-card { background: var(--bg-surface); border: 1px solid var(--border-subtle); border-radius: var(--radius); padding: 16px; }
-  .stat-value { font-size: 24px; font-weight: 700; }
+  .stat-value { font-size: 24px; font-weight: 700; font-variant-numeric: tabular-nums; }
   .stat-label { font-size: 11px; color: var(--text-muted); margin-top: 2px; }
   .section-title { font-size: 16px; font-weight: 600; margin-bottom: 12px; }
   .model-table { background: var(--bg-surface); border: 1px solid var(--border-subtle); border-radius: var(--radius); overflow: hidden; }
@@ -115,11 +120,12 @@
   .model-row { border-bottom: 1px solid var(--border-subtle); }
   .model-row:last-child { border-bottom: none; }
   .model-name { font-family: var(--font-mono, monospace); font-size: 12px; }
+  .num { text-align: right; font-variant-numeric: tabular-nums; }
 
   @media (max-width: 768px) {
     .usage-header { flex-direction: column; gap: 12px; }
     .stats-grid { grid-template-columns: repeat(2, 1fr); }
-    .model-table { overflow-x: auto; }
+    .model-table { overflow-x: auto; scrollbar-width: none; }
     .model-header, .model-row { min-width: 500px; }
   }
 </style>
