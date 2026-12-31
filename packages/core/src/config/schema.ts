@@ -484,7 +484,7 @@ export const configDefaults: GatewayConfig = {
   },
   providers: {
     anthropic: {
-      apiKey: '${ANTHROPIC_API_KEY}',
+      apiKey: '',
       baseUrl: '',
       defaultModel: 'claude-sonnet-4-6',
     },
@@ -494,12 +494,12 @@ export const configDefaults: GatewayConfig = {
       defaultModel: 'claude-sonnet-4-6',
     },
     openai: {
-      apiKey: '${OPENAI_API_KEY}',
+      apiKey: '',
       baseUrl: '',
       defaultModel: 'gpt-4o',
     },
     ollama: {
-      baseUrl: '${OLLAMA_BASE_URL}',
+      baseUrl: '',
       defaultModel: 'llama3.3',
     },
     compatible: [],
@@ -512,7 +512,7 @@ export const configDefaults: GatewayConfig = {
   channels: {
     telegram: {
       enabled: false,
-      botToken: '${TELEGRAM_BOT_TOKEN}',
+      botToken: '',
       allowFrom: [],
       groupsEnabled: true,
       groupRequireMention: true,
@@ -539,7 +539,7 @@ export const configDefaults: GatewayConfig = {
   },
   tools: {
     exec: { enabled: true, timeout: 30 },
-    webSearch: { enabled: false, apiKey: '${BRAVE_API_KEY}' },
+    webSearch: { enabled: false, apiKey: '' },
     webFetch: { enabled: true, maxChars: 50000 },
     email: {
       enabled: false,

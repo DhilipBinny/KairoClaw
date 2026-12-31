@@ -168,10 +168,13 @@ export class MCPBridge {
     pinnedHash?: string | null,
   ): Promise<MCPClient> {
     try {
-      // Resolve env through secrets store (secrets file > process.env)
+      // Resolve env and header templates from this server's saved secrets only
       const resolvedEnv = this._secretsStore
         ? this._secretsStore.resolveEnv(id, serverConfig.env || {})
         : serverConfig.env;
+      const resolvedHeaders = this._secretsStore && serverConfig.headers
+        ? this._secretsStore.resolveHeaders(id, serverConfig.headers)
+        : serverConfig.headers;
 
       // Warn if resolved env vars contain gateway secrets
       if (resolvedEnv) {
@@ -196,7 +199,7 @@ export class MCPBridge {
         }
       }
 
-      const resolved: MCPServerConfig = { ...serverConfig, args: rawArgs, env: resolvedEnv };
+      const resolved: MCPServerConfig = { ...serverConfig, args: rawArgs, env: resolvedEnv, headers: resolvedHeaders };
       const client = new MCPClient(id, resolved, this.log);
       await client.connect();
 

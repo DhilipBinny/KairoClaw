@@ -155,17 +155,17 @@ if [ ! -f "$CONFIG_FILE" ]; then
   },
   "providers": {
     "anthropic": {
-      "apiKey": "\${ANTHROPIC_API_KEY}",
-      "authToken": "\${ANTHROPIC_AUTH_TOKEN}",
+      "apiKey": "",
+      "authToken": "",
       "baseUrl": "",
       "defaultModel": "claude-sonnet-4-6"
     },
     "openai": {
-      "apiKey": "\${OPENAI_API_KEY}",
+      "apiKey": "",
       "defaultModel": "gpt-4o"
     },
     "ollama": {
-      "baseUrl": "\${OLLAMA_BASE_URL}",
+      "baseUrl": "",
       "defaultModel": "llama3.3"
     }
   },
@@ -176,7 +176,7 @@ if [ ! -f "$CONFIG_FILE" ]; then
   "channels": {
     "telegram": {
       "enabled": false,
-      "botToken": "\${TELEGRAM_BOT_TOKEN}",
+      "botToken": "",
       "allowFrom": [],
       "groupsEnabled": false,
       "groupRequireMention": true,

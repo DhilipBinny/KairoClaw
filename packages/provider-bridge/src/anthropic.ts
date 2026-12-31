@@ -25,8 +25,7 @@ export class AnthropicProvider implements ProviderInterface {
       clientOpts.apiKey = apiKey;
       this.authType = 'api-key';
     } else {
-      const envKey = process.env.ANTHROPIC_API_KEY;
-      this.authType = envKey ? 'api-key' : 'unknown';
+      this.authType = 'unknown';
     }
 
     if (baseUrl) {

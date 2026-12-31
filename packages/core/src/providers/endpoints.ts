@@ -28,12 +28,6 @@ const OFFICIAL_HOSTS: Readonly<Record<KeyedProviderId, string>> = {
   anthropic: 'api.anthropic.com',
 };
 
-/** Environment variables the provider SDKs read when no address is passed. */
-const BASE_URL_ENV: Readonly<Record<KeyedProviderId, string>> = {
-  openai: 'OPENAI_BASE_URL',
-  anthropic: 'ANTHROPIC_BASE_URL',
-};
-
 /** Host names (not IPs) where an unencrypted http:// address is acceptable. */
 const LOCAL_HOSTNAMES = new Set(['localhost', 'host.docker.internal']);
 const LOCAL_HOSTNAME_SUFFIX = '.local';
@@ -70,17 +64,11 @@ export function usable(value: string | undefined): string {
 
 /**
  * Saved address for a provider, or '' when none is set (official API).
- * Order matches the chat registry: OpenAI reads secrets, then config, then the
- * SDK's environment default; Anthropic reads secrets, then the environment,
- * then config.
+ * Order matches the chat registry: secrets, then config. Environment
+ * variables are never read; startup removes the ones the SDKs would use.
  */
 export function savedBaseUrl(id: KeyedProviderId, config: GatewayConfig, secrets?: SecretsReader): string {
-  const fromSecrets = usable(secrets?.get(`providers.${id}`, 'baseUrl'));
-  const fromEnv = usable(process.env[BASE_URL_ENV[id]]);
-  const fromConfig = usable(config.providers?.[id]?.baseUrl);
-  return id === 'openai'
-    ? fromSecrets || fromConfig || fromEnv
-    : fromSecrets || fromEnv || fromConfig;
+  return usable(secrets?.get(`providers.${id}`, 'baseUrl')) || usable(config.providers?.[id]?.baseUrl);
 }
 
 /** Value to store for an address chosen on the admin page: '' (official) is stored as the official address. */

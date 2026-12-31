@@ -22,6 +22,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { FILE_ENV_SUFFIX, MASTER_KEY_ENV, readBootstrapFile } from '../config/bootstrap-env.js';
 
 // ── Types ────────────────────────────────────────────────────
 
@@ -52,21 +53,42 @@ function toU8(buf: Buffer): Uint8Array { return new Uint8Array(buf.buffer, buf.b
 
 // ── Master Key Resolution ────────────────────────────────────
 
+/** The key itself, or null (logged) when it has the wrong length. */
+function checkedMasterKey(key: Buffer, source: string): Buffer | null {
+  if (key.length !== KEY_LENGTH) {
+    console.error(`[secrets] ${source} must be ${KEY_LENGTH} bytes (base64-encoded). Got ${key.length} bytes.`);
+    return null;
+  }
+  return key;
+}
+
+/** A mounted key file holds either the raw key (a copied master.key) or its base64 text. */
+function masterKeyFromFile(content: Buffer): Buffer {
+  return content.length === KEY_LENGTH ? content : Buffer.from(content.toString('utf8').trim(), 'base64');
+}
+
 /**
  * Resolve the master encryption key (KEK).
- * Priority: AGW_MASTER_KEY env var → master.key file → auto-generate.
+ * Priority: AGW_MASTER_KEY_FILE → AGW_MASTER_KEY env var → master.key file → auto-generate.
  * Returns null if encryption should be skipped (no key available and auto-gen disabled).
  */
 export function resolveMasterKey(stateDir: string): Buffer | null {
-  // 1. Environment variable (base64-encoded)
-  const envKey = process.env.AGW_MASTER_KEY;
-  if (envKey) {
-    const buf = Buffer.from(envKey, 'base64');
-    if (buf.length !== KEY_LENGTH) {
-      console.error(`[secrets] AGW_MASTER_KEY must be ${KEY_LENGTH} bytes (base64-encoded). Got ${buf.length} bytes.`);
-      return null;
+  // 1. Mounted secret file (Docker / Swarm secrets)
+  // A mounted key of the wrong length is a deployment error: refuse to start
+  // rather than run with secrets the store can neither read nor encrypt.
+  const fromFile = readBootstrapFile(MASTER_KEY_ENV);
+  if (fromFile !== undefined) {
+    const key = masterKeyFromFile(fromFile);
+    if (key.length !== KEY_LENGTH) {
+      throw new Error(`${MASTER_KEY_ENV}${FILE_ENV_SUFFIX} must hold a ${KEY_LENGTH}-byte key (raw or base64). Got ${key.length} bytes.`);
     }
-    return buf;
+    return key;
+  }
+
+  // 1b. Environment variable (base64-encoded)
+  const envKey = process.env[MASTER_KEY_ENV];
+  if (envKey) {
+    return checkedMasterKey(Buffer.from(envKey, 'base64'), MASTER_KEY_ENV);
   }
 
   // 2. Keyfile
@@ -85,16 +107,17 @@ export function resolveMasterKey(stateDir: string): Buffer | null {
   fs.mkdirSync(stateDir, { recursive: true });
   fs.writeFileSync(keyFilePath, toU8(newKey), { mode: 0o600 });
 
-  console.log('\n' + '='.repeat(60));
-  console.log('  ENCRYPTION KEY GENERATED');
-  console.log(`  Location: ${keyFilePath}`);
-  console.log('');
-  console.log('  BACK UP THIS FILE! Without it, encrypted secrets');
-  console.log('  cannot be recovered.');
-  console.log('');
-  console.log('  For cloud deploys, set AGW_MASTER_KEY env var:');
-  console.log('  cat master.key | base64');
-  console.log('='.repeat(60) + '\n');
+  console.info('\n' + '='.repeat(60));
+  console.info('  ENCRYPTION KEY GENERATED');
+  console.info(`  Location: ${keyFilePath}`);
+  console.info('');
+  console.info('  BACK UP THIS FILE! Without it, encrypted secrets');
+  console.info('  cannot be recovered.');
+  console.info('');
+  console.info('  For cloud deploys, mount it and set AGW_MASTER_KEY_FILE,');
+  console.info('  or set AGW_MASTER_KEY to the output of:');
+  console.info('  cat master.key | base64');
+  console.info('='.repeat(60) + '\n');
 
   return newKey;
 }
