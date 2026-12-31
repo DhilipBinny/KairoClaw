@@ -61,7 +61,7 @@ describe('GeminiImageProvider.generate request', () => {
   it('asks for an image at the aspect ratio and resolution of the requested size and quality', async () => {
     const fetchFn = mockFetch(okImage());
     await provider().generate(baseRequest({ size: '1536x1024', quality: 'high' }));
-    expect(sentBody(fetchFn).generationConfig).toEqual({ responseModalities: ['IMAGE'], imageConfig: { aspectRatio: '3:2', imageSize: '4K' } });
+    expect(sentBody(fetchFn).generationConfig).toEqual({ responseModalities: ['IMAGE'], imageConfig: { aspectRatio: '3:2', imageSize: '2K' } });
   });
 
   it('sends input images inline before the prompt', async () => {
@@ -244,8 +244,8 @@ describe('Gemini image model rules', () => {
 
   it('maps quality to resolution within the model\'s sizes', () => {
     const nb3 = geminiImageSpec(NB3);
-    expect([geminiImageSize(nb3, 'low'), geminiImageSize(nb3, 'medium'), geminiImageSize(geminiImageSpec(LITE), 'high'), geminiImageSize(geminiImageSpec('gemini-2.5-flash-image'), 'high')])
-      .toEqual(['1K', '2K', '1K', undefined]);
+    expect([geminiImageSize(nb3, 'low'), geminiImageSize(nb3, 'medium'), geminiImageSize(nb3, 'high'), geminiImageSize(geminiImageSpec(LITE), 'high'), geminiImageSize(geminiImageSpec('gemini-2.5-flash-image'), 'high')])
+      .toEqual(['1K', '1K', '2K', '1K', undefined]);
   });
 
   it('offers no format choice, no masks, and transparency only where supported', () => {
