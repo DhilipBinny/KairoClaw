@@ -111,6 +111,14 @@ const whatsappMarked = new Marked({ async: false, breaks: true, renderer: makeRe
 const TG_ALLOWED_TAGS = new Set(['b', 'i', 'u', 's', 'code', 'pre', 'a', 'blockquote', 'tg-spoiler']);
 const UNSUPPORTED_TAG_RE = /<\/?([a-z][a-z0-9]*)\b[^>]*>/gi;
 
+/**
+ * A thinking bubble for Telegram: an italic label over the model's reasoning,
+ * which models write in Markdown (bold step titles and the like).
+ */
+export function thinkingToTelegramHtml(label: string, thinking: string): string {
+  return `<i>${escHtml(label)}</i>\n\n${markdownToTelegramHtml(thinking)}`;
+}
+
 export function markdownToTelegramHtml(text: string): string {
   if (!text) return text;
   try {

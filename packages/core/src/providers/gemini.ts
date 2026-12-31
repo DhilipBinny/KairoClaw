@@ -5,17 +5,12 @@
  */
 import type { GatewayConfig } from '@agw/types';
 import {
-  GEMINI_API_BASE_URL, GEMINI_API_KEY_HEADER, GEMINI_SECRETS_NAMESPACE, GeminiApiError,
-  geminiError, getModelCapabilities, isValidGeminiKeyFormat, parseGeminiModels,
+  GEMINI_SECRETS_NAMESPACE, GeminiApiError, fetchGeminiModelList, getModelCapabilities, isValidGeminiKeyFormat, parseGeminiModels,
+  type GeminiModelInfo,
 } from '@agw/provider-bridge';
 import type { SecretsReader } from './endpoints.js';
 import { usable } from './endpoints.js';
-import { GEMINI_LIST_MAX_PAGES, GEMINI_LIST_PAGE_SIZE, GEMINI_REQUEST_TIMEOUT_MS } from '../constants.js';
-
-interface GeminiListResponse {
-  models?: Array<Record<string, unknown>>;
-  nextPageToken?: string;
-}
+import { GEMINI_REQUEST_TIMEOUT_MS } from '../constants.js';
 
 /** The saved Gemini key, or '' when none is set. */
 export function savedGeminiKey(secrets?: SecretsReader): string {
@@ -34,26 +29,11 @@ export function geminiErrorText(e: unknown): string {
 }
 
 /** Every model the key can see. Throws a GeminiApiError (401 for a bad key) on failure. */
-export async function listGeminiModels(apiKey: string): Promise<Array<Record<string, unknown>>> {
+export async function listGeminiModels(apiKey: string): Promise<GeminiModelInfo[]> {
   if (!isValidGeminiKeyFormat(apiKey)) {
     throw new GeminiApiError(HTTP_BAD_REQUEST, 'That does not look like an API key: it has spaces or other characters a key cannot contain');
   }
-  const models: Array<Record<string, unknown>> = [];
-  let pageToken = '';
-  for (let page = 0; page < GEMINI_LIST_MAX_PAGES; page++) {
-    const query = new URLSearchParams({ pageSize: String(GEMINI_LIST_PAGE_SIZE), ...(pageToken ? { pageToken } : {}) });
-    const resp = await fetch(`${GEMINI_API_BASE_URL}/models?${query}`, {
-      headers: { [GEMINI_API_KEY_HEADER]: apiKey },
-      redirect: 'error',
-      signal: AbortSignal.timeout(GEMINI_REQUEST_TIMEOUT_MS),
-    });
-    if (!resp.ok) throw await geminiError(resp);
-    const data = await resp.json() as GeminiListResponse;
-    models.push(...(data.models ?? []));
-    if (!data.nextPageToken) break;
-    pageToken = data.nextPageToken;
-  }
-  return models;
+  return fetchGeminiModelList(apiKey, { timeoutMs: GEMINI_REQUEST_TIMEOUT_MS });
 }
 
 /** Chat models for the Providers page model list, sorted by id. */

@@ -13,6 +13,10 @@ import { PENDING_SEEN_CAP, PENDING_PENDING_CAP } from '../constants.js';
 
 /** Telegram sendPhoto limit — images above this are sent as documents. */
 const PHOTO_SIZE_LIMIT = 10 * 1024 * 1024;
+/** Characters of reasoning shown in a thinking bubble (Telegram messages cap at 4096). */
+const THINKING_DISPLAY_CHARS = 3000;
+const THINKING_LIVE_LABEL = 'Thinking...';
+const THINKING_DONE_LABEL = 'Thinking:';
 import { extractMedia } from '../media/detector.js';
 import type { MediaItem } from '../media/detector.js';
 import type { Context } from 'grammy';
@@ -23,7 +27,7 @@ import type { SecretsStore } from '../secrets/store.js';
 import type { Channel, AgentRunner } from './types.js';
 import { AgentQueue } from '../queue/index.js';
 import { splitMessage, appendModelIndicator, shouldShowModelIndicator } from './utils.js';
-import { markdownToTelegramHtml, escHtml } from './markdown.js';
+import { markdownToTelegramHtml, thinkingToTelegramHtml } from './markdown.js';
 import { createModuleLogger, withTraceIdAsync } from '../observability/logger.js';
 import { sanitizeInput, detectPromptInjection, prefixInjectionWarning } from '@agw/security';
 
@@ -488,7 +492,7 @@ class TelegramChannel implements Channel {
         thinkingInterval = setInterval(async () => {
           if (!thinkingDirty || !thinkingText) return;
           thinkingDirty = false;
-          const display = `<i>Thinking...</i>\n\n${escHtml(thinkingText.slice(-3000))}`;
+          const display = thinkingToTelegramHtml(THINKING_LIVE_LABEL, thinkingText.slice(-THINKING_DISPLAY_CHARS));
           try {
             if (!thinkingMsgId) {
               const sent = await ctx.reply(display, {
@@ -526,7 +530,7 @@ class TelegramChannel implements Channel {
       }
       if (showThinking && thinkingText && thinkingMsgId) {
         // Final edit with complete thinking
-        const finalThinking = `<i>Thinking:</i>\n\n${escHtml(thinkingText.slice(-3000))}`;
+        const finalThinking = thinkingToTelegramHtml(THINKING_DONE_LABEL, thinkingText.slice(-THINKING_DISPLAY_CHARS));
         try {
           await ctx.api.editMessageText(ctx.chat!.id, thinkingMsgId, finalThinking, {
             parse_mode: 'HTML',
@@ -535,7 +539,7 @@ class TelegramChannel implements Channel {
       } else if (showThinking && thinkingText && !thinkingMsgId) {
         // Thinking finished before first interval tick — send it now
         try {
-          await sendWithRetry(ctx, `<i>Thinking:</i>\n\n${escHtml(thinkingText.slice(0, 3000))}`, {
+          await sendWithRetry(ctx, thinkingToTelegramHtml(THINKING_DONE_LABEL, thinkingText.slice(0, THINKING_DISPLAY_CHARS)), {
             parse_mode: 'HTML',
             reply_parameters:
               chatType === 'group' && ctx.message

@@ -7,6 +7,7 @@
 
   const QUALITY_OPTIONS: ImageQualityLevel[] = ['low', 'medium', 'high'];
   const OFF = '';
+  const GEMINI_PREFIX = 'gemini/';
 
   let status: ImageGenerationStatus | null = $state(null);
   let loadError = $state('');
@@ -26,6 +27,7 @@
 
   const keyedProviders = $derived(status?.providers.filter(p => p.hasKey) ?? []);
   const customBaseUrl = $derived(keyedProviders.some(p => p.customBaseUrl && model.startsWith(`${p.id}/`)));
+  const geminiModel = $derived(model.startsWith(GEMINI_PREFIX));
 
   function applyStatus(s: ImageGenerationStatus) {
     status = s;
@@ -161,7 +163,7 @@
     </div>
   {:else if status && keyedProviders.length === 0 && !status.model}
     <div class="ig-msg">
-      <span class="ig-hint ig-inline">Save an OpenAI API key in the provider list below to enable image generation. The same key can serve chat and images.</span>
+      <span class="ig-hint ig-inline">Save an OpenAI or Gemini API key in the provider list below to enable image generation. The same key serves chat and images.</span>
       <button class="btn btn-sm" onclick={load}>Refresh</button>
     </div>
   {:else if status}
@@ -206,6 +208,9 @@
         <span class="ig-hint ig-warn ig-inline">{modelsError}</span>
         <button class="btn btn-sm" onclick={load}>Retry</button>
       </div>
+    {/if}
+    {#if geminiModel}
+      <p class="ig-hint">Gemini sets resolution by quality: low and medium 1K, high 2K (or the largest the model offers). It returns PNG or JPEG as it chooses, and masks are not supported.</p>
     {/if}
     {#if customBaseUrl}
       <p class="ig-hint ig-warn">This provider uses a custom Base URL. Test only checks that the model is listed, not that the endpoint can generate images.</p>

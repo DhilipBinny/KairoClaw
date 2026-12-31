@@ -11,9 +11,9 @@ import path from 'node:path';
 import type { ToolRegistration } from '@agw/tool-platform';
 import { getWorkspace } from '@agw/tools-common';
 import {
-  estimateImageCostUsd, recordedImageCostUsd, ImageProviderError, IMAGE_EXTENSION, IMAGE_MAX_PROMPT_CHARS, IMAGE_REQUEST_TIMEOUT_MS,
-  type GeneratedImage, type ImageBackground, type ImageUsage, type ImageFormat, type ImageInput, type ImageQuality, type ImageSize,
-  type ImageProvider, type ImageResult,
+  ImageProviderError, IMAGE_EXTENSION, IMAGE_MAX_PROMPT_CHARS, IMAGE_REQUEST_TIMEOUT_MS, IMAGE_SIZES,
+  type GeneratedImage, type ImageBackground, type ImageCapabilities, type ImageUsage, type ImageFormat, type ImageInput,
+  type ImageQuality, type ImageSize, type ImageResult,
 } from '@agw/provider-bridge';
 import type { GatewayConfig, ImageGenerationToolConfig, ToolExecutionContext } from '@agw/types';
 import {
@@ -32,7 +32,6 @@ import { createModuleLogger } from '../../observability/logger.js';
 const log = createModuleLogger('image-gen');
 
 const QUALITIES: readonly ImageQuality[] = ['low', 'medium', 'high'];
-const SIZES: readonly ImageSize[] = ['auto', '1024x1024', '1536x1024', '1024x1536'];
 const FORMATS: readonly ImageFormat[] = ['png', 'jpeg', 'webp'];
 const BACKGROUNDS: readonly ImageBackground[] = ['auto', 'opaque', 'transparent'];
 const OUTPUT_FILE_PREFIX = 'image-';
@@ -66,7 +65,8 @@ interface ParsedArgs {
   maskPath?: string;
   size: ImageSize;
   quality: ImageQuality;
-  format: ImageFormat;
+  /** Only set when a supported format was asked for; otherwise the provider's default. */
+  format?: ImageFormat;
   background: ImageBackground;
 }
 
@@ -95,9 +95,9 @@ export function parseArgs(args: Record<string, unknown>, limits: ImageGeneration
     prompt,
     imagePaths: rawImages as string[],
     maskPath: args.mask as string | undefined,
-    size: pick(args.size, SIZES, 'auto'),
+    size: pick(args.size, IMAGE_SIZES, 'auto'),
     quality: capQuality(requested, limits.maxQuality),
-    format: pick(args.format, FORMATS, 'png'),
+    format: (FORMATS as readonly unknown[]).includes(args.format) ? args.format as ImageFormat : undefined,
     background: pick(args.background, BACKGROUNDS, 'auto'),
   };
 }
@@ -138,6 +138,8 @@ async function loadInputs(parsed: ParsedArgs, workspace: string, ctx: Ctx): Prom
 
 function failureMessage(e: ImageProviderError): string {
   if (e.code === 'auth' || e.code === 'not_configured') return MSG_SETUP;
+  // A safety block is final whatever it cost; retrying the same request will not help.
+  if (e.code === 'content_blocked') return e.message;
   return e.maybeBilled ? MSG_MAYBE_BILLED : e.message;
 }
 
@@ -166,13 +168,12 @@ async function accountUserId(ctx: Ctx, db: DatabaseAdapter, tenantId: string): P
   return row?.id;
 }
 
-/** Options the chosen provider cannot honour, refused before any money is reserved. */
-function unsupportedOption(parsed: ParsedArgs, provider: ImageProvider): string | null {
-  const caps = provider.capabilities;
-  if (parsed.maskPath && !caps.supportsMask) return 'The image provider does not support masks';
-  if (parsed.background === 'transparent' && !caps.supportsTransparentBackground) return 'The image provider does not support transparent backgrounds';
-  if (!caps.formats.includes(parsed.format)) return `The image provider cannot produce ${parsed.format}`;
-  if (parsed.imagePaths.length > caps.maxInputImages) return `The image provider accepts at most ${caps.maxInputImages} images`;
+/** Options the chosen model cannot honour, refused before any money is reserved. */
+function unsupportedOption(parsed: ParsedArgs, caps: ImageCapabilities): string | null {
+  if (parsed.maskPath && !caps.supportsMask) return 'The image model does not support masks';
+  if (parsed.background === 'transparent' && !caps.supportsTransparentBackground) return 'The image model does not support transparent backgrounds';
+  if (parsed.format && caps.formats.length > 0 && !caps.formats.includes(parsed.format)) return `The image model cannot produce ${parsed.format}`;
+  if (parsed.imagePaths.length > caps.maxInputImages) return `The image model accepts at most ${caps.maxInputImages} images`;
   return null;
 }
 
@@ -194,12 +195,15 @@ async function admit(args: Record<string, unknown>, ctx: Ctx): Promise<{ error: 
   // Without an account row the daily limit cannot be tracked; only admins (e.g. system cron jobs) may proceed.
   if (!accountId && ctx.user?.role !== 'admin') return { error: MSG_NO_ACCOUNT };
   const limits = imageGenerationLimits(ctx.config);
-  const parsed = parseArgs(args, limits);
-  if ('error' in parsed) return parsed;
-  const unsupported = unsupportedOption(parsed, resolved.provider);
+  const requested = parseArgs(args, limits);
+  if ('error' in requested) return requested;
+  const caps = resolved.provider.capabilitiesFor(resolved.ref.model);
+  const unsupported = unsupportedOption(requested, caps);
   if (unsupported) return { error: unsupported };
+  // A model that picks its own format ignores the request; the result reports the real type.
+  const parsed: ParsedArgs = caps.formats.length > 0 ? requested : { ...requested, format: undefined };
 
-  const estimateUsd = estimateImageCostUsd({
+  const estimateUsd = resolved.provider.estimateCostUsd({
     model: resolved.ref.model,
     quality: parsed.quality,
     inputImageCount: parsed.imagePaths.length + (parsed.maskPath ? 1 : 0),
@@ -293,7 +297,7 @@ async function generateAndSettle(
   } catch (e) {
     return handleFailure(e, state);
   }
-  const costUsd = recordedImageCostUsd(reservation.estimateUsd, result.usage);
+  const costUsd = resolved.provider.recordedCostUsd(resolved.ref.model, reservation.estimateUsd, result.usage);
   await settle(state, result.model, result.usage, costUsd);
   return deliver(result, parsed, state, { costUsd, ms: Date.now() - started });
 }
@@ -316,6 +320,7 @@ async function deliver(
     model: result.model,
     quality: parsed.quality,
     size: parsed.size,
+    mimeType: image.mimeType,
     note: 'The image is attached to your reply automatically. To edit it further, pass this path in images.',
     _media: [{ type: 'image' as const, filePath: saved.filePath, fileName: saved.fileName, mimeType: image.mimeType }],
   };
@@ -343,9 +348,9 @@ export const imageGenerateTools: ToolRegistration[] = [
             type: 'string',
             description: 'Optional workspace path of a PNG mask the same size as images[0]; transparent pixels mark the area to change',
           },
-          size: { type: 'string', enum: [...SIZES], description: 'auto, 1024x1024 (square), 1536x1024 (landscape) or 1024x1536 (portrait). Default auto' },
-          quality: { type: 'string', enum: [...QUALITIES], description: 'low for drafts, high for final images. Defaults to the admin setting' },
-          format: { type: 'string', enum: [...FORMATS], description: 'Output format. Default png' },
+          size: { type: 'string', enum: [...IMAGE_SIZES], description: 'auto, 1024x1024 (square), 1536x1024 (landscape) or 1024x1536 (portrait). Default auto' },
+          quality: { type: 'string', enum: [...QUALITIES], description: 'Leave unset to use the admin default. Set it only when the user asks for a quick draft (low) or higher detail (high)' },
+          format: { type: 'string', enum: [...FORMATS], description: 'Output format, where the image model offers a choice (some always return PNG or JPEG). Default png' },
           background: { type: 'string', enum: [...BACKGROUNDS], description: 'transparent needs png or webp. Default auto' },
         },
         required: ['prompt'],
