@@ -950,8 +950,6 @@ async function main(): Promise<void> {
       let promptWithContext = job.prompt;
 
       if (needsVariety) {
-        toolRegistry.register(createRecordThemeTool(stateDir, job.id));
-
         const exclusionList = loadCronOutputHistory(stateDir, job.id);
         const themeInstruction = '\n\nAfter generating your content, call the record_theme tool with a short description (under 10 words) of the theme you chose.';
         promptWithContext = exclusionList
@@ -968,12 +966,7 @@ async function main(): Promise<void> {
         senderName: 'Cron',
       };
 
-      let result;
-      try {
-        result = await createRunner(inbound);
-      } finally {
-        if (needsVariety) toolRegistry.unregister('record_theme');
-      }
+      const result = await createRunner(inbound);
 
       // Save this run's output for future context injection
       if (result.text) {
@@ -1029,6 +1022,9 @@ async function main(): Promise<void> {
       }
     },
   });
+  // Registered once: each call resolves its own job from the run's session,
+  // so variety jobs that run at the same time cannot remove or redirect it.
+  toolRegistry.register(createRecordThemeTool(stateDir, (jobId) => scheduler.get(jobId)));
   await scheduler.start();
   sharedServices.cronScheduler = scheduler;
 
