@@ -12,7 +12,9 @@ import { modelRolesUsing } from '../providers/model-roles.js';
 import { capabilityLocation, displayCapabilities } from '../providers/compatible-models.js';
 import { createModuleLogger } from '../observability/logger.js';
 import { getConfig, atomicWriteJson, configFilePath } from './utils.js';
-import { getModelCapabilities, inheritCacheRates, isOpenAIImageModelId, validTokenRates } from '@agw/provider-bridge';
+import { GEMINI_SECRETS_NAMESPACE, getModelCapabilities, inheritCacheRates, isOpenAIImageModelId, validTokenRates } from '@agw/provider-bridge';
+import { geminiChatModels, geminiDoctorCheck, geminiErrorText, listGeminiModels, savedGeminiKey } from '../providers/gemini.js';
+import { withProviderLock } from '../providers/provider-lock.js';
 import type { ProviderRegistry } from '../providers/registry.js';
 import type { SecretsStore } from '../secrets/store.js';
 import { resolveMasterKey, readEncryptedStore, decryptStore, encryptStore, writeEncryptedStore } from '../secrets/crypto.js';
@@ -52,8 +54,26 @@ async function listingNeedsKey(url: string, headersWithoutKey: Record<string, st
 
 const log = createModuleLogger('system');
 
+const GEMINI_NO_ADDRESS = 'Gemini always uses Google\'s API; there is no address to set';
+
+/**
+ * Why a Gemini key update cannot be saved, or null. The key is checked against
+ * Google before saving, so a mistyped key is never stored.
+ */
+async function geminiKeyProblem(body: { apiKey?: string; baseUrl?: string; authToken?: string }): Promise<string | null> {
+  if (body.baseUrl !== undefined || body.authToken !== undefined) return GEMINI_NO_ADDRESS;
+  const key = body.apiKey?.trim();
+  if (!key) return 'Enter the Gemini API key';
+  try {
+    await listGeminiModels(key);
+    return null;
+  } catch (e) {
+    return geminiErrorText(e);
+  }
+}
+
 /** Providers whose saved key and/or address can be removed from the Providers page. */
-const REMOVABLE_PROVIDERS = ['openai', 'anthropic', 'ollama'] as const;
+const REMOVABLE_PROVIDERS = ['openai', 'anthropic', 'ollama', 'gemini'] as const;
 type RemovableProvider = typeof REMOVABLE_PROVIDERS[number];
 
 function isRemovableProvider(id: string): id is RemovableProvider {
@@ -77,6 +97,7 @@ function newOpenAICustomAddress(baseUrl: string | undefined, config: GatewayConf
  * Returns false when the file could not be updated.
  */
 function removeProviderCredentialsFromFile(config: GatewayConfig, id: RemovableProvider): boolean {
+  if (id === 'gemini') return true; // its key is only in the secrets store
   const configPath = configFilePath(config);
   if (!configPath) return true;
   try {
@@ -197,6 +218,8 @@ export const registerSystemRoutes: FastifyPluginAsync<{ providerRegistry?: Provi
     } else {
       checks.push({ name: 'OpenAI API', status: 'skip', message: 'No API key or base URL configured' });
     }
+
+    checks.push(await geminiDoctorCheck(secretsStore));
 
     // 3. Check Ollama connectivity
     try {
@@ -521,6 +544,15 @@ export const registerSystemRoutes: FastifyPluginAsync<{ providerRegistry?: Provi
           }
         }
         return { ...result, authType: kMethod };
+      } else if (provider === 'gemini') {
+        if (baseUrl !== undefined) return reply.code(400).send({ error: GEMINI_NO_ADDRESS });
+        const key = reqApiKey?.trim() || (useExisting ? savedGeminiKey(secretsStore) : '');
+        if (!key) return reply.code(400).send({ error: 'No API key provided' });
+        try {
+          return { success: true, keyVerified: true, authType: 'api-key', models: await geminiChatModels(key, config) };
+        } catch (e) {
+          return { success: false, error: geminiErrorText(e) };
+        }
       } else {
         return reply.code(400).send({ error: `Unknown provider: ${provider}` });
       }
@@ -551,6 +583,7 @@ export const registerSystemRoutes: FastifyPluginAsync<{ providerRegistry?: Provi
       anthropic: keyedProviderStatus('anthropic', config),
       openai: keyedProviderStatus('openai', config),
       ollama: ollamaStatus(config),
+      gemini: { hasApiKey: savedGeminiKey(secretsStore) !== '', configured: savedGeminiKey(secretsStore) !== '' },
       kairoPremium: {
         available: premiumAvailable,
         hasAuthToken: hasVal(secretsStore?.get('kairo.providers.anthropic', 'authToken')),
@@ -568,7 +601,7 @@ export const registerSystemRoutes: FastifyPluginAsync<{ providerRegistry?: Provi
     const { id } = request.params as { id: string };
     const body = request.body as { apiKey?: string; authToken?: string; baseUrl?: string };
 
-    const knownProviders = ['anthropic', 'openai', 'ollama', 'kairo-premium'];
+    const knownProviders = ['anthropic', 'openai', 'ollama', 'kairo-premium', 'gemini'];
     if (!knownProviders.includes(id)) {
       return reply.code(400).send({ error: `Unknown provider: ${id}` });
     }
@@ -583,7 +616,7 @@ export const registerSystemRoutes: FastifyPluginAsync<{ providerRegistry?: Provi
     }
 
     // Clearing goes through DELETE, which checks that no model still needs the provider.
-    const clearsKey = (id === 'openai' || id === 'anthropic') && typeof body.apiKey === 'string' && body.apiKey.trim() === '';
+    const clearsKey = (id === 'openai' || id === 'anthropic' || id === 'gemini') && typeof body.apiKey === 'string' && body.apiKey.trim() === '';
     const clearsOllama = id === 'ollama' && typeof body.baseUrl === 'string' && body.baseUrl.trim() === '';
     if (clearsKey || clearsOllama) {
       return reply.code(400).send({ error: `Use Remove ${clearsOllama ? 'address' : 'key'} to clear saved credentials` });
@@ -594,6 +627,15 @@ export const registerSystemRoutes: FastifyPluginAsync<{ providerRegistry?: Provi
     }
     if (id === 'openai' || id === 'anthropic') {
       const problem = credentialChangeError(id, body, savedBaseUrl(id, config, secretsStore));
+      if (problem) return reply.code(400).send({ error: problem });
+    }
+
+    if (id === 'gemini') {
+      const problem = await withProviderLock(async () => {
+        const found = await geminiKeyProblem(body);
+        if (!found) secretsStore.set(GEMINI_SECRETS_NAMESPACE, 'apiKey', body.apiKey!.trim());
+        return found;
+      });
       if (problem) return reply.code(400).send({ error: problem });
     }
 
@@ -617,6 +659,8 @@ export const registerSystemRoutes: FastifyPluginAsync<{ providerRegistry?: Provi
         secretsStore.set(namespace, 'baseUrl', body.baseUrl || '');
         changed = true;
       }
+    } else if (id === 'gemini') {
+      changed = true; // saved above, after the key was checked
     } else if (id === 'kairo-premium') {
       const kairoPremiumBody = body as { authToken?: string; licenseKey?: string };
       if (kairoPremiumBody.authToken !== undefined) {
@@ -692,9 +736,20 @@ export const registerSystemRoutes: FastifyPluginAsync<{ providerRegistry?: Provi
     if (!removeProviderCredentialsFromFile(config, id)) {
       return reply.code(500).send({ error: 'The configuration file could not be updated; nothing was removed.' });
     }
-    const runtime = config.providers?.[id] as { apiKey?: string; baseUrl?: string } | undefined;
+    // Gemini has no key or address in config, only the secrets-store key.
+    const runtime = id === 'gemini' ? undefined : config.providers?.[id] as { apiKey?: string; baseUrl?: string } | undefined;
     if (id === 'ollama') {
       secretsStore.set('providers.ollama', 'baseUrl', '');
+    } else if (id === 'gemini') {
+      // Checked again under the lock: a role may have switched to Gemini while this waited.
+      const usedBy = await withProviderLock(async () => {
+        const current = modelRolesUsing(id, config);
+        if (current.length === 0) secretsStore.set(GEMINI_SECRETS_NAMESPACE, 'apiKey', '');
+        return current;
+      });
+      if (usedBy.length > 0) {
+        return reply.code(409).send({ error: `Choose another ${usedBy.join(' and ')} model first; it uses this provider.` });
+      }
     } else {
       secretsStore.setAll(`providers.${id}`, { apiKey: '', baseUrl: '' });
       if (runtime) runtime.apiKey = '';

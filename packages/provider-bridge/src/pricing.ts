@@ -19,8 +19,9 @@ import type { TokenRates } from '@agw/types';
  *
  * MAINTENANCE: update the table and bump PRICING_AS_OF.
  * Sources: https://www.anthropic.com/pricing  ·  https://openai.com/api/pricing
+ *          ·  https://ai.google.dev/gemini-api/docs/pricing
  */
-export const PRICING_AS_OF = '2026-12-30';
+export const PRICING_AS_OF = '2026-12-31';
 
 export type TokenRate = TokenRates;
 
@@ -67,6 +68,16 @@ export const MODEL_PRICING: Record<string, TokenRate> = {
   'gpt-4-turbo': { input: 10, output: 30 },
   'o3-mini': { input: 1.1, output: 4.4 },
   'o1-mini': { input: 1.1, output: 4.4 },
+  // ── Google Gemini (Standard paid tier; output includes thinking tokens) ──
+  // Models with prompt-size tiers (e.g. gemini-3.1-pro-preview) are left out:
+  // one rate would understate long prompts. Gemini reports no cache writes.
+  'gemini-4-carbon': { input: 4, output: 20, cacheRead: 0.2 },
+  'gemini-4-neon': { input: 3, output: 15, cacheRead: 0.15 },
+  'gemini-4-hydrogen': { input: 1.5, output: 7.5, cacheRead: 0.075 },
+  'gemini-helium': { input: 1.5, output: 7.5, cacheRead: 0.075 },
+  'gemini-3.8-flash': { input: 1.5, output: 7.5, cacheRead: 0.15 },  // rate from 2027-01-01
+  'gemini-3.5-flash-lite': { input: 0.3, output: 2.5, cacheRead: 0.03 },
+  'gemini-3.1-flash-lite': { input: 0.25, output: 1.5, cacheRead: 0.025 },  // text/image/video input
 };
 
 /** True when every rate present is a finite, non-negative number. */
