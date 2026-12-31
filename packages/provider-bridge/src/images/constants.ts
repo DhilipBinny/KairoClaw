@@ -124,8 +124,12 @@ export const GEMINI_UNKNOWN_IMAGE_MODEL: GeminiImageModelSpec = {
   supportsTransparentBackground: false, maxInputImages: GEMINI_MAX_REFERENCE_IMAGES, rates: { input: 2, imageOutput: 120, textOutput: 12 },
 };
 
-/** Resolution asked for at each quality; lowered to the largest the model supports. */
-export const GEMINI_QUALITY_IMAGE_SIZE: Readonly<Record<ImageQuality, GeminiImageSize>> = { low: '1K', medium: '2K', high: '4K' };
+/**
+ * Resolution asked for at each quality; lowered to the largest the model
+ * supports. 4K is never requested: those files run past 10 MB, which chat
+ * apps refuse to show as photos, and 2K already exceeds the largest OpenAI size.
+ */
+export const GEMINI_QUALITY_IMAGE_SIZE: Readonly<Record<ImageQuality, GeminiImageSize>> = { low: '1K', medium: '1K', high: '2K' };
 
 /** Aspect ratio for each tool size; `auto` sends none, so the model follows the reference images. */
 export const GEMINI_SIZE_ASPECT_RATIO: Readonly<Partial<Record<ImageSize, string>>> = {

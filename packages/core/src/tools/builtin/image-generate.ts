@@ -349,7 +349,7 @@ export const imageGenerateTools: ToolRegistration[] = [
             description: 'Optional workspace path of a PNG mask the same size as images[0]; transparent pixels mark the area to change',
           },
           size: { type: 'string', enum: [...IMAGE_SIZES], description: 'auto, 1024x1024 (square), 1536x1024 (landscape) or 1024x1536 (portrait). Default auto' },
-          quality: { type: 'string', enum: [...QUALITIES], description: 'low for drafts, high for final images. Defaults to the admin setting' },
+          quality: { type: 'string', enum: [...QUALITIES], description: 'Leave unset to use the admin default. Set it only when the user asks for a quick draft (low) or higher detail (high)' },
           format: { type: 'string', enum: [...FORMATS], description: 'Output format, where the image model offers a choice (some always return PNG or JPEG). Default png' },
           background: { type: 'string', enum: [...BACKGROUNDS], description: 'transparent needs png or webp. Default auto' },
         },
