@@ -156,6 +156,9 @@ export const USAGE_DAYS_MAX = 366;
 export const SESSION_LIST_DEFAULT = 50;
 export const SESSION_LIST_MAX = 200;
 
+/** Random bytes in an uploaded file name so two uploads never collide. */
+export const UPLOAD_NAME_RANDOM_BYTES = 6;
+
 /** How long a session's last routed tier is remembered for short continuations ("yes", "go ahead"). */
 export const ROUTING_TIER_MEMORY_TTL_MS = 30 * 60_000;
 /** Upper bound on sessions whose last routed tier is remembered (oldest dropped first). */

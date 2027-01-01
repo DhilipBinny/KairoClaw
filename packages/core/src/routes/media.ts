@@ -2,11 +2,14 @@
  * Media routes — serve generated media files.
  */
 
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { FastifyPluginAsync } from 'fastify';
 import type { MediaStore } from '../media/store.js';
 import { requireRole } from '../auth/middleware.js';
+import { resolveMediaDir, scopeMediaRelDir } from '../agent/media-refs.js';
+import { UPLOAD_NAME_RANDOM_BYTES } from '../constants.js';
 
 const MIME_TYPES: Record<string, string> = {
   png: 'image/png',
@@ -119,14 +122,25 @@ export const registerMediaRoutes: FastifyPluginAsync<{ mediaStore: MediaStore }>
     if (!request.user?.id) {
       return reply.code(401).send({ error: 'Authentication required for uploads' });
     }
-    const mediaDir = path.join(workspace, 'scopes', request.user.id, 'media');
-    fs.mkdirSync(mediaDir, { recursive: true });
+    let mediaDir: string;
+    let mediaRelDir: string;
+    try {
+      // Created level by level without following symlinks (see resolveMediaDir).
+      mediaRelDir = scopeMediaRelDir(request.user.id);
+      mediaDir = await resolveMediaDir(workspace, mediaRelDir);
+    } catch {
+      return reply.code(500).send({ error: 'Upload folder is unavailable' });
+    }
     const safeExt = ext.replace(/[^a-z0-9]/gi, '').slice(0, 10) || 'bin';
-    const savedName = `${Date.now()}-${originalName.replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 60)}.${safeExt}`;
+    const unique = crypto.randomBytes(UPLOAD_NAME_RANDOM_BYTES).toString('hex');
+    const savedName = `${Date.now()}-${unique}-${originalName.replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 60)}.${safeExt}`;
     const filePath = path.join(mediaDir, savedName);
-    fs.writeFileSync(filePath, new Uint8Array(buffer));
+    // 'wx': fail rather than follow or overwrite anything already at this name.
+    await fs.promises.writeFile(filePath, new Uint8Array(buffer), { flag: 'wx' });
 
-    const relativePath = path.relative(workspace, filePath);
+    // Built from the logical folder, not path.relative(): the media folder is resolved
+    // through the workspace's real path, which differs when the workspace is a symlink.
+    const relativePath = path.posix.join(...mediaRelDir.split(path.sep), savedName);
     return {
       success: true,
       filename: savedName,
