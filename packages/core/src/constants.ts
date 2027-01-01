@@ -155,3 +155,8 @@ export const USAGE_DAYS_MAX = 366;
 /** Session list page size: default and upper bound for the `limit` query value. */
 export const SESSION_LIST_DEFAULT = 50;
 export const SESSION_LIST_MAX = 200;
+
+/** How long a session's last routed tier is remembered for short continuations ("yes", "go ahead"). */
+export const ROUTING_TIER_MEMORY_TTL_MS = 30 * 60_000;
+/** Upper bound on sessions whose last routed tier is remembered (oldest dropped first). */
+export const ROUTING_TIER_MEMORY_MAX = 1_000;
