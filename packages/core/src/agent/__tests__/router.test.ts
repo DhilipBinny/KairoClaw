@@ -84,6 +84,12 @@ describe('classifyByRules', () => {
       const result = classifyByRules('what is this?', inbound, routing);
       expect(result).toEqual({ tier: 'standard', reason: 'has images' });
     });
+
+    it('an image in the quoted message → standard', () => {
+      const inbound = { ...makeInbound('what is this?'), replyContext: { senderName: 'Sam', fromAssistant: false, images: [{ data: 'abc', mimeType: 'image/png' }] } };
+      const result = classifyByRules('what is this?', inbound, routing);
+      expect(result).toEqual({ tier: 'standard', reason: 'has images' });
+    });
   });
 
   describe('admin patterns', () => {

@@ -105,6 +105,13 @@ export const IMAGE_GEN_MAX_INPUT_IMAGES = 10;
 /** Headroom over the provider request timeout, so the tool timeout never fires while a paid call is still running. */
 export const IMAGE_GEN_TOOL_TIMEOUT_MARGIN_MS = 30_000;
 
+/** Longest quoted-message text passed to the agent when a user replies to a message. */
+export const REPLY_QUOTE_MAX_CHARS = 1_000;
+/** Longest quoted-message sender name passed to the agent. */
+export const REPLY_SENDER_MAX_CHARS = 64;
+/** Largest image fetched from a quoted message. */
+export const REPLY_IMAGE_MAX_BYTES = 10_000_000;
+
 /** Built-in provider ids; an OpenAI-compatible endpoint may not use one as its id. */
 export const RESERVED_PROVIDER_IDS: readonly string[] = ['anthropic', 'openai', 'ollama', 'kairo-premium', 'gemini', 'compatible'];
 /** OpenAI-compatible endpoint id: lowercase slug, used as the model-reference prefix. */

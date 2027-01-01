@@ -40,6 +40,7 @@ import { checkAndCompact, compactSession } from './compaction.js';
 import { handleSlashCommand } from './slash-commands.js';
 import { IMAGE_GEN_TOOL_NAME, MAX_TOOL_RESULT_CHARS, MAX_TOTAL_TOOL_RESULTS, TOOL_LOOP_THRESHOLD } from '../constants.js';
 import { SubAgentRegistry } from './subagent-registry.js';
+import { renderReplyContext, restoreReplyBlock, withQuotedImages } from './reply-context.js';
 import { SUBAGENT_PENDING_MARKER } from '../tools/builtin/subagent.js';
 import { getModelCapabilities } from '@agw/provider-bridge';
 import { createModuleLogger, getTraceId } from '../observability/logger.js';
@@ -218,6 +219,12 @@ interface RunState {
   sessionRepo: InstanceType<typeof SessionRepository> | null;
   messageRepo: InstanceType<typeof MessageRepository> | null;
   toolCallRepo: InstanceType<typeof ToolCallRepository> | null;
+}
+
+/** The user message as stored: what the user sent, with the model's vision notice when their images could not be shown. */
+function storedUserText(inbound: InboundMessage, supportsVision: boolean): string {
+  const content = buildUserContent(inbound.text, inbound.images, supportsVision);
+  return typeof content === 'string' ? content : inbound.text;
 }
 
 // ─── Stage: Model routing ────────────────────────────────────
@@ -825,12 +832,12 @@ export async function runAgent(
   const savedImages = await saveImagesToDisk(inbound, config, context.user?.id || 'anonymous');
   const savedImagePaths = savedImages.fileNames;
   const imagesNote = attachedImagesNote(savedImages, context);
-  const userText = inbound.text + imagesNote;
-  const userContent = buildUserContent(userText, inbound.images, caps.supportsVision, sniffBase64Mime);
+  const replyBlock = renderReplyContext(inbound.replyContext);
+  const userText = replyBlock + inbound.text + imagesNote;
+  const userContent = buildUserContent(userText, withQuotedImages(inbound), caps.supportsVision, sniffBase64Mime);
   const messages = normalizeMessages(history, userContent);
-  // The saved-path note is for the model only; the stored message is what the user sees in their history.
-  const shownContent = typeof userContent === 'string' ? userContent : inbound.text;
-  const persistText = imagesNote ? shownContent.replace(imagesNote, '') : shownContent;
+  // The quote and saved-path note are for the model only; the stored message is what the user sent.
+  const persistText = storedUserText(inbound, caps.supportsVision);
   const userMsgResult = messageRepo ? await messageRepo.create({
     sessionId: session.id, tenantId, role: 'user', content: persistText,
     metadata: JSON.stringify({
@@ -946,6 +953,10 @@ export async function runAgent(
             await compactSession(session.id, tenantId, model, db, config, (a) => context.callLLM({ ...a, signal: context.signal }), context.scopeKey);
             const freshRows = await s.messageRepo.listBySession(session.id);
             s.messages.splice(0, s.messages.length, ...freshRows.map(rowToMessage));
+            // Stored history leaves out the quote, but this turn still needs it to make sense.
+            // Images were stripped in Stage 1, so the restored quote does not mention one.
+            const replyText = s.inbound.replyContext && { ...s.inbound.replyContext, images: undefined };
+            restoreReplyBlock(s.messages, renderReplyContext(replyText), storedUserText(s.inbound, s.caps.supportsVision));
             s.totalContentSize = s.messages.reduce((sum, m) => sum + contentLen(m.content), 0);
             // Compaction rewrote the table (delete-all + re-insert with new ids),
             // so this turn's rows no longer exist as a contiguous suffix and the
