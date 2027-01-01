@@ -5,7 +5,9 @@ export {
   needsCompaction,
   compactSession,
   checkAndCompact,
+  assessCompaction,
   setCompactionLogger,
+  COMPACTION_NOOP_REASONS,
 } from './compaction.js';
 export type {
   MessageRow,
@@ -13,11 +15,20 @@ export type {
   MessageStore,
   CompactionCheck,
   CompactionResult,
+  CompactionOptions,
   CallLLMFn,
+  CompactionMemoryStore,
+  CompactionAssessment,
 } from './compaction.js';
+export { resetCoverageState } from './compaction-memory.js';
+export { forgetIneffective } from './compaction-retention.js';
+export {
+  classifyHistoryRow, hasContextSummary, CONTEXT_SUMMARY_PREFIX, FILE_RESTORATION_TYPE,
+  type ClassifiableRow, type HistoryRowClass,
+} from './history-rows.js';
 
 // ── System Prompt ────────────────────────────────────────
-export { buildSystemPrompt, setPromptLogger } from './prompt.js';
+export { buildSystemPrompt, setPromptLogger, PREVIOUS_SESSION_TAG } from './prompt.js';
 
 // ── Router ───────────────────────────────────────────────
 export {

@@ -60,7 +60,8 @@ import type { AgentRunner } from './channels/types.js';
 import { checkOutboundAllowed } from './security/outbound.js';
 import { migrateOutboundAllowlist } from './security/migrate-outbound.js';
 import { createModuleLogger, toAgwLogger, withTraceIdAsync } from './observability/logger.js';
-import { isSessionExpired } from './agent/session-lifecycle.js';
+import { isGroupChatId, isSessionExpired } from './agent/session-lifecycle.js';
+import { sessionCreationMetadata, sessionRollover, type SessionRollover } from './agent/session-handoff.js';
 import { checkBudget } from './agent/budget.js';
 import { createRecordingCaller, type RecordingDependencies } from './usage/recording.js';
 import { UsageRepository } from './db/repositories/usage.js';
@@ -495,7 +496,7 @@ async function main(): Promise<void> {
     }
     // Group sessions must never be owned by a single user — multiple people share them.
     // resolvedUser is still used for per-request permission checking (AgentContext.user).
-    const isGroupChat = chatIdStr.startsWith('telegram:-') || chatIdStr.includes('@g.us');
+    const isGroupChat = isGroupChatId(chatIdStr);
     const validUserId = isGroupChat ? undefined : resolvedUser?.id;
     // Spend is billed to the real account behind the message, including the
     // sender in a group chat, so personal limits cannot be bypassed in groups.
@@ -511,20 +512,24 @@ async function main(): Promise<void> {
     // Cron/internal channels always get a fresh session (#269).
     // Interactive channels check resetHour and idleMinutes (#268).
     const isCronChannel = inbound.channel === 'cron' || inbound.channel === 'internal';
-    let expiredSessionId: string | null = null;
-    let expiredSessionTurns = 0;
-    let expiredSessionUserId: string | undefined;
+    let rollover: SessionRollover | null = null;
     if (sessionRow && (isCronChannel || isSessionExpired(sessionRow, config.session, config.agent?.timezone))) {
       const reason = isCronChannel ? 'cron-fresh' : 'expired';
       _agentLog.info(
         { oldSessionId: sessionRow.id, reason, channel: inbound.channel },
         'Previous session expired — starting fresh',
       );
-      expiredSessionId = sessionRow.id;
-      expiredSessionTurns = sessionRow.turns;
-      expiredSessionUserId = sessionRow.user_id ?? undefined;
+      // Extraction uses the expired session's own scope, never the incoming sender's (#347).
+      rollover = sessionRollover(sessionRow, { tenantId, channel: inbound.channel, chatId: chatIdStr });
       sessionRow = undefined;
     }
+
+    // Derive scope key for memory isolation:
+    // - Group chats → group scope (shared group memory)
+    // - Individual chats → user scope (personal memory by UUID)
+    const scopeKey = isGroupChat
+      ? deriveGroupScopeKey(inbound.channel, chatIdStr)
+      : deriveScopeKey(inbound.channel, inbound.userId, resolvedUser?.id);
 
     if (!sessionRow) {
       const sessionId = crypto.randomUUID();
@@ -534,6 +539,8 @@ async function main(): Promise<void> {
         userId: validUserId,
         channel: inbound.channel,
         chatId: chatIdStr,
+        // Records its scope, and after automatic expiry which session it continues (#347).
+        metadata: sessionCreationMetadata(rollover?.expiredSessionId ?? null, inbound.channel, scopeKey),
       });
       // Audit: session.create
       try {
@@ -547,12 +554,6 @@ async function main(): Promise<void> {
       } catch { /* audit should not break session creation */ }
     }
 
-    // Derive scope key for memory isolation:
-    // - Group chats → group scope (shared group memory)
-    // - Individual chats → user scope (personal memory by UUID)
-    const scopeKey = isGroupChat
-      ? deriveGroupScopeKey(inbound.channel, chatIdStr)
-      : deriveScopeKey(inbound.channel, inbound.userId, resolvedUser?.id);
     if (scopeKey) {
       try {
         ensureScopeDir(config.agent.workspace, scopeKey, {
@@ -645,8 +646,8 @@ async function main(): Promise<void> {
     if (tenantCapSet || billingUserId) {
       const budgetResult = await checkAccountBudget(billingUserId);
       if (!budgetResult.allowed) {
-        if (expiredSessionId) {
-          _agentLog.info({ sessionId: expiredSessionId }, 'Session-end memory extraction skipped: spending limit reached');
+        if (rollover) {
+          _agentLog.info({ sessionId: rollover.expiredSessionId }, 'Session-end memory extraction skipped: spending limit reached');
         }
         return { text: budgetResult.reason ?? 'The spending limit has been reached.', error: true };
       }
@@ -659,20 +660,23 @@ async function main(): Promise<void> {
     // Runs after the budget check so an exhausted limit stops it too, and
     // bills the expired session's owner (group sessions have none), whose own
     // limits apply when they are not the current sender.
-    const extractionOwnerAllowed = !expiredSessionUserId || expiredSessionUserId === billingUserId
-      || (await checkAccountBudget(expiredSessionUserId)).allowed;
-    if (expiredSessionId && !extractionOwnerAllowed) {
-      _agentLog.info({ sessionId: expiredSessionId }, 'Session-end memory extraction skipped: spending limit reached');
+    const extractionOwnerAllowed = !rollover?.userId || rollover.userId === billingUserId
+      || (await checkAccountBudget(rollover.userId)).allowed;
+    if (rollover && !extractionOwnerAllowed) {
+      _agentLog.info({ sessionId: rollover.expiredSessionId }, 'Session-end memory extraction skipped: spending limit reached');
     }
-    if (expiredSessionId && expiredSessionTurns > 0 && scopeKey && extractionOwnerAllowed) {
+    if (rollover && rollover.turns > 0 && !rollover.extractionScope) {
+      _agentLog.info({ sessionId: rollover.expiredSessionId }, 'Session-end memory extraction skipped: owner of the expired session is unknown');
+    }
+    if (rollover && rollover.turns > 0 && rollover.extractionScope && extractionOwnerAllowed) {
       triggerSessionEndExtraction({
-        sessionId: expiredSessionId,
+        sessionId: rollover.expiredSessionId,
         channel: inbound.channel,
-        scopeKey,
+        scopeKey: rollover.extractionScope,
         db,
         config,
         callLLM: createRecordingCaller(usageRecording, {
-          tenantId, billingUserId: expiredSessionUserId, sessionId: expiredSessionId, defaultPurpose: 'memory',
+          tenantId, billingUserId: rollover.userId, sessionId: rollover.expiredSessionId, defaultPurpose: 'memory',
         }),
       });
     }

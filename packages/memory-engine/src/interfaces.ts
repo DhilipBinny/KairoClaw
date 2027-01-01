@@ -11,6 +11,7 @@ export interface MessageRow {
   content: string;
   tool_calls: string | null;
   tool_call_id: string | null;
+  thinking_blocks?: string | null;
   metadata: string | null;
   created_at: string;
 }
@@ -28,9 +29,11 @@ export interface MessageLister {
  * Subset of SessionRepository needed by session-memory state persistence.
  */
 export interface SessionUpdater {
-  getById(id: string): Promise<SessionRow | undefined>;
-  /** Replace metadata without counting as session activity (no `updated_at` change). */
-  updateMetadata(id: string, metadata: string): Promise<void>;
+  /**
+   * Read-modify-write the session's metadata JSON under a per-session lock,
+   * without counting as session activity (no `updated_at` change).
+   */
+  mutateMetadata(id: string, mutate: (meta: Record<string, unknown>) => void): Promise<unknown>;
 }
 
 export interface SessionRow {

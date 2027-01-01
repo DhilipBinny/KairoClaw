@@ -22,6 +22,9 @@ import type {
   ToolCall,
   MediaAttachment,
   ResponseFormat,
+  ModelCapabilities,
+  StructuredSystemPrompt,
+  ThinkingConfig,
 } from '@agw/types';
 import type { DatabaseAdapter } from '../db/index.js';
 import type { SessionRow } from '../db/repositories/session.js';
@@ -31,18 +34,21 @@ import { ToolCallRepository } from '../db/repositories/tool-call.js';
 import {
   buildSystemPrompt,
   buildUserContent,
+  hasContextSummary,
   normalizeMessages,
   renderToolResultForLLM,
   sanitizeMessagesForLog,
   rowToMessage,
 } from '@agw/agent-core';
-import { checkAndCompact, compactSession } from './compaction.js';
+import { checkAndCompact, compactSession, type CompactionResult } from './compaction.js';
 import { handleSlashCommand } from './slash-commands.js';
-import { IMAGE_GEN_TOOL_NAME, MAX_TOOL_RESULT_CHARS, MAX_TOTAL_TOOL_RESULTS, TOOL_LOOP_THRESHOLD } from '../constants.js';
+import { IMAGE_GEN_TOOL_NAME, MAX_TOOL_RESULT_CHARS, MAX_TOTAL_TOOL_RESULTS, TOOL_LOOP_THRESHOLD, SESSION_RESET_INCOMPLETE_TEXT } from '../constants.js';
 import { SubAgentRegistry } from './subagent-registry.js';
 import { addHistoryMediaNotes, generatedMediaRef, mediaNote, saveUploadedImages, type MediaRef, type MediaScope } from './media-refs.js';
-import { renderReplyContext, restoreReplyBlock, withQuotedImages } from './reply-context.js';
+import { renderReplyContext, restoreReplyBlock, withoutQuotedImageNote, withQuotedImages } from './reply-context.js';
 import { imagesToReplay, REPLAY_NOTE, withoutReplayNote } from './image-replay.js';
+import { buildSessionHandoff, clearPendingHandoff, pendingHandoffFrom, revokePendingHandoff } from './session-handoff.js';
+import { estimateFixedOverhead, estimateTurnOverhead, turnImageCount } from './request-budget.js';
 import { SUBAGENT_PENDING_MARKER } from '../tools/builtin/subagent.js';
 import { getModelCapabilities } from '@agw/provider-bridge';
 import { createModuleLogger, getTraceId } from '../observability/logger.js';
@@ -87,16 +93,16 @@ import {
   type SessionMemoryState,
   createInitialState,
   loadSessionMemoryState,
-  saveSessionMemoryState,
   shouldExtractSessionMemory,
-  extractSessionMemory,
+  isSessionExtractionActive,
+  withSessionExtraction,
+  extractAndSaveSessionMemory,
+  sessionNotesSuperseded,
 } from './session-memory.js';
 import { routeModel, stripModelOverride, type RoutingTier } from './router.js';
 import { routingTierMemory, routingMemoryKey } from './routing-memory.js';
 import { classifyError, logClassifiedError } from '@agw/provider-bridge';
 
-/** Sessions currently running memory extraction — prevents concurrent extraction races. */
-const _activeExtractions = new Set<string>();
 
 // Re-export from @agw/agent-core for backward compatibility
 export { sanitizeMessagesForLog, renderToolResultForLLM } from '@agw/agent-core';
@@ -217,8 +223,14 @@ interface RunState {
    * Drives stream suppression + the output-safety block. */
   injectionDetected: boolean;
   hasContextSummary: boolean;
+  /** The saved state restarted coverage from zero, so the notes on disk must not be injected. */
+  notesSuperseded: boolean;
+  /** Handoff from the chat's expired previous session, shown in every prompt of this run. */
+  handoff: string | null;
   userContent: string | MessageContentPart[];
-  thinkingConfig?: { enabled: true; mode: string; budgetTokens?: number };
+  thinkingConfig?: ThinkingConfig & { enabled: true };
+  /** Why pre-turn compaction made no change, when it was needed but refused (kept for recovery logs). */
+  preTurnCompactionReason?: string;
   sdkToolExecutor?: (name: string, args: Record<string, unknown>) => Promise<string>;
   reqLog: typeof log;
   sessionRepo: InstanceType<typeof SessionRepository> | null;
@@ -671,49 +683,200 @@ function triggerMemoryExtraction(s: RunState, context: AgentContext): void {
   if (isGroupScope && userRole !== 'admin' && userRole !== 'power_user') return;
 
   const check = shouldExtractSessionMemory(s.totalInputTokens, s.sessionMemoryState, context.config);
-  if (!check.shouldExtract) {
-    if (s.sessionMemoryState.extractionCount === 0 && s.sessionRepo) {
-      saveSessionMemoryState(context.session.id, s.sessionMemoryState, s.sessionRepo).catch(() => {});
-    }
-    return;
-  }
+  if (!check.shouldExtract) return;
 
-  if (_activeExtractions.has(context.session.id)) {
+  const sessionId = context.session.id;
+  if (isSessionExtractionActive(sessionId)) {
     s.reqLog.debug({ category: 'memory' }, 'Session memory extraction already in progress — skipping');
     return;
   }
 
   s.reqLog.info({ reason: check.reason, category: 'memory' }, 'Session memory extraction triggered');
-  _activeExtractions.add(context.session.id);
-  const state = s.sessionMemoryState;
-
-  try {
-  extractSessionMemory({
-    sessionId: context.session.id,
+  withSessionExtraction(sessionId, () => extractAndSaveSessionMemory({
+    sessionId,
     scopeKey: context.scopeKey ?? null,
     db: context.db, config: context.config,
-    state, currentTokens: s.totalInputTokens,
+    currentTokens: s.totalInputTokens,
     callLLM: context.callLLM,
-  }).then((newState) => {
-    if (s.sessionRepo) {
-      saveSessionMemoryState(context.session.id, newState, s.sessionRepo).catch((e) => {
-        s.reqLog.warn({ err: e instanceof Error ? e.message : String(e) }, 'Failed to persist session memory state');
-      });
-    }
+  })).then((result) => {
+    // Profile extraction reads the notes; after a wholly failed run they are unchanged.
+    if (!result?.advanced) return undefined;
     return maybeExtractToProfile({
-      sessionId: context.session.id, channel: s.inbound.channel,
+      sessionId, channel: s.inbound.channel,
       scopeKey: context.scopeKey, db: context.db,
       config: context.config, callLLM: context.callLLM, minTurns: 5,
     });
   }).catch((e) => {
     s.reqLog.warn({ err: e instanceof Error ? e.message : String(e), category: 'memory' }, 'Session memory extraction or profile extraction failed');
-  }).finally(() => {
-    _activeExtractions.delete(context.session.id);
   });
+}
+
+/** After a rewrite, pick up the extraction cursor compaction saved for the new ids. */
+async function reloadSessionMemoryState(s: RunState, context: AgentContext): Promise<void> {
+  if (!s.sessionMemoryState || !s.sessionRepo) return;
+  const row = await s.sessionRepo.getById(context.session.id);
+  s.sessionMemoryState = (row && loadSessionMemoryState(row)) ?? createInitialState();
+}
+
+// ─── Stage: Session handoff ──────────────────────────────────
+
+/** The previous session's handoff for this run; failures only cost the handoff. */
+async function resolveHandoff(context: AgentContext, channel: string, reqLog: RunState['reqLog']): Promise<string | null> {
+  try {
+    const handoff = await buildSessionHandoff({
+      db: context.db, workspace: context.config.agent.workspace, session: context.session,
+      channel, scopeKey: context.scopeKey, ephemeral: context.ephemeral ?? false,
+    });
+    if (handoff) reqLog.info({ chars: handoff.length, category: 'memory' }, 'Continuing from the previous session');
+    return handoff;
   } catch (e) {
-    _activeExtractions.delete(context.session.id);
-    s.reqLog.warn({ err: e instanceof Error ? e.message : String(e), category: 'memory' }, 'Session memory extraction setup failed');
+    reqLog.warn({ err: e instanceof Error ? e.message : String(e), category: 'memory' }, 'Previous session handoff failed');
+    return null;
   }
+}
+
+/**
+ * Discard a pending handoff on /new or /reset. False when its pointer could not
+ * be removed: it is still never delivered, but the reset must not be reported as done.
+ */
+async function discardHandoffOnReset(repo: SessionRepository | null, session: SessionRow, reqLog: RunState['reqLog']): Promise<boolean> {
+  if (!repo || !pendingHandoffFrom(session)) return true;
+  try {
+    await revokePendingHandoff(repo, session.id);
+    return true;
+  } catch (e) {
+    reqLog.warn({ err: e instanceof Error ? e.message : String(e), category: 'memory' }, 'Failed to discard the previous session handoff on reset');
+    return false;
+  }
+}
+
+/** Clear a pending handoff pointer so it is never shown again. */
+async function consumeHandoff(repo: SessionRepository | null, session: SessionRow, reqLog: RunState['reqLog']): Promise<void> {
+  if (!repo || !pendingHandoffFrom(session)) return;
+  try {
+    await clearPendingHandoff(repo, session.id);
+  } catch (e) {
+    reqLog.warn({ err: e instanceof Error ? e.message : String(e), category: 'memory' }, 'Failed to clear the previous session handoff');
+  }
+}
+
+// ─── Stage: Compaction ──────────────────────────────────────
+
+/** Extended thinking settings for this model, or undefined when off or unsupported. */
+function resolveThinkingConfig(config: GatewayConfig, caps: ModelCapabilities): (ThinkingConfig & { enabled: true }) | undefined {
+  const thinkingCfg = config.agent?.thinking;
+  return (thinkingCfg?.enabled && caps.supportsThinking)
+    ? { enabled: true as const, mode: thinkingCfg.mode || ('adaptive' as const), budgetTokens: thinkingCfg.budgetTokens }
+    : undefined;
+}
+
+/**
+ * What the system prompt depends on within a turn. Every (re)build goes
+ * through buildTurnPrompt so none of these is dropped.
+ */
+interface PromptState {
+  tools: ToolDefinition[];
+  /** History starts from a compaction summary, so the session notes are not injected again. */
+  hasContextSummary: boolean;
+  /** The saved state restarted coverage from zero, so the notes on disk are not injected either. */
+  notesSuperseded: boolean;
+  supportsVision: boolean;
+  channel: string;
+  /** Handoff from the chat's expired previous session, resolved once per run. */
+  handoff: string | null;
+}
+
+function buildTurnPrompt(context: AgentContext, state: PromptState): StructuredSystemPrompt {
+  return buildSystemPrompt(context.config, state.tools, context.scopeKey, state.channel, context.session.id, state.hasContextSummary || state.notesSuperseded, {
+    supportsVision: state.supportsVision, handoff: state.handoff ?? undefined,
+  });
+}
+
+function promptStateOf(s: RunState): PromptState {
+  return {
+    tools: s.tools, hasContextSummary: s.hasContextSummary, notesSuperseded: s.notesSuperseded,
+    supportsVision: s.caps.supportsVision, channel: s.inbound.channel, handoff: s.handoff,
+  };
+}
+
+/**
+ * The tools round 1 sends: what refreshTools returns (it restores deferred
+ * tools this session loaded earlier), else the initial set. The request budget
+ * measures these, so they must be what the first request carries.
+ */
+async function firstRoundTools(context: AgentContext): Promise<ToolDefinition[]> {
+  const initial = context.tools ?? [];
+  if (!context.refreshTools) return initial;
+  try {
+    return await context.refreshTools();
+  } catch {
+    return initial;
+  }
+}
+
+/**
+ * Compact before the turn if history plus this request's overhead is near the
+ * window. Null when the attempt failed part-way, so history must be reloaded.
+ */
+async function preTurnCompact(context: AgentContext, model: string, overheadTokens: number, reqLog: RunState['reqLog']): Promise<CompactionResult | null> {
+  const { session, db, config, tenantId, scopeKey } = context;
+  try {
+    const result = await checkAndCompact(session.id, model, db, config, context.callLLM, tenantId, scopeKey, { overheadTokens });
+    if (!result.compacted && result.reason) reqLog.info({ reason: result.reason }, 'Pre-turn compaction made no change');
+    return result;
+  } catch (e: unknown) {
+    reqLog.warn({ err: e instanceof Error ? e.message : String(e) }, 'Compaction check failed');
+    return null;
+  }
+}
+
+/**
+ * Reactive (overflow) compaction. Budgeted against the fixed overhead left
+ * once images are stripped: when that alone fills the window, rewriting
+ * history cannot help and is skipped. Reloads state only after a rewrite.
+ */
+async function reactiveCompact(s: RunState, context: AgentContext): Promise<void> {
+  const { session, tenantId, db, config } = context;
+  const overheadTokens = estimateFixedOverhead({
+    systemPrompt: s.systemPrompt, tools: s.tools, caps: s.caps, thinking: s.thinkingConfig,
+    replyContext: s.inbound.replyContext && { ...s.inbound.replyContext, images: undefined },
+  });
+  const result = await compactSession(session.id, tenantId, s.model, db, config, (a) => context.callLLM({ ...a, signal: context.signal }), context.scopeKey, { overheadTokens });
+  // A no-op left the table (and this turn's user-message id) untouched.
+  if (result.compacted) {
+    await reloadAfterRewrite(s, context);
+    return;
+  }
+  s.reqLog.info({ reason: result.reason, preTurnReason: s.preTurnCompactionReason }, 'Stage 2: compaction made no change');
+  // A refused rewrite may still have saved catch-up progress.
+  await reloadSessionMemoryState(s, context);
+}
+
+/** Reload this turn's messages and extraction cursor after compaction rewrote the stored history. */
+async function reloadAfterRewrite(s: RunState, context: AgentContext): Promise<void> {
+  await reloadSessionMemoryState(s, context);
+  const freshRows = await s.messageRepo!.listBySession(context.session.id);
+  const freshMessages = freshRows.map(rowToMessage);
+  // Stored history leaves out the quote, but this turn still needs it to make sense.
+  // Images were stripped in Stage 1, so the restored quote does not mention one.
+  // Restore before adding media notes: the turn is found by its exact stored text.
+  const replyText = s.inbound.replyContext && { ...s.inbound.replyContext, images: undefined };
+  restoreReplyBlock(freshMessages, renderReplyContext(replyText), storedUserText(s.inbound, s.caps.supportsVision));
+  addHistoryMediaNotes(freshRows, freshMessages, mediaScopeOf(context));
+  s.messages.splice(0, s.messages.length, ...freshMessages);
+  s.totalContentSize = s.messages.reduce((sum, m) => sum + contentLen(m.content), 0);
+  // A new summary means the session notes must leave the system prompt.
+  const summaryNow = hasContextSummary(freshRows);
+  if (summaryNow !== s.hasContextSummary) {
+    s.hasContextSummary = summaryNow;
+    s.systemPrompt = buildTurnPrompt(context, promptStateOf(s));
+  }
+  // Compaction rewrote the table (delete-all + re-insert with new ids),
+  // so this turn's rows no longer exist as a contiguous suffix and the
+  // captured user-message id is stale. The post-compaction state is
+  // already valid and paired, so there is nothing to roll back —
+  // disable the per-turn rollback to avoid deleting unrelated history.
+  s.userMsgResult = null;
 }
 
 // ─── Agent loop ─────────────────────────────────────────────
@@ -767,43 +930,72 @@ export async function runAgent(
   if (!ephemeral && trimmed.startsWith('/')) {
     const [cmd, ...rest] = trimmed.split(/\s+/);
     const slashResult = await handleSlashCommand(cmd!, rest.join(' '), {
-      db, config, session, tenantId, userId, callLLM: context.callLLM,
+      db, config, session, tenantId, userId, callLLM: context.callLLM, scopeKey: context.scopeKey,
     });
     if (slashResult) {
       // A cleared conversation must not carry the old task's tier into its first "yes".
-      if (slashResult.reset) routingTierMemory.clear(routingMemoryKey(tenantId, session.id));
+      if (slashResult.reset) {
+        routingTierMemory.clear(routingMemoryKey(tenantId, session.id));
+        if (!(await discardHandoffOnReset(sessionRepo, session, reqLog))) return { text: SESSION_RESET_INCOMPLETE_TEXT, slashResult: true, error: true };
+      }
       return { text: slashResult.text, slashResult: true };
     }
   }
 
   if (!trimmed) return { text: null };
 
-  // ── Session memory ──────────────────────────────────────
-  let sessionMemoryState: SessionMemoryState | null = null;
-  if (!ephemeral && config.agent?.sessionMemory?.enabled !== false) {
-    sessionMemoryState = loadSessionMemoryState(session) ?? createInitialState();
-  }
+  // ── Load history + build prompt ─────────────────────────
+  const caps = getModelCapabilities(model, config);
+  const thinkingConfig = resolveThinkingConfig(config, caps);
+  const tools = await firstRoundTools(context);
+  // Resolved once, before the budgeted prompt is built, so it counts in the measured overhead.
+  const handoff = await resolveHandoff(context, inbound.channel, reqLog);
+  let notesSuperseded = sessionNotesSuperseded(session);
+  const buildPrompt = (summary: boolean) => buildTurnPrompt(context, {
+    tools, hasContextSummary: summary, notesSuperseded, supportsVision: caps.supportsVision, channel: inbound.channel, handoff,
+  });
+  let historyRows = messageRepo ? await messageRepo.listBySession(session.id) : [];
+  let summaryInHistory = hasContextSummary(historyRows);
+  let systemPrompt = buildPrompt(summaryInHistory);
+  let preTurnCompactionReason: string | undefined;
+  let sessionRowChanged = false;
 
   // ── Pre-turn compaction ─────────────────────────────────
-  if (!ephemeral) {
-    try {
-      await checkAndCompact(session.id, model, db, config, context.callLLM, tenantId, context.scopeKey);
-    } catch (e: unknown) {
-      reqLog.warn({ err: e instanceof Error ? e.message : String(e) }, 'Compaction check failed');
+  // Budgeted against what this request adds on top of history; the prompt
+  // built above is reused unless compaction changed the summary state.
+  if (messageRepo) {
+    const overheadTokens = estimateTurnOverhead({
+      systemPrompt, tools, inbound, caps, thinking: thinkingConfig,
+      imageCount: turnImageCount(inbound, historyRows, mediaScopeOf(context), caps.supportsVision),
+    });
+    const preTurn = await preTurnCompact(context, model, overheadTokens, reqLog);
+    preTurnCompactionReason = preTurn?.compacted ? undefined : preTurn?.reason;
+    // A rewrite moved the extraction cursor; a refused one may still have saved catch-up progress.
+    sessionRowChanged = !preTurn || preTurn.compacted || preTurn.reason !== undefined;
+    if (!preTurn || preTurn.compacted) {
+      historyRows = await messageRepo.listBySession(session.id);
+      if (hasContextSummary(historyRows) !== summaryInHistory) {
+        summaryInHistory = !summaryInHistory;
+        systemPrompt = buildPrompt(summaryInHistory);
+      }
     }
   }
 
-  // ── Load history + SessionStart hooks ───────────────────
-  const historyRows = messageRepo ? await messageRepo.listBySession(session.id) : [];
-  inbound = await runSessionStartHooksStage(inbound, historyRows, config, session, context.scopeKey ?? null, ephemeral, reqLog);
+  // ── Session memory ──────────────────────────────────────
+  // Read after compaction, from the stored row when compaction may have saved
+  // a new cursor, not from the row this run started with.
+  const currentSession = sessionRowChanged && sessionRepo ? (await sessionRepo.getById(session.id)) ?? session : session;
+  let sessionMemoryState: SessionMemoryState | null = null;
+  if (!ephemeral && config.agent?.sessionMemory?.enabled !== false) {
+    sessionMemoryState = loadSessionMemoryState(currentSession) ?? createInitialState();
+  }
+  if (sessionNotesSuperseded(currentSession) !== notesSuperseded) {
+    notesSuperseded = !notesSuperseded;
+    systemPrompt = buildPrompt(summaryInHistory);
+  }
 
-  // ── Build prompt + messages ─────────────────────────────
-  const hasContextSummary = historyRows.some(
-    r => r.role === 'user' && typeof r.content === 'string' && r.content.startsWith('[Context Summary'),
-  );
-  const tools = context.tools ?? [];
-  const caps = getModelCapabilities(model, config);
-  const systemPrompt = buildSystemPrompt(config, tools, context.scopeKey, inbound.channel, session.id, hasContextSummary, { supportsVision: caps.supportsVision });
+  // ── SessionStart hooks + messages ───────────────────────
+  inbound = await runSessionStartHooksStage(inbound, historyRows, config, session, context.scopeKey ?? null, ephemeral, reqLog);
   const history: Message[] = historyRows.map(rowToMessage);
   addHistoryMediaNotes(historyRows, history, mediaScopeOf(context));
   // ── Save images + persist user message ──────────────────
@@ -828,12 +1020,6 @@ export async function runAgent(
     }),
   }) : null;
 
-  // ── Thinking config ─────────────────────────────────────
-  const thinkingCfg = config.agent?.thinking;
-  const thinkingConfig = (thinkingCfg?.enabled && caps.supportsThinking)
-    ? { enabled: true as const, mode: thinkingCfg.mode || ('adaptive' as const), budgetTokens: thinkingCfg.budgetTokens }
-    : undefined;
-
   // ── Response format (structured output / JSON mode) ────
   const rfCfg = (config.agent as any)?.responseFormat as { type?: string } | undefined;
   const responseFormat: ResponseFormat | undefined = rfCfg?.type === 'json_object'
@@ -851,7 +1037,7 @@ export async function runAgent(
     sessionMemoryState, userMsgResult,
     totalContentSize: initialContentSize,
     reactiveCompactFailures: 0, round: 0, aborted: false, usedUntrustedContent: false, injectionDetected: false,
-    hasContextSummary, userContent, thinkingConfig,
+    hasContextSummary: summaryInHistory, notesSuperseded, handoff, userContent, thinkingConfig, preTurnCompactionReason,
     sdkToolExecutor: undefined, reqLog,
     sessionRepo, messageRepo, toolCallRepo,
   };
@@ -874,13 +1060,13 @@ export async function runAgent(
     s.round++;
     if (onRoundStart) onRoundStart(s.round, maxToolRounds);
 
-    // Refresh tools mid-turn (Phase 8)
-    if (context.refreshTools) {
+    // Refresh tools mid-turn (Phase 8); round 1 already uses them (firstRoundTools)
+    if (context.refreshTools && s.round > 1) {
       try {
         const fresh = await context.refreshTools();
         if (fresh.length !== s.tools.length) {
           s.tools = fresh;
-          s.systemPrompt = buildSystemPrompt(config, s.tools, context.scopeKey, inbound.channel, session.id, s.hasContextSummary, { supportsVision: s.caps.supportsVision });
+          s.systemPrompt = buildTurnPrompt(context, promptStateOf(s));
         }
       } catch { /* keep existing tools */ }
     }
@@ -920,7 +1106,7 @@ export async function runAgent(
             if (textParts.length < (m.content as MessageContentPart[]).length) {
               // The replay note would claim images that are no longer attached.
               m.content = textParts.length === 1 && textParts[0].type === 'text'
-                ? withoutReplayNote(textParts[0].text)
+                ? withoutQuotedImageNote(withoutReplayNote(textParts[0].text))
                 : textParts.length > 0 ? textParts as any : '[images removed to reduce context]';
               strippedImages = true;
             }
@@ -932,23 +1118,7 @@ export async function runAgent(
         if (s.messageRepo) {
           try {
             reqLog.info('Stage 2: Forcing hard compaction');
-            await compactSession(session.id, tenantId, model, db, config, (a) => context.callLLM({ ...a, signal: context.signal }), context.scopeKey);
-            const freshRows = await s.messageRepo.listBySession(session.id);
-            const freshMessages = freshRows.map(rowToMessage);
-            // Stored history leaves out the quote, but this turn still needs it to make sense.
-            // Images were stripped in Stage 1, so the restored quote does not mention one.
-            // Restore before adding media notes: the turn is found by its exact stored text.
-            const replyText = s.inbound.replyContext && { ...s.inbound.replyContext, images: undefined };
-            restoreReplyBlock(freshMessages, renderReplyContext(replyText), storedUserText(s.inbound, s.caps.supportsVision));
-            addHistoryMediaNotes(freshRows, freshMessages, mediaScopeOf(context));
-            s.messages.splice(0, s.messages.length, ...freshMessages);
-            s.totalContentSize = s.messages.reduce((sum, m) => sum + contentLen(m.content), 0);
-            // Compaction rewrote the table (delete-all + re-insert with new ids),
-            // so this turn's rows no longer exist as a contiguous suffix and the
-            // captured user-message id is stale. The post-compaction state is
-            // already valid and paired, so there is nothing to roll back —
-            // disable the per-turn rollback to avoid deleting unrelated history.
-            s.userMsgResult = null;
+            await reactiveCompact(s, context);
           } catch (compactErr: unknown) {
             reqLog.warn({ err: compactErr instanceof Error ? compactErr.message : String(compactErr) }, 'Stage 2 compaction failed');
           }
@@ -1120,6 +1290,8 @@ export async function runAgent(
   }, 'Agent turn completed');
 
   await persistResults(s, context);
+  // The handoff belongs to the first ordinary turn only, completed or cancelled.
+  await consumeHandoff(sessionRepo, session, reqLog);
 
   // Remember the tier only for a turn that really completed, so the next "yes" continues it.
   // A completed turn that was not routed (fixed model, routing off) clears it instead, so a

@@ -5,6 +5,7 @@ import type { GatewayConfig, ToolCall, ThinkingBlock, StructuredSystemPrompt, Ag
 import { noopLogger } from '@agw/types';
 import { getModelCapabilities } from './models.js';
 import { createStreamingTimeout } from './streaming-timeout.js';
+import { effectiveThinkingBudget } from './output-reserve.js';
 
 export class AnthropicProvider implements ProviderInterface {
   readonly name = 'anthropic';
@@ -135,8 +136,9 @@ export class AnthropicProvider implements ProviderInterface {
     }
 
     if (args.thinkingConfig?.enabled) {
-      (params as any).thinking = { type: 'enabled', budget_tokens: args.thinkingConfig.budgetTokens || 10000 };
-      params.max_tokens = Math.max(params.max_tokens, (args.thinkingConfig.budgetTokens || 10000) + caps.maxOutputTokens);
+      const budgetTokens = effectiveThinkingBudget(args.thinkingConfig);
+      (params as any).thinking = { type: 'enabled', budget_tokens: budgetTokens };
+      params.max_tokens = Math.max(params.max_tokens, budgetTokens + caps.maxOutputTokens);
       if (params.tools) {
         params.tool_choice = { type: 'auto' };
       }

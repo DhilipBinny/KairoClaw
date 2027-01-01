@@ -120,6 +120,12 @@ export const REPLAY_IMAGES_MAX = 2;
 export const REPLAY_IMAGE_MAX_BYTES = 3_750_000;
 /** Longest side, in pixels, of an image shown again (the providers' hard limit is 8000). */
 export const REPLAY_IMAGE_MAX_DIMENSION = 8_000;
+/**
+ * Tokens one attached image is assumed to cost when budgeting a request for
+ * compaction. Roughly a 1.15-megapixel image on Anthropic's width*height/750
+ * scale; providers resize larger images down to about this.
+ */
+export const IMAGE_TOKEN_ESTIMATE = 1_600;
 /** Longest quoted-message text passed to the agent when a user replies to a message. */
 export const REPLY_QUOTE_MAX_CHARS = 1_000;
 /** Longest quoted-message sender name passed to the agent. */
@@ -178,3 +184,24 @@ export const WEBCHAT_IMAGES_MAX = 5;
 export const WEBCHAT_IMAGE_BYTES_TOTAL_MAX = 15_000_000;
 /** Largest upload read back for a text preview (same as the upload limit). */
 export const WEBCHAT_ATTACHMENT_MAX_BYTES = 20 * 1024 * 1024;
+
+/** Longest handoff from an automatically expired session shown in the next session's first prompt. */
+export const SESSION_HANDOFF_MAX_CHARS = 4_000;
+/** Most recent user/assistant exchanges of the expired session included in the handoff. */
+export const SESSION_HANDOFF_MAX_EXCHANGES = 3;
+/** Newest message rows of the expired session read to find those exchanges. */
+export const SESSION_HANDOFF_RECENT_ROWS = 24;
+/** Longest single message quoted in the handoff. */
+export const SESSION_HANDOFF_MAX_MESSAGE_CHARS = 600;
+/** Longest excerpt of one section of the expired session's notes. */
+export const SESSION_HANDOFF_MAX_NOTE_SECTION_CHARS = 400;
+/** Sections of the expired session's notes quoted in the handoff (headings from SESSION_MEMORY_TEMPLATE). */
+export const SESSION_HANDOFF_NOTE_SECTIONS: readonly string[] = ['## Current State', '## Task / Request', '## Decisions Made', '## Files Touched'];
+/** Runs this long of base64-looking characters are dropped from quoted messages. */
+export const SESSION_HANDOFF_BASE64_MIN_RUN = 200;
+/** Session metadata key: the memory scope the session was created for (proves who owned it later). */
+export const SESSION_META_SCOPE_KEY = 'scopeKey';
+/** Session metadata key: the automatically expired session whose handoff is still owed. */
+export const SESSION_META_HANDOFF_FROM = 'handoffFrom';
+/** Reply to /new or /reset when the previous session's handoff could not be discarded. */
+export const SESSION_RESET_INCOMPLETE_TEXT = 'The conversation was cleared, but the reset could not be completed. Please send /new again.';

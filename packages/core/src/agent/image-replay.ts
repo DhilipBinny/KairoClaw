@@ -10,6 +10,7 @@
  * used. Nothing here is stored.
  */
 import type { InboundMessage } from '@agw/types';
+import { classifyHistoryRow, type HistoryRowClass } from '@agw/agent-core';
 import { isSafeScopeKey } from '@agw/memory-engine';
 import { REPLAY_IMAGE_MAX_BYTES, REPLAY_IMAGES_MAX } from '../constants.js';
 import { readOwnFile, toChatImage, type ChatImage } from '../media/own-file.js';
@@ -28,27 +29,21 @@ export function withoutReplayNote(text: string): string {
 
 type Kind = 'turn' | 'boundary' | 'skip';
 
-function parseMeta(metadata: string | null): Record<string, unknown> {
-  if (!metadata) return {};
-  try {
-    const parsed: unknown = JSON.parse(metadata);
-    return parsed && typeof parsed === 'object' ? parsed as Record<string, unknown> : {};
-  } catch {
-    return {};
-  }
-}
+const KIND_OF_CLASS: Record<HistoryRowClass, Kind> = {
+  'user-turn': 'turn',
+  'context-summary': 'boundary',
+  'file-restoration': 'skip',
+  other: 'skip',
+};
 
 /**
  * How a history row relates to turn boundaries. A real user message starts a
  * turn; a compaction summary ends what came before it; the file-restoration
- * note compaction adds is not a turn at all.
+ * note compaction adds is not a turn at all. Uses the shared row classifier,
+ * so a user who types "[Context Summary" still starts a turn.
  */
-function rowKind(row: HistoryRow): Kind {
-  if (row.role !== 'user') return 'skip';
-  const meta = parseMeta(row.metadata);
-  if (meta.type === 'file-restoration') return 'skip';
-  if (meta.compacted === true) return 'boundary';
-  return 'turn';
+export function historyRowKind(row: HistoryRow): Kind {
+  return KIND_OF_CLASS[classifyHistoryRow({ role: row.role, content: row.content ?? null, metadata: row.metadata })];
 }
 
 /**
@@ -61,14 +56,14 @@ export function previousTurnRefs(rows: readonly HistoryRow[], media: MediaScope)
   const scope = media.scopeKey;
   if (!scope || !isSafeScopeKey(scope)) return [];
   let start = rows.length - 1;
-  while (start >= 0 && rowKind(rows[start]!) === 'skip') start--;
-  if (start >= 0 && rowKind(rows[start]!) === 'boundary') start++;
+  while (start >= 0 && historyRowKind(rows[start]!) === 'skip') start--;
+  if (start >= 0 && historyRowKind(rows[start]!) === 'boundary') start++;
   if (start < 0) start = 0;
   const picked: MediaRef[] = [];
   // Newest first, so only as many files are checked as are needed.
   for (let i = rows.length - 1; i >= start && picked.length < REPLAY_IMAGES_MAX; i--) {
     const row = rows[i]!;
-    const origin = row.role === 'user' && rowKind(row) === 'turn' ? 'upload' : row.role === 'assistant' ? 'generated' : null;
+    const origin = row.role === 'user' && historyRowKind(row) === 'turn' ? 'upload' : row.role === 'assistant' ? 'generated' : null;
     if (!origin) continue;
     const refs = parseMediaRefs(row.metadata).filter(r => r.origin === origin && r.scope === scope);
     for (let j = refs.length - 1; j >= 0 && picked.length < REPLAY_IMAGES_MAX; j--) {
