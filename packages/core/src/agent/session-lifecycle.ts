@@ -5,21 +5,59 @@ const MS_PER_MINUTE = 60_000;
 const MS_PER_DAY = 24 * 60 * MS_PER_MINUTE;
 
 /**
- * Returns the current hour (0-23) in the given IANA timezone.
- * Falls back to UTC on invalid timezone.
+ * Offset in ms between wall-clock time in `timezone` and UTC at `at`
+ * (e.g. +8h for Asia/Singapore). Falls back to 0 (UTC) on an invalid timezone.
  */
-function nowInTimezone(timezone: string): Date {
+function timezoneOffsetMs(timezone: string, at: number): number {
   try {
-    const formatted = new Intl.DateTimeFormat('en-US', {
+    const parts = new Intl.DateTimeFormat('en-US', {
       timeZone: timezone,
-      year: 'numeric', month: '2-digit', day: '2-digit',
-      hour: '2-digit', minute: '2-digit', second: '2-digit',
-      hour12: false,
-    }).format(new Date());
-    return new Date(formatted);
+      year: 'numeric', month: 'numeric', day: 'numeric',
+      hour: 'numeric', minute: 'numeric', second: 'numeric',
+      hourCycle: 'h23',
+    }).formatToParts(new Date(at));
+    const get = (type: Intl.DateTimeFormatPartTypes): number =>
+      Number(parts.find((p) => p.type === type)?.value);
+    const wallAsUtc = Date.UTC(
+      get('year'), get('month') - 1, get('day'),
+      get('hour'), get('minute'), get('second'),
+    );
+    return wallAsUtc - Math.floor(at / 1000) * 1000;
   } catch {
-    return new Date();
+    return 0;
   }
+}
+
+/**
+ * Converts a wall-clock time in `timezone` (given as if it were UTC) to a real
+ * UTC epoch, resolving each calendar day with its own DST offset.
+ *
+ * Follows the "compatible" disambiguation used by JavaScript dates: a repeated
+ * local time (DST ends) resolves to its first occurrence, and a nonexistent
+ * local time (DST starts) moves forward by the length of the gap.
+ */
+function wallTimeToEpoch(wallAsUtc: number, timezone: string): number {
+  const offsetBefore = timezoneOffsetMs(timezone, wallAsUtc - MS_PER_DAY);
+  const offsetAfter = timezoneOffsetMs(timezone, wallAsUtc + MS_PER_DAY);
+  const candidates = [wallAsUtc - offsetBefore, wallAsUtc - offsetAfter]
+    .filter((t) => t + timezoneOffsetMs(timezone, t) === wallAsUtc);
+  if (candidates.length > 0) return Math.min(...candidates);
+  return wallAsUtc - offsetBefore;
+}
+
+/**
+ * Most recent instant at which the wall clock in `timezone` read
+ * `resetHour`:00, as a real UTC epoch.
+ */
+function lastResetBoundary(resetHour: number, timezone: string, now: number): number {
+  const wallNow = new Date(now + timezoneOffsetMs(timezone, now));
+  const year = wallNow.getUTCFullYear();
+  const month = wallNow.getUTCMonth();
+  const day = wallNow.getUTCDate();
+  const today = wallTimeToEpoch(Date.UTC(year, month, day, resetHour), timezone);
+  if (today <= now) return today;
+  // Date.UTC rolls day 0 back into the previous month.
+  return wallTimeToEpoch(Date.UTC(year, month, day - 1, resetHour), timezone);
 }
 
 /**
@@ -50,13 +88,7 @@ export function isSessionExpired(
   // Compute the most recent resetHour boundary in the configured timezone.
   // E.g. timezone=Asia/Singapore, resetHour=4: if it's 5 AM SGT, the boundary
   // is 4 AM SGT today. If it's 3 AM SGT, the boundary is 4 AM SGT yesterday.
-  const tzNow = nowInTimezone(timezone);
-  const tzResetToday = new Date(tzNow);
-  tzResetToday.setHours(sessionConfig.resetHour, 0, 0, 0);
-
-  const resetBoundary = tzNow >= tzResetToday
-    ? tzResetToday.getTime()
-    : tzResetToday.getTime() - MS_PER_DAY;
+  const resetBoundary = lastResetBoundary(sessionConfig.resetHour, timezone, now);
 
   if (lastActivity < resetBoundary) return true;
 
