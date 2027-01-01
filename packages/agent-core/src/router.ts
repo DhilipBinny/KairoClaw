@@ -53,8 +53,18 @@ export interface RoutingResult {
 
 // ─── Constants ─────────────────────────────────────────────
 
-/** Greeting / acknowledgment patterns — instant Haiku routing. */
-const GREETING_PATTERN = /^(hi|hello|hey|hola|salaam|marhaba|good\s*(morning|afternoon|evening|night)|thanks|thank\s*you|ok|okay|sure|yes|no|yep|nope|bye|goodbye|see\s*ya|cheers|👋|👍|🙏|❤️|😊|🎉|💯)\s*[!.?]*$/i;
+/** Greetings and conversation closers — always the fast tier. */
+const GREETING_PATTERN = /^(hi|hello|hey|hola|salaam|marhaba|good\s*(morning|afternoon|evening|night)|thanks|thank\s*you|bye|goodbye|see\s*ya|cheers|👋|🙏|❤️|😊|🎉|💯)\s*[!.?]*$/i;
+
+/**
+ * Replies that answer the assistant and keep the current task going ("yes",
+ * "go ahead", "no" to a proposed step). They stay on the previous turn's tier
+ * instead of dropping a complex task onto the fast model.
+ */
+const CONTINUATION_PATTERN = /^(ok|okay|sure|yes|yeah|yep|yup|no|nope|go\s*ahead|continue|proceed|do\s*it|please\s*do|carry\s*on|next|sounds\s*good|👍)\s*[!.?]*$/i;
+
+/** Tiers a continuation may inherit. `fast` is the default anyway; `forced` is never inherited. */
+const INHERITABLE_TIERS = new Set<RoutingTier>(['standard', 'powerful']);
 
 /** User model override prefix pattern. */
 const MODEL_OVERRIDE_PATTERN = /^@(haiku|sonnet|opus)\s+/i;
@@ -72,6 +82,7 @@ export function classifyByRules(
   text: string,
   inbound: InboundMessage,
   routing: RoutingConfig,
+  previousTier?: RoutingTier,
 ): { tier: 'fast' | 'standard' | 'powerful'; reason: string } | null {
   // ── User overrides (@haiku, @sonnet, @opus prefix) ──
   const overrideMatch = text.match(MODEL_OVERRIDE_PATTERN);
@@ -109,7 +120,15 @@ export function classifyByRules(
     }
   }
 
-  // ── Greetings and acknowledgments → fast ──
+  // ── Continuations keep the task's tier; otherwise they are acknowledgments → fast ──
+  if (CONTINUATION_PATTERN.test(text)) {
+    if (previousTier && INHERITABLE_TIERS.has(previousTier)) {
+      return { tier: previousTier as 'standard' | 'powerful', reason: `continuation of ${previousTier} task` };
+    }
+    return { tier: 'fast', reason: 'greeting/acknowledgment' };
+  }
+
+  // ── Greetings and closers → fast ──
   if (GREETING_PATTERN.test(text)) {
     return { tier: 'fast', reason: 'greeting/acknowledgment' };
   }
@@ -270,6 +289,7 @@ export async function routeModel(
   callLLM: (args: ChatArgs) => Promise<ProviderResponse>,
   config: GatewayConfig,
   isProviderAvailable?: (prefix: string) => boolean,
+  previousTier?: RoutingTier,
 ): Promise<RoutingResult> {
   const routing = config.agent?.routing;
   const primaryModel = config.model.primary;
@@ -288,7 +308,7 @@ export async function routeModel(
   const text = inbound.text.trim();
 
   // ── Stage 1: Rules ──
-  const ruleResult = classifyByRules(text, inbound, routing);
+  const ruleResult = classifyByRules(text, inbound, routing, previousTier);
   if (ruleResult) {
     const model = resolveModelForTier(ruleResult.tier, routing, config, isProviderAvailable);
     return { model, tier: ruleResult.tier, reason: ruleResult.reason, stage: 'rule' };
