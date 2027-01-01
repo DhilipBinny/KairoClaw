@@ -101,6 +101,16 @@ describe('a turn that replies to an earlier message', () => {
     expect([row!.content, JSON.parse(row!.metadata!).imageCount]).toEqual(['what is this?', undefined]);
   });
 
+  it('leaves no quote behind for the next turn', async () => {
+    await turn({ text: 'use this one', replyContext: { senderName: 'the assistant', fromAssistant: true, text: QUOTE_TEXT } }, async () => DONE);
+    const callLLM = vi.fn(async () => DONE);
+
+    await turn({ text: 'thanks' }, callLLM);
+
+    const sent = JSON.stringify(((callLLM.mock.calls[0] as unknown[])[0] as { messages: Message[] }).messages);
+    expect([sent.includes(QUOTE_TEXT), sent.includes('use this one')]).toEqual([false, true]);
+  });
+
   it('keeps the quote when overflow recovery reloads history', async () => {
     await addFiller(16);
     const realCalls: Message[][] = [];

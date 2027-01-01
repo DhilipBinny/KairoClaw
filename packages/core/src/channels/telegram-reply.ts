@@ -3,16 +3,14 @@
  *
  * When a Telegram message replies to an earlier one, the earlier message's
  * text (or the part the user quoted) and any photo are passed to the agent as
- * clearly marked reference material. The quoted text may have been written by
- * someone else, so it is sanitised, length-limited and screened for prompt
- * injection like any inbound text.
+ * clearly marked reference material. Screening is shared with other channels
+ * in ./reply-context.ts.
  */
 import type { Message } from 'grammy/types';
 import type { InboundReplyContext } from '@agw/types';
-import { sanitizeInput, detectPromptInjection } from '@agw/security';
-import { REPLY_IMAGE_MAX_BYTES, REPLY_QUOTE_MAX_CHARS } from '../constants.js';
-import { safeSenderName } from '../agent/reply-context.js';
-import { sniffBase64Mime } from '../media/store.js';
+import { REPLY_IMAGE_MAX_BYTES } from '../constants.js';
+import { ASSISTANT_SENDER, safeSenderName } from '../agent/reply-context.js';
+import { buildQuoteContext } from './reply-context.js';
 
 /** Where the quoted message's image can be fetched from. */
 export interface ReplyImageSource {
@@ -36,7 +34,7 @@ export type ReplyImageDownloader = (fileId: string, maxBytes: number) => Promise
 const PHOTO_MIME = 'image/jpeg';
 
 function senderNameOf(reply: NonNullable<Message['reply_to_message']>, botId: number | undefined): { name: string; fromAssistant: boolean } {
-  if (botId !== undefined && reply.from?.id === botId) return { name: 'the assistant', fromAssistant: true };
+  if (botId !== undefined && reply.from?.id === botId) return { name: ASSISTANT_SENDER, fromAssistant: true };
   const person = [reply.from?.first_name, reply.from?.last_name].filter(Boolean).join(' ');
   return { name: safeSenderName(person || reply.sender_chat?.title || ''), fromAssistant: false };
 }
@@ -72,25 +70,16 @@ export function extractReplySource(message: Message, botId: number | undefined):
 }
 
 /**
- * Turn a reply source into the context given to the agent: sanitised and
- * length-limited text, injection screening, and the quoted image when it can
- * be fetched within the size limit. A failed or skipped download keeps the text.
+ * Turn a reply source into the context given to the agent. An image Telegram
+ * reports as too large is skipped without downloading it.
  */
 export async function buildReplyContext(source: ReplySource, download: ReplyImageDownloader): Promise<InboundReplyContext> {
-  const context: InboundReplyContext = { senderName: source.senderName, fromAssistant: source.fromAssistant };
-  const text = sanitizeInput(source.text, REPLY_QUOTE_MAX_CHARS).trim();
-  if (text) {
-    const injection = detectPromptInjection(text);
-    if (injection.suspicious) context.injectionPatterns = injection.patterns;
-    // Text that would be rejected outright if the user sent it is not passed on as a quote.
-    if (injection.maxSeverity !== 'block') context.text = text;
-  }
   const image = source.image;
-  if (image && (image.fileSize === undefined || image.fileSize <= REPLY_IMAGE_MAX_BYTES)) {
-    const data = await download(image.fileId, REPLY_IMAGE_MAX_BYTES);
-    // Attach only content that really is a supported image, whatever type Telegram reports.
-    const sniffed = data ? sniffBase64Mime(data) : null;
-    if (data && sniffed) context.images = [{ data, mimeType: sniffed.mime }];
-  }
-  return context;
+  const fetchable = image && (image.fileSize === undefined || image.fileSize <= REPLY_IMAGE_MAX_BYTES);
+  return buildQuoteContext({
+    senderName: source.senderName,
+    fromAssistant: source.fromAssistant,
+    text: source.text,
+    ...(fetchable ? { fetchImage: (maxBytes: number) => download(image.fileId, maxBytes) } : {}),
+  });
 }
