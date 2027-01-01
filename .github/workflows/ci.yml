@@ -1,10 +1,13 @@
-# CI — lint, type-check, build, and security audit on every push and PR
+# CI — lint, type-check, build, and security audit on pull requests and on
+# pushes to main and deploy/railway (feature branches are checked via their PR,
+# so a PR push runs once instead of twice)
 # Catches bugs, type errors, and vulnerabilities before deploy
 
 name: CI
 
 on:
   push:
+    branches: [main, deploy/railway]
   pull_request:
 
 concurrency:
