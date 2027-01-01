@@ -26,7 +26,7 @@ import type { GatewayConfig, ChatArgs, ProviderResponse } from '@agw/types';
 import type { AgwLogger } from '@agw/types';
 import { noopLogger } from '@agw/types';
 import type { MessageRow, MessageLister, SessionUpdater, SessionRow } from './interfaces.js';
-import { getScopedMemoryDir } from './scope.js';
+import { getScopedMemoryDir, listScopeKeys } from './scope.js';
 import { estimateTokens } from './token-estimator.js';
 import {
   SESSION_MEMORY_DIR,
@@ -163,6 +163,28 @@ function writeSessionMemory(
     fs.rmSync(tmpPath, { force: true });
     throw e;
   }
+}
+
+/**
+ * Remove a session's notes file. Used when the notes stop being the base for
+ * further extraction (e.g. compaction replaced the history they describe).
+ */
+export function clearSessionMemory(
+  workspace: string,
+  scopeKey: string | null,
+  sessionId: string,
+): void {
+  fs.rmSync(getSessionMemoryPath(workspace, scopeKey, sessionId), { force: true });
+}
+
+/**
+ * Remove a session's notes from every scope and the unscoped memory folder,
+ * for callers that do not know which scope the session wrote to. A session id
+ * names one conversation, so no other session's notes are touched.
+ */
+export function clearSessionMemoryInAllScopes(workspace: string, sessionId: string): void {
+  clearSessionMemory(workspace, null, sessionId);
+  for (const scopeKey of listScopeKeys(workspace)) clearSessionMemory(workspace, scopeKey, sessionId);
 }
 
 /**
@@ -456,19 +478,34 @@ function validateExtractionOutput(text: string | null | undefined, sessionId: st
 }
 
 /**
+ * True for a cursor value that can be trusted as a message id position.
+ * State comes from stored JSON, so anything else (missing, negative,
+ * fractional, a string) means the state is unusable.
+ */
+export function isValidSessionMemoryCursor(value: unknown): value is number {
+  return Number.isSafeInteger(value) && (value as number) >= 0;
+}
+
+function countOrZero(value: unknown): number {
+  return isValidSessionMemoryCursor(value) ? value : 0;
+}
+
+/**
  * A saved cursor only means something together with its notes file. If the
  * file is gone or unusable (e.g. removed by cleanup), new notes built from the
  * cursor onward would claim coverage of rows they never saw — start over.
+ * A malformed cursor is treated the same way.
  */
 function resolveStartState(opts: ExtractSessionMemoryOptions): SessionMemoryState {
   const { state, sessionId, scopeKey, config } = opts;
-  if (state.lastExtractedMessageId === 0) return state;
-  if (readUsableSessionMemory(config.agent.workspace, scopeKey, sessionId) !== null) return state;
-  log.info({ sessionId, cursor: state.lastExtractedMessageId }, 'Session memory: notes missing for saved cursor, rebuilding from the start');
+  const cursor = state.lastExtractedMessageId;
+  if (cursor === 0) return state;
+  if (isValidSessionMemoryCursor(cursor) && readUsableSessionMemory(config.agent.workspace, scopeKey, sessionId) !== null) return state;
+  log.info({ sessionId, cursor }, 'Session memory: no usable notes for saved cursor, rebuilding from the start');
   return {
     lastExtractedMessageId: 0,
-    tokensAtLastExtraction: state.tokensAtLastExtraction,
-    extractionCount: state.extractionCount,
+    tokensAtLastExtraction: countOrZero(state.tokensAtLastExtraction),
+    extractionCount: countOrZero(state.extractionCount),
   };
 }
 
@@ -491,7 +528,9 @@ async function runExtractionBatch(
     if (rows.length === 0) return { kind: 'empty' };
 
     const batch = formatMessagesForExtraction(rows, SESSION_MEMORY_BATCH_MAX_CHARS);
-    const existing = readUsableSessionMemory(workspace, scopeKey, sessionId);
+    // A zero cursor means "rebuild from the first row": any notes file left on
+    // disk (e.g. one compaction failed to remove) is superseded, not a base.
+    const existing = state.lastExtractedMessageId === 0 ? null : readUsableSessionMemory(workspace, scopeKey, sessionId);
     const response = await callLLM(buildExtractionRequest(existing, batch.text, model));
     const notes = validateExtractionOutput(response.text, sessionId, model);
     if (notes === null) return { kind: 'failed' };

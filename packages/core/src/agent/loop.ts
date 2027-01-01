@@ -91,6 +91,7 @@ import {
   isSessionExtractionActive,
   withSessionExtraction,
   extractAndSaveSessionMemory,
+  sessionNotesSuperseded,
 } from './session-memory.js';
 import { routeModel, stripModelOverride, type RoutingTier } from './router.js';
 import { routingTierMemory, routingMemoryKey } from './routing-memory.js';
@@ -216,6 +217,8 @@ interface RunState {
    * Drives stream suppression + the output-safety block. */
   injectionDetected: boolean;
   hasContextSummary: boolean;
+  /** The saved state restarted coverage from zero, so the notes on disk must not be injected. */
+  notesSuperseded: boolean;
   userContent: string | MessageContentPart[];
   thinkingConfig?: { enabled: true; mode: string; budgetTokens?: number };
   sdkToolExecutor?: (name: string, args: Record<string, unknown>) => Promise<string>;
@@ -698,6 +701,13 @@ function triggerMemoryExtraction(s: RunState, context: AgentContext): void {
   });
 }
 
+/** After a rewrite, pick up the extraction cursor compaction saved for the new ids. */
+async function reloadSessionMemoryState(s: RunState, context: AgentContext): Promise<void> {
+  if (!s.sessionMemoryState || !s.sessionRepo) return;
+  const row = await s.sessionRepo.getById(context.session.id);
+  s.sessionMemoryState = (row && loadSessionMemoryState(row)) ?? createInitialState();
+}
+
 // ─── Agent loop ─────────────────────────────────────────────
 
 export async function runAgent(
@@ -749,7 +759,7 @@ export async function runAgent(
   if (!ephemeral && trimmed.startsWith('/')) {
     const [cmd, ...rest] = trimmed.split(/\s+/);
     const slashResult = await handleSlashCommand(cmd!, rest.join(' '), {
-      db, config, session, tenantId, userId, callLLM: context.callLLM,
+      db, config, session, tenantId, userId, callLLM: context.callLLM, scopeKey: context.scopeKey,
     });
     if (slashResult) {
       // A cleared conversation must not carry the old task's tier into its first "yes".
@@ -760,20 +770,25 @@ export async function runAgent(
 
   if (!trimmed) return { text: null };
 
-  // ── Session memory ──────────────────────────────────────
-  let sessionMemoryState: SessionMemoryState | null = null;
-  if (!ephemeral && config.agent?.sessionMemory?.enabled !== false) {
-    sessionMemoryState = loadSessionMemoryState(session) ?? createInitialState();
-  }
-
   // ── Pre-turn compaction ─────────────────────────────────
+  let compactedBeforeTurn = false;
   if (!ephemeral) {
     try {
-      await checkAndCompact(session.id, model, db, config, context.callLLM, tenantId, context.scopeKey);
+      compactedBeforeTurn = (await checkAndCompact(session.id, model, db, config, context.callLLM, tenantId, context.scopeKey)).compacted;
     } catch (e: unknown) {
       reqLog.warn({ err: e instanceof Error ? e.message : String(e) }, 'Compaction check failed');
     }
   }
+
+  // ── Session memory ──────────────────────────────────────
+  // Compaction moves the extraction cursor onto the rewritten ids, so read the
+  // state from the stored row after it, not from the row this run started with.
+  const currentSession = compactedBeforeTurn && sessionRepo ? (await sessionRepo.getById(session.id)) ?? session : session;
+  let sessionMemoryState: SessionMemoryState | null = null;
+  if (!ephemeral && config.agent?.sessionMemory?.enabled !== false) {
+    sessionMemoryState = loadSessionMemoryState(currentSession) ?? createInitialState();
+  }
+  const notesSuperseded = sessionNotesSuperseded(currentSession);
 
   // ── Load history + SessionStart hooks ───────────────────
   const historyRows = messageRepo ? await messageRepo.listBySession(session.id) : [];
@@ -785,7 +800,7 @@ export async function runAgent(
   );
   const tools = context.tools ?? [];
   const caps = getModelCapabilities(model, config);
-  const systemPrompt = buildSystemPrompt(config, tools, context.scopeKey, inbound.channel, session.id, hasContextSummary, { supportsVision: caps.supportsVision });
+  const systemPrompt = buildSystemPrompt(config, tools, context.scopeKey, inbound.channel, session.id, hasContextSummary || notesSuperseded, { supportsVision: caps.supportsVision });
   const history: Message[] = historyRows.map(rowToMessage);
   addHistoryMediaNotes(historyRows, history, mediaScopeOf(context));
   // ── Save images + persist user message ──────────────────
@@ -833,7 +848,7 @@ export async function runAgent(
     sessionMemoryState, userMsgResult,
     totalContentSize: initialContentSize,
     reactiveCompactFailures: 0, round: 0, aborted: false, usedUntrustedContent: false, injectionDetected: false,
-    hasContextSummary, userContent, thinkingConfig,
+    hasContextSummary, notesSuperseded, userContent, thinkingConfig,
     sdkToolExecutor: undefined, reqLog,
     sessionRepo, messageRepo, toolCallRepo,
   };
@@ -862,7 +877,7 @@ export async function runAgent(
         const fresh = await context.refreshTools();
         if (fresh.length !== s.tools.length) {
           s.tools = fresh;
-          s.systemPrompt = buildSystemPrompt(config, s.tools, context.scopeKey, inbound.channel, session.id, s.hasContextSummary, { supportsVision: s.caps.supportsVision });
+          s.systemPrompt = buildSystemPrompt(config, s.tools, context.scopeKey, inbound.channel, session.id, s.hasContextSummary || s.notesSuperseded, { supportsVision: s.caps.supportsVision });
         }
       } catch { /* keep existing tools */ }
     }
@@ -914,23 +929,28 @@ export async function runAgent(
         if (s.messageRepo) {
           try {
             reqLog.info('Stage 2: Forcing hard compaction');
-            await compactSession(session.id, tenantId, model, db, config, (a) => context.callLLM({ ...a, signal: context.signal }), context.scopeKey);
-            const freshRows = await s.messageRepo.listBySession(session.id);
-            const freshMessages = freshRows.map(rowToMessage);
-            // Stored history leaves out the quote, but this turn still needs it to make sense.
-            // Images were stripped in Stage 1, so the restored quote does not mention one.
-            // Restore before adding media notes: the turn is found by its exact stored text.
-            const replyText = s.inbound.replyContext && { ...s.inbound.replyContext, images: undefined };
-            restoreReplyBlock(freshMessages, renderReplyContext(replyText), storedUserText(s.inbound, s.caps.supportsVision));
-            addHistoryMediaNotes(freshRows, freshMessages, mediaScopeOf(context));
-            s.messages.splice(0, s.messages.length, ...freshMessages);
-            s.totalContentSize = s.messages.reduce((sum, m) => sum + contentLen(m.content), 0);
-            // Compaction rewrote the table (delete-all + re-insert with new ids),
-            // so this turn's rows no longer exist as a contiguous suffix and the
-            // captured user-message id is stale. The post-compaction state is
-            // already valid and paired, so there is nothing to roll back —
-            // disable the per-turn rollback to avoid deleting unrelated history.
-            s.userMsgResult = null;
+            const compactResult = await compactSession(session.id, tenantId, model, db, config, (a) => context.callLLM({ ...a, signal: context.signal }), context.scopeKey);
+            if (compactResult.compacted) {
+              await reloadSessionMemoryState(s, context);
+              const freshRows = await s.messageRepo.listBySession(session.id);
+              const freshMessages = freshRows.map(rowToMessage);
+              // Stored history leaves out the quote, but this turn still needs it to make sense.
+              // Images were stripped in Stage 1, so the restored quote does not mention one.
+              // Restore before adding media notes: the turn is found by its exact stored text.
+              const replyText = s.inbound.replyContext && { ...s.inbound.replyContext, images: undefined };
+              restoreReplyBlock(freshMessages, renderReplyContext(replyText), storedUserText(s.inbound, s.caps.supportsVision));
+              addHistoryMediaNotes(freshRows, freshMessages, mediaScopeOf(context));
+              s.messages.splice(0, s.messages.length, ...freshMessages);
+              s.totalContentSize = s.messages.reduce((sum, m) => sum + contentLen(m.content), 0);
+              // Compaction rewrote the table (delete-all + re-insert with new ids),
+              // so this turn's rows no longer exist as a contiguous suffix and the
+              // captured user-message id is stale. The post-compaction state is
+              // already valid and paired, so there is nothing to roll back —
+              // disable the per-turn rollback to avoid deleting unrelated history.
+              s.userMsgResult = null;
+            } else {
+              reqLog.info({ reason: compactResult.reason }, 'Stage 2: compaction made no change');
+            }
           } catch (compactErr: unknown) {
             reqLog.warn({ err: compactErr instanceof Error ? compactErr.message : String(compactErr) }, 'Stage 2 compaction failed');
           }

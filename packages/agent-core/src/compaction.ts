@@ -12,7 +12,8 @@ import type { GatewayConfig, ChatArgs, ProviderResponse, DatabaseAdapter } from 
 import type { AgwLogger } from '@agw/types';
 import { noopLogger } from '@agw/types';
 import { getModelCapabilities } from '@agw/provider-bridge';
-import { type MessageRow, type MessageLister, getSessionMemoryForCompaction, extractSessionMemory, estimateTokens as _estimateTokens, estimateMessageTokens as _estimateMessageTokens } from '@agw/memory-engine';
+import { type MessageRow, type MessageLister, type SessionMemoryState, clearSessionMemory, estimateTokens as _estimateTokens, estimateMessageTokens as _estimateMessageTokens } from '@agw/memory-engine';
+import { type CompactionMemoryStore, type LockedStateSaver, resolveCoveredNotes, remapCoveredState, resetCoverageState, setCompactionMemoryLogger } from './compaction-memory.js';
 
 // ── Re-export token estimation from @agw/memory-engine ──────
 export { estimateTokens, estimateMessageTokens } from '@agw/memory-engine';
@@ -23,6 +24,15 @@ let log: AgwLogger = noopLogger;
 
 export function setCompactionLogger(logger: AgwLogger): void {
   log = logger;
+  setCompactionMemoryLogger(logger);
+}
+
+export type { CompactionMemoryStore } from './compaction-memory.js';
+
+/** Optional host services for compaction; new options are added here, not as extra parameters. */
+export interface CompactionOptions {
+  /** Session-memory state access; without it compaction never uses the session notes. */
+  memory?: CompactionMemoryStore;
 }
 
 // ─── MessageWriter interface ─────────────────────────────────
@@ -544,7 +554,216 @@ async function softCompact(
   };
 }
 
-/** Perform compaction on a session — summarizes older messages and keeps recent ones. */
+type SummaryMethod = 'session-memory' | 'llm-summary' | 'truncation';
+
+/** Everything one hard compaction run needs. */
+interface CompactionRun {
+  sessionId: string;
+  tenantId: string;
+  modelId: string;
+  messageStore: MessageStore;
+  db: DatabaseAdapter | undefined;
+  config: GatewayConfig;
+  callLLM?: CallLLMFn;
+  scopeKey?: string | null;
+  memory?: CompactionMemoryStore;
+}
+
+interface SummaryPlan {
+  text: string;
+  method: SummaryMethod;
+  /** Latest saved extraction state seen while planning (null when unknown). */
+  memoryState: SessionMemoryState | null;
+}
+
+/**
+ * Pick the summary: the session notes when they cover every removed row,
+ * otherwise an LLM summary, otherwise a plain truncation summary. Notes are
+ * only considered when the host supplies the session's extraction state.
+ */
+async function planSummary(run: CompactionRun, olderMessages: MessageRow[], messages: MessageRow[]): Promise<SummaryPlan> {
+  const workspace = run.config.agent?.workspace || '';
+  let memoryState: SessionMemoryState | null = null;
+  if (workspace && run.scopeKey !== undefined && run.memory) {
+    const resolved = await resolveCoveredNotes({
+      sessionId: run.sessionId, scopeKey: run.scopeKey ?? null, config: run.config,
+      messageLister: run.messageStore, memory: run.memory, callLLM: run.callLLM,
+    }, olderMessages, messages);
+    memoryState = resolved.state;
+    if (resolved.covered) {
+      log.info({ sessionId: run.sessionId, length: resolved.covered.notes.length }, 'Compaction: using session memory as summary (no expensive LLM call)');
+      return { text: resolved.covered.notes, method: 'session-memory', memoryState: resolved.covered.state };
+    }
+  }
+
+  const evictedOlder = evictToolResults(olderMessages);
+  if (run.callLLM) {
+    try {
+      const text = await summarizeWithLLM(evictedOlder, run.callLLM, run.modelId);
+      if (text) return { text, method: 'llm-summary', memoryState };
+    } catch (err) {
+      const errMsg = err instanceof Error ? err.message : String(err);
+      log.warn({ err: errMsg }, 'LLM summarization threw, falling back to truncation');
+    }
+  }
+  return { text: buildCompactionSummary(evictedOlder), method: 'truncation', memoryState };
+}
+
+/** Archive compacted messages before deletion so details are recoverable. */
+function archiveMessages(sessionId: string, workspace: string, scopeKey: string | null | undefined, olderMessages: MessageRow[]): void {
+  if (!workspace || olderMessages.length === 0) return;
+  try {
+    const archiveDir = scopeKey
+      ? path.join(workspace, 'scopes', scopeKey, 'archives')
+      : path.join(workspace, 'archives');
+    fs.mkdirSync(archiveDir, { recursive: true });
+    const archivePath = path.join(archiveDir, `${sessionId}.jsonl`);
+    const lines = olderMessages.map(m => JSON.stringify({
+      id: m.id,
+      role: m.role,
+      content: (m.content || '').slice(0, ARCHIVE_MAX_CONTENT_CHARS),
+      tool_calls: m.tool_calls || undefined,
+      tool_call_id: m.tool_call_id || undefined,
+      created_at: m.created_at,
+    }));
+    fs.appendFileSync(archivePath, lines.join('\n') + '\n');
+    log.info({ sessionId, archived: olderMessages.length, path: archivePath }, 'Compaction: archived messages before deletion');
+  } catch (err) {
+    const errMsg = err instanceof Error ? err.message : String(err);
+    log.warn({ err: errMsg }, 'Failed to archive compacted messages (non-fatal)');
+  }
+}
+
+/**
+ * Replace the session's rows with the summary plus the retained rows, and save
+ * the extraction state that matches the new ids. Runs in one transaction when
+ * a database is available, so a failed state save leaves the old rows intact.
+ * With a memory store, the state's write lock is held until that transaction
+ * commits or rolls back.
+ *
+ * The summary is stored as a user message: both the Anthropic and OpenAI
+ * providers drop role:'system' from the messages array (system content goes
+ * in params.system), so a system-role summary was silently lost. This matches
+ * Claude Code's approach: the summary is a UserMessage with compaction metadata.
+ */
+async function rewriteSession(run: CompactionRun, plan: SummaryPlan, olderCount: number, recentMessages: MessageRow[]): Promise<void> {
+  const { sessionId, tenantId, messageStore } = run;
+  const doCompact = async (saveState?: LockedStateSaver) => {
+    await messageStore.deleteBySession(sessionId);
+    const summaryRow = await messageStore.create({
+      sessionId,
+      tenantId,
+      role: 'user',
+      content: `[Context Summary — automated summary of earlier conversation, not a user message]\n${plan.text}`,
+      metadata: JSON.stringify({ compacted: true, originalCount: olderCount, method: plan.method }),
+    });
+
+    const newIds: number[] = [];
+    for (const msg of recentMessages) {
+      const created = await messageStore.create({
+        sessionId,
+        tenantId,
+        role: msg.role,
+        content: msg.content,
+        toolCalls: msg.tool_calls ?? undefined,
+        toolCallId: msg.tool_call_id ?? undefined,
+        thinkingBlocks: msg.thinking_blocks ?? undefined,
+        metadata: msg.metadata ?? undefined,
+      });
+      newIds.push(created.id);
+    }
+
+    if (saveState) {
+      await saveState(plan.method === 'session-memory' && plan.memoryState
+        ? remapCoveredState(plan.memoryState, summaryRow.id, recentMessages, newIds)
+        : resetCoverageState(plan.memoryState));
+    }
+  };
+  const inTransaction = (saveState?: LockedStateSaver) => runRewrite(run, () => doCompact(saveState));
+  if (run.memory) await run.memory.withStateLock(inTransaction);
+  else await inTransaction();
+}
+
+/** Run the rewrite in a transaction when a database is available. */
+async function runRewrite(run: CompactionRun, doCompact: () => Promise<void>): Promise<void> {
+  if (run.db) {
+    await run.db.transaction(doCompact);
+    return;
+  }
+  // No transaction available — run delete+insert but log on failure
+  // so partial state is diagnosable. In practice db is always provided.
+  try {
+    await doCompact();
+  } catch (e) {
+    throw new Error(`Compaction failed without transaction — session ${run.sessionId} may have lost messages: ${e instanceof Error ? e.message : e}`);
+  }
+}
+
+/** The old notes stop being the extraction base once a non-notes summary replaced the history. */
+function retireNotes(run: CompactionRun, plan: SummaryPlan): void {
+  const workspace = run.config.agent?.workspace || '';
+  if (!run.memory || plan.method === 'session-memory' || !workspace || run.scopeKey === undefined) return;
+  try {
+    clearSessionMemory(workspace, run.scopeKey ?? null, run.sessionId);
+  } catch (err) {
+    log.warn({ sessionId: run.sessionId, err: err instanceof Error ? err.message : String(err) }, 'Compaction: failed to clear replaced session notes');
+  }
+}
+
+/** Re-inject recently touched files so the agent remembers what it was editing. */
+async function restoreTouchedFiles(run: CompactionRun): Promise<number> {
+  const workspace = run.config.agent?.workspace || '';
+  if (!workspace || !run.db) return 0;
+  // Scan ALL messages (including compacted ones) for file tool calls.
+  const touchedPaths = await extractTouchedFilePaths(run.sessionId, run.db);
+  if (touchedPaths.length === 0) return 0;
+  const restoration = buildFileRestorationMessage(touchedPaths, workspace);
+  if (!restoration) return 0;
+  await run.messageStore.create({
+    sessionId: run.sessionId,
+    tenantId: run.tenantId,
+    role: 'user',
+    content: restoration.message,
+    metadata: JSON.stringify({ type: 'file-restoration', fileCount: restoration.fileCount }),
+  });
+  log.info({ sessionId: run.sessionId, files: touchedPaths.slice(0, POST_COMPACT_MAX_FILES) }, `Post-compact: restored ${restoration.fileCount} recently touched files`);
+  return restoration.fileCount;
+}
+
+/** Measure the rewritten session, log the outcome and build the result. */
+async function reportCompaction(
+  run: CompactionRun, plan: SummaryPlan, messages: MessageRow[], summarizedCount: number, restoredFileCount: number,
+): Promise<CompactionResult> {
+  const oldTokens = _estimateMessageTokens(messages);
+  const newMessages = await run.messageStore.listBySession(run.sessionId);
+  const newTokens = _estimateMessageTokens(newMessages);
+  const tokensSaved = oldTokens - newTokens;
+  log.info(
+    {
+      sessionId: run.sessionId, method: plan.method, messagesSummarized: summarizedCount, summaryLength: plan.text.length,
+      tokensBefore: oldTokens, tokensAfter: newTokens, tokensSaved, restoredFiles: restoredFileCount,
+    },
+    `Compaction complete: ${summarizedCount} messages summarized via ${plan.method}, saved ~${tokensSaved} tokens, restored ${restoredFileCount} files`,
+  );
+  return {
+    compacted: true,
+    oldMessageCount: messages.length,
+    newMessageCount: newMessages.length,
+    tokensBefore: oldTokens,
+    tokensAfter: newTokens,
+    tokensSaved,
+    method: plan.method,
+  };
+}
+
+/**
+ * Perform compaction on a session — summarizes older messages and keeps recent ones.
+ *
+ * Pass `options.memory` to let compaction use the session notes as the summary (only
+ * when they cover every removed row) and keep the extraction cursor in step
+ * with the rewritten ids. The host must hold the session's extraction guard
+ * for the whole call so background extraction cannot save an older cursor.
+ */
 export async function compactSession(
   sessionId: string,
   tenantId: string,
@@ -554,7 +773,9 @@ export async function compactSession(
   config: GatewayConfig,
   callLLM?: CallLLMFn,
   scopeKey?: string | null,
+  options: CompactionOptions = {},
 ): Promise<CompactionResult> {
+  const run: CompactionRun = { sessionId, tenantId, modelId, messageStore, db, config, callLLM, scopeKey, memory: options.memory };
   const keepRecentMessages = config.agent?.keepRecentMessages ?? 10;
   const messages = await messageStore.listBySession(sessionId);
 
@@ -568,202 +789,45 @@ export async function compactSession(
   const olderMessages = messages.slice(0, safeCutIndex);
   const recentMessages = messages.slice(safeCutIndex);
 
-  const oldTokens = _estimateMessageTokens(messages);
+  const plan = await planSummary(run, olderMessages, messages);
+  archiveMessages(sessionId, config.agent?.workspace || '', scopeKey, olderMessages);
+  await rewriteSession(run, plan, olderMessages.length, recentMessages);
+  retireNotes(run, plan);
+  const restoredFileCount = await restoreTouchedFiles(run);
 
-  // ── Try session memory first (no LLM call needed) ──────────
-  let summaryText: string | null = null;
-  let method: 'session-memory' | 'llm-summary' | 'truncation' = 'truncation';
-
-  const workspace = config.agent?.workspace || '';
-  if (workspace && scopeKey !== undefined) {
-    try {
-      let sessionMemoryContent = getSessionMemoryForCompaction(workspace, scopeKey ?? null, sessionId);
-
-      // If session memory is missing or stale, trigger a synchronous extraction
-      // before falling back to expensive LLM summarization.
-      if (!sessionMemoryContent && callLLM && typeof messageStore.listSinceId === 'function') {
-        try {
-          const state = {
-            lastExtractedMessageId: 0,
-            tokensAtLastExtraction: 0,
-            extractionCount: 0,
-          };
-          log.info({ sessionId }, 'Compaction: session memory unavailable, running synchronous extraction');
-          await extractSessionMemory({
-            sessionId,
-            scopeKey: scopeKey ?? null,
-            messageLister: messageStore,
-            config,
-            state,
-            currentTokens: _estimateMessageTokens(messages),
-            callLLM,
-          });
-          sessionMemoryContent = getSessionMemoryForCompaction(workspace, scopeKey ?? null, sessionId);
-        } catch (err) {
-          const errMsg = err instanceof Error ? err.message : String(err);
-          log.debug({ err: errMsg }, 'Synchronous session memory extraction failed');
-        }
-      }
-
-      if (sessionMemoryContent) {
-        summaryText = sessionMemoryContent;
-        method = 'session-memory';
-        log.info({ sessionId, length: summaryText.length }, 'Compaction: using session memory as summary (no expensive LLM call)');
-      }
-    } catch (err) {
-      const errMsg = err instanceof Error ? err.message : String(err);
-      log.debug({ err: errMsg }, 'Session memory not available for compaction, falling back');
-    }
-  }
-
-  // ── Fall back to LLM summarization ────────────────────────
-  if (!summaryText) {
-    const evictedOlder = evictToolResults(olderMessages);
-
-    if (callLLM) {
-      try {
-        summaryText = await summarizeWithLLM(evictedOlder, callLLM, modelId);
-        if (summaryText) {
-          method = 'llm-summary';
-        }
-      } catch (err) {
-        const errMsg = err instanceof Error ? err.message : String(err);
-        log.warn({ err: errMsg }, 'LLM summarization threw, falling back to truncation');
-      }
-    }
-
-    if (!summaryText) {
-      summaryText = buildCompactionSummary(evictedOlder);
-    }
-  }
-
-  // Archive compacted messages before deletion so details are recoverable.
-  // Written to workspace/scopes/{scope}/archives/{sessionId}.jsonl
-  if (workspace && olderMessages.length > 0) {
-    try {
-      const archiveDir = scopeKey
-        ? path.join(workspace, 'scopes', scopeKey, 'archives')
-        : path.join(workspace, 'archives');
-      fs.mkdirSync(archiveDir, { recursive: true });
-      const archivePath = path.join(archiveDir, `${sessionId}.jsonl`);
-      const lines = olderMessages.map(m => JSON.stringify({
-        id: m.id,
-        role: m.role,
-        content: (m.content || '').slice(0, ARCHIVE_MAX_CONTENT_CHARS),
-        tool_calls: m.tool_calls || undefined,
-        tool_call_id: m.tool_call_id || undefined,
-        created_at: m.created_at,
-      }));
-      fs.appendFileSync(archivePath, lines.join('\n') + '\n');
-      log.info({ sessionId, archived: olderMessages.length, path: archivePath }, 'Compaction: archived messages before deletion');
-    } catch (err) {
-      const errMsg = err instanceof Error ? err.message : String(err);
-      log.warn({ err: errMsg }, 'Failed to archive compacted messages (non-fatal)');
-    }
-  }
-
-  // Delete all messages and re-insert compacted set WITHIN A TRANSACTION
-  // to prevent data loss if re-insert fails partway through
-  const doCompact = async () => {
-    await messageStore.deleteBySession(sessionId);
-
-    // Insert compacted summary as a user message. Both the Anthropic and
-    // OpenAI providers filter out role:'system' from the messages array
-    // (system content is sent separately via params.system), so using
-    // role:'system' here caused the summary to be silently dropped —
-    // the agent lost all prior context after compaction.
-    // This matches Claude Code's approach: the summary is a UserMessage
-    // with isCompactSummary metadata.
-    await messageStore.create({
-      sessionId,
-      tenantId,
-      role: 'user',
-      content: `[Context Summary — automated summary of earlier conversation, not a user message]\n${summaryText}`,
-      metadata: JSON.stringify({
-        compacted: true,
-        originalCount: olderMessages.length,
-        method,
-      }),
-    });
-
-    // Re-insert recent messages
-    for (const msg of recentMessages) {
-      await messageStore.create({
-        sessionId,
-        tenantId,
-        role: msg.role,
-        content: msg.content,
-        toolCalls: msg.tool_calls ?? undefined,
-        toolCallId: msg.tool_call_id ?? undefined,
-        thinkingBlocks: msg.thinking_blocks ?? undefined,
-        metadata: msg.metadata ?? undefined,
-      });
-    }
-  };
-  if (db) {
-    await db.transaction(doCompact);
-  } else {
-    // No transaction available — run delete+insert but log on failure
-    // so partial state is diagnosable. In practice db is always provided.
-    try {
-      await doCompact();
-    } catch (e) {
-      throw new Error(`Compaction failed without transaction — session ${sessionId} may have lost messages: ${e instanceof Error ? e.message : e}`);
-    }
-  }
-
-  // ── Post-compact file restoration ──────────────────────────
-  // Re-inject recently touched files so the agent remembers what it was editing.
-  // Scan ALL messages (including compacted ones) for file tool calls.
-  let restoredFileCount = 0;
-  if (workspace && db) {
-    const touchedPaths = await extractTouchedFilePaths(sessionId, db);
-    if (touchedPaths.length > 0) {
-      const restoration = buildFileRestorationMessage(touchedPaths, workspace);
-      if (restoration) {
-        await messageStore.create({
-          sessionId,
-          tenantId,
-          role: 'user',
-          content: restoration.message,
-          metadata: JSON.stringify({ type: 'file-restoration', fileCount: restoration.fileCount }),
-        });
-        restoredFileCount = restoration.fileCount;
-        log.info({ sessionId, files: touchedPaths.slice(0, POST_COMPACT_MAX_FILES) }, `Post-compact: restored ${restoredFileCount} recently touched files`);
-      }
-    }
-  }
-
-  const newMessages = await messageStore.listBySession(sessionId);
-  const newTokens = _estimateMessageTokens(newMessages);
-  const tokensSaved = oldTokens - newTokens;
-
-  log.info(
-    {
-      sessionId,
-      method,
-      messagesSummarized: olderMessages.length,
-      summaryLength: summaryText.length,
-      tokensBefore: oldTokens,
-      tokensAfter: newTokens,
-      tokensSaved,
-      restoredFiles: restoredFileCount,
-    },
-    `Compaction complete: ${olderMessages.length} messages summarized via ${method}, saved ~${tokensSaved} tokens, restored ${restoredFileCount} files`,
-  );
-
-  return {
-    compacted: true,
-    oldMessageCount: messages.length,
-    newMessageCount: newMessages.length,
-    tokensBefore: oldTokens,
-    tokensAfter: newTokens,
-    tokensSaved,
-    method,
-  };
+  return reportCompaction(run, plan, messages, olderMessages.length, restoredFileCount);
 }
 
 // ─── Public entry point ─────────────────────────────────────
+
+/** Which compaction stage a session's current size calls for. */
+export interface CompactionAssessment {
+  stage: 'hard' | 'soft' | 'none';
+  tokens: number;
+  /** Token count above which hard compaction runs. */
+  threshold: number;
+}
+
+/**
+ * Read-only check of whether a session needs compaction and which stage.
+ * Hosts can run this without any lock and take their session locks only
+ * when a stage is due; `checkAndCompact` repeats it on fresh history.
+ */
+export async function assessCompaction(
+  sessionId: string,
+  modelId: string,
+  messageStore: MessageStore,
+  config: GatewayConfig,
+): Promise<CompactionAssessment> {
+  const caps = getModelCapabilities(modelId, config);
+  const effectiveWindow = caps.contextWindow - SYSTEM_PROMPT_OVERHEAD_TOKENS;
+  const hardThreshold = effectiveWindow * (config.agent?.compactionThreshold ?? 0.75);
+  const softThreshold = effectiveWindow * (config.agent?.softCompactionThreshold ?? 0.50);
+
+  const tokens = _estimateMessageTokens(await messageStore.listBySession(sessionId));
+  const stage = tokens > hardThreshold ? 'hard' : tokens > softThreshold ? 'soft' : 'none';
+  return { stage, tokens, threshold: hardThreshold };
+}
 
 /**
  * Check and compact if needed. Called before agent turns.
@@ -785,29 +849,24 @@ export async function checkAndCompact(
   callLLM?: CallLLMFn,
   tenantId?: string,
   scopeKey?: string | null,
+  options: CompactionOptions = {},
 ): Promise<CompactionResult> {
-  const caps = getModelCapabilities(modelId, config);
-  const effectiveWindow = caps.contextWindow - SYSTEM_PROMPT_OVERHEAD_TOKENS;
-  const hardThreshold = config.agent?.compactionThreshold ?? 0.75;
-  const softThreshold = config.agent?.softCompactionThreshold ?? 0.50;
-
-  const messages = await messageStore.listBySession(sessionId);
-  const tokens = _estimateMessageTokens(messages);
+  const { stage, tokens, threshold } = await assessCompaction(sessionId, modelId, messageStore, config);
 
   // Stage 2: Hard compaction at 75% (full LLM summarization)
-  if (tokens > effectiveWindow * hardThreshold) {
+  if (stage === 'hard') {
     let resolvedTenantId = tenantId;
     if (!resolvedTenantId) {
       const firstMsg = await messageStore.listBySession(sessionId, 1);
       resolvedTenantId = firstMsg[0]?.tenant_id ?? 'default';
     }
-    return compactSession(sessionId, resolvedTenantId, modelId, messageStore, db, config, callLLM, scopeKey);
+    return compactSession(sessionId, resolvedTenantId, modelId, messageStore, db, config, callLLM, scopeKey, options);
   }
 
   // Stage 1: Soft compaction at 50% (strip tool results, no LLM call)
-  if (tokens > effectiveWindow * softThreshold) {
+  if (stage === 'soft') {
     return softCompact(sessionId, messageStore, config);
   }
 
-  return { compacted: false, tokens, threshold: effectiveWindow * hardThreshold };
+  return { compacted: false, tokens, threshold };
 }

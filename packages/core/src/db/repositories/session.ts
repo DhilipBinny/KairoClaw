@@ -132,16 +132,32 @@ export class SessionRepository {
     mutate: (meta: Record<string, unknown>) => void,
     opts: { touch?: boolean } = {},
   ): Promise<boolean> {
-    return metadataLocks.run(id, async () => {
-      const row = await this.getById(id);
-      if (!row) return false;
-      const meta = parseMetadata(row.metadata);
-      mutate(meta);
-      const json = JSON.stringify(meta);
-      if (opts.touch) await this.update(id, { metadata: json });
-      else await this.updateMetadata(id, json);
-      return true;
-    });
+    return this.withMetadataLock(id, () => this.mutateMetadataUnlocked(id, mutate, opts));
+  }
+
+  /**
+   * Run `fn` holding the session's metadata lock. Use it when a metadata change
+   * must stay invisible to other writers until a surrounding transaction ends;
+   * inside, write with `mutateMetadataUnlocked` (taking the lock again would wait forever).
+   */
+  withMetadataLock<T>(id: string, fn: () => Promise<T>): Promise<T> {
+    return metadataLocks.run(id, fn);
+  }
+
+  /** `mutateMetadata` for callers already inside `withMetadataLock`. */
+  async mutateMetadataUnlocked(
+    id: string,
+    mutate: (meta: Record<string, unknown>) => void,
+    opts: { touch?: boolean } = {},
+  ): Promise<boolean> {
+    const row = await this.getById(id);
+    if (!row) return false;
+    const meta = parseMetadata(row.metadata);
+    mutate(meta);
+    const json = JSON.stringify(meta);
+    if (opts.touch) await this.update(id, { metadata: json });
+    else await this.updateMetadata(id, json);
+    return true;
   }
 
   async update(id: string, data: Partial<{ model: string; metadata: string; updated_at: string }>): Promise<void> {

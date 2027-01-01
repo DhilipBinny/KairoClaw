@@ -14,6 +14,7 @@ import {
   checkAndCompact,
   type CallLLMFn,
   type MessageStore,
+  type CompactionResult,
 } from './compaction.js';
 
 // ── Session store interface (subset of SessionRepository) ────
@@ -32,6 +33,12 @@ export interface SlashCommandContext {
   tenantId: string;
   userId?: string;
   callLLM?: CallLLMFn;
+  /**
+   * Host-provided compaction for `/compact`, carrying the database, memory
+   * scope and session-memory coverage. Without it `/compact` runs a bare
+   * compaction that never uses the session notes.
+   */
+  compact?: () => Promise<CompactionResult>;
 }
 
 /** Result of a slash command. */
@@ -102,15 +109,9 @@ export async function handleSlashCommand(
 
   if (action === 'compact') {
     try {
-      const result = await checkAndCompact(
-        session.id,
-        config.model.primary,
-        messageStore,
-        undefined,
-        config,
-        context.callLLM,
-        context.tenantId,
-      );
+      const result = context.compact
+        ? await context.compact()
+        : await checkAndCompact(session.id, config.model.primary, messageStore, undefined, config, context.callLLM, context.tenantId);
       if (result.compacted) {
         const methodLabel = result.method === 'soft-clean' ? 'Soft clean' : 'Compacted';
         return {
