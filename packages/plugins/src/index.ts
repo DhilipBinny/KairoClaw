@@ -22,4 +22,4 @@ export { loadPlugins, savePlugins } from './store.js';
 export { registerAllPlugins, reloadPlugins } from './coordinator.js';
 
 // Media detection utilities (used by HTTP plugins for response processing)
-export { detectBase64Image, sniffBase64Mime, extFromContentType } from './media-utils.js';
+export { detectBase64Image, sniffBase64Mime, extFromContentType, stripDataUri } from './media-utils.js';

@@ -10,6 +10,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { MEDIA_RETENTION_DAYS, MEDIA_CLEANUP_INTERVAL_MS } from '../constants.js';
 import type { MediaUrlSigner } from './signing.js';
+import { stripDataUri } from '@agw/plugins';
 
 export class MediaStore {
   private mediaDir: string;
@@ -44,7 +45,7 @@ export class MediaStore {
    * Returns the filename (uuid.ext).
    */
   saveBase64(base64Data: string, ext: string): string {
-    const cleaned = base64Data.replace(DATA_URI_RE, '');
+    const cleaned = stripDataUri(base64Data);
     const buffer = Buffer.from(cleaned, 'base64');
     return this.save(buffer, ext);
   }
@@ -124,14 +125,14 @@ export class MediaStore {
     // Run once immediately
     const result = this.cleanup();
     if (result.deleted > 0) {
-      console.log(`[media] Cleanup: deleted ${result.deleted} expired files (${(result.freedBytes / 1024 / 1024).toFixed(1)} MB)`);
+      console.info(`[media] Cleanup: deleted ${result.deleted} expired files (${(result.freedBytes / 1024 / 1024).toFixed(1)} MB)`);
     }
 
     // Schedule periodic cleanup
     this.cleanupTimer = setInterval(() => {
       const r = this.cleanup();
       if (r.deleted > 0) {
-        console.log(`[media] Cleanup: deleted ${r.deleted} expired files (${(r.freedBytes / 1024 / 1024).toFixed(1)} MB)`);
+        console.info(`[media] Cleanup: deleted ${r.deleted} expired files (${(r.freedBytes / 1024 / 1024).toFixed(1)} MB)`);
       }
     }, MEDIA_CLEANUP_INTERVAL_MS);
   }
@@ -146,61 +147,5 @@ export class MediaStore {
 }
 
 // ── Base64 image detection helpers ──────────────
-
-const DATA_URI_RE = /^data:image\/[a-z+]+;base64,/i;
-
-/** Known base64 magic bytes for image formats. */
-const BASE64_IMAGE_SIGNATURES: Array<{ prefix: string; ext: string; mime: string }> = [
-  { prefix: 'iVBOR', ext: 'png', mime: 'image/png' },
-  { prefix: '/9j/', ext: 'jpg', mime: 'image/jpeg' },
-  { prefix: 'R0lG', ext: 'gif', mime: 'image/gif' },
-  { prefix: 'UklG', ext: 'webp', mime: 'image/webp' },
-];
-
-/**
- * Detect if a string value is likely a base64-encoded image.
- * Returns the format info if detected, null otherwise.
- * Requires minimum length (designed for detecting base64 blobs in JSON).
- */
-export function detectBase64Image(value: string): { ext: string; mime: string } | null {
-  if (typeof value !== 'string' || value.length < 1000) return null;
-  const cleaned = value.replace(DATA_URI_RE, '');
-  return sniffBase64Mime(cleaned);
-}
-
-/**
- * Sniff the actual MIME type from a base64-encoded image string
- * by checking magic byte prefixes. Returns null if unrecognized.
- *
- * Use this to correct MIME types reported by channels — prevents
- * Anthropic API 400 errors from type mismatches.
- */
-export function sniffBase64Mime(base64Data: string): { ext: string; mime: string } | null {
-  if (!base64Data) return null;
-  for (const sig of BASE64_IMAGE_SIGNATURES) {
-    if (base64Data.startsWith(sig.prefix)) {
-      return { ext: sig.ext, mime: sig.mime };
-    }
-  }
-  return null;
-}
-
-/**
- * Detect image format from Content-Type header.
- */
-export function extFromContentType(contentType: string): string | null {
-  const map: Record<string, string> = {
-    'image/png': 'png',
-    'image/jpeg': 'jpg',
-    'image/jpg': 'jpg',
-    'image/gif': 'gif',
-    'image/webp': 'webp',
-    'image/svg+xml': 'svg',
-    'image/bmp': 'bmp',
-  };
-  for (const [mime, ext] of Object.entries(map)) {
-    if (contentType.includes(mime)) return ext;
-  }
-  if (contentType.startsWith('image/')) return contentType.split('/')[1]?.split(';')[0] || 'bin';
-  return null;
-}
+// One implementation, owned by @agw/plugins (which core already depends on).
+export { detectBase64Image, sniffBase64Mime, extFromContentType } from '@agw/plugins';
