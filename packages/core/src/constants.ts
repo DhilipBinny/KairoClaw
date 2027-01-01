@@ -132,6 +132,10 @@ export const REPLY_QUOTE_MAX_CHARS = 1_000;
 export const REPLY_SENDER_MAX_CHARS = 64;
 /** Largest image fetched from a quoted message. */
 export const REPLY_IMAGE_MAX_BYTES = 10_000_000;
+/** Longest wait for a quoted message's image to download before it is left out. */
+export const REPLY_IMAGE_DOWNLOAD_TIMEOUT_MS = 30_000;
+/** The user part of a WhatsApp phone or LID JID: digits only. */
+export const WHATSAPP_JID_USER_PATTERN = /^\d{1,32}$/;
 
 /** Built-in provider ids; an OpenAI-compatible endpoint may not use one as its id. */
 export const RESERVED_PROVIDER_IDS: readonly string[] = ['anthropic', 'openai', 'ollama', 'kairo-premium', 'gemini', 'compatible'];
