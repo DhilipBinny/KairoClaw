@@ -68,7 +68,7 @@ When you switch to PostgreSQL, data migrates automatically on first startup:
 4. **Auto-migrates all data** (sessions, messages, users, audit, etc.)
 5. Renames `gateway.db` → `gateway.db.migrated` (backup)
 6. Seed is skipped (data came from migration)
-7. Your existing admin API key works immediately
+7. Your existing admin API key works immediately. If setup was still pending, the pending setup moves too and the next boot prints a new setup token (the old one stops working)
 
 **No action needed** — just set the env var and restart.
 
@@ -78,6 +78,7 @@ When you switch to PostgreSQL, data migrates automatically on first startup:
 |-------|------------|
 | tenants | Multi-tenant organizations |
 | users | Admin and user accounts (with API key hashes, roles, elevated flag) |
+| setup_tokens | Pending first-run setup (token digest and expiry), only if setup was never completed |
 | sessions | Chat sessions (web, telegram, whatsapp, etc.) |
 | messages | Conversation history |
 | tool_calls | Tool execution audit trail |
@@ -284,12 +285,14 @@ There are **16 SQLite migrations** and **10 PostgreSQL migrations**. PostgreSQL 
 | 014 | `014_sandbox_exec_permission.sql` | `014_sandbox_exec_permission.sql` | Sandbox exec permission |
 | 015 | `015_thinking_blocks.sql` | `015_thinking_blocks.sql` | Add `thinking_blocks` column to messages table |
 | 016 | `016_alert_history.sql` | `016_alert_history.sql` | Alert history table |
+| 021 | `021_setup_token.sql` | `021_setup_token.sql` | Pending first-run setup (`setup_tokens`) |
 
 ### Notable columns added by later migrations
 
 - **`messages.thinking_blocks`** (migration 015) — JSON text storing LLM extended thinking blocks for persistence and replay
 - **`background_tasks.*`** (migration 012) — full task lifecycle: id, session_id, scope_key, task, status, timestamps, result/error
 - **`alert_history.*`** (migration 016) — alert fingerprint, type, severity, state, title, message, labels, fired/resolved timestamps
+- **`setup_tokens.*`** (migration 021) — one row per tenant awaiting its first admin: SHA-256 digest of the current setup token and its UTC expiry. Deleted when the token is redeemed; existing installations never get a row, so setup cannot reopen
 
 ---
 
@@ -308,12 +311,12 @@ There are **16 SQLite migrations** and **10 PostgreSQL migrations**. PostgreSQL 
 
 ### Old admin key doesn't work after switching to PG
 - If auto-migration ran: old key should work (user table migrated)
-- If PG was already seeded (had data): migration was skipped, new key was generated
+- If PG was already seeded (had data): migration was skipped and a fresh installation was created (with a setup token, or an admin from `AGW_ADMIN_KEY` if set)
 - Fix: clear PG data, restore `gateway.db` from `.migrated`, restart
 
 ### Lost admin key after PG volume reset
-- PG volume was deleted but `.migrated` exists → seed created new key
-- The new key was printed in startup logs (check `docker logs`)
+- PG volume was deleted but `.migrated` exists → seed created a fresh installation
+- Its one-time setup token was printed in startup logs (check `docker logs`); open `/setup` to create a new admin
 - To restore old data: rename `.migrated` → `.db`, delete PG volume, restart
 
 ### Migration completed but some data seems missing

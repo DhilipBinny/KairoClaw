@@ -5,7 +5,7 @@ import { RateLimiter } from './rate-limit.js';
 import type { DatabaseAdapter } from '../db/index.js';
 import type { AuditService } from '../security/audit.js';
 import type { MediaUrlSigner } from '../media/signing.js';
-import { AUTH_FAIL_RATE_LIMIT, AUTH_FAIL_RATE_WINDOW_MS } from '../constants.js';
+import { AUTH_FAIL_RATE_LIMIT, AUTH_FAIL_RATE_WINDOW_MS, SETUP_ROUTE } from '../constants.js';
 
 const MEDIA_FILE_RE = /^\/api\/v1\/media\/([a-zA-Z0-9._-]+\.[a-z0-9]+)$/i;
 
@@ -44,8 +44,9 @@ export const authPlugin = fp<{ db: DatabaseAdapter; auditService?: AuditService;
   app.decorateRequest('tenantId', undefined);
 
   app.addHook('onRequest', async (request: FastifyRequest, reply: FastifyReply) => {
-    // Skip auth for health check and public routes
-    const publicPaths = ['/api/v1/health', '/api/v1/auth/login'];
+    // Skip auth for health check and public routes. The setup route checks its
+    // own one-time token from the request body.
+    const publicPaths = ['/api/v1/health', '/api/v1/auth/login', SETUP_ROUTE];
     if (publicPaths.some(p => request.url === p || request.url.startsWith(p + '?'))) return;
 
     // Media files are loaded by plain <img>/external fetchers that can't send an

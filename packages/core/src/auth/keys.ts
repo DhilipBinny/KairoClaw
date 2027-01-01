@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { API_KEY_BYTES, API_KEY_PREFIX } from '../constants.js';
 
 /**
  * API key hashing.
@@ -36,7 +37,7 @@ export function setApiKeyPepper(p: Buffer | null): void {
 
 /** Generate a new API key with agw_sk_ prefix */
 export function generateApiKey(): string {
-  return 'agw_sk_' + crypto.randomBytes(32).toString('hex');
+  return API_KEY_PREFIX + crypto.randomBytes(API_KEY_BYTES).toString('hex');
 }
 
 /** Legacy unsalted SHA-256 hash (used only to verify/upgrade old keys). */

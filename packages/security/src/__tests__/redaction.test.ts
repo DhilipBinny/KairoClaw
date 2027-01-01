@@ -103,6 +103,14 @@ describe('filterOutput — span-based overlap resolution (#203)', () => {
     expect(result).toContain('REDACTED');
   });
 
+  it('redacts a first-run setup token', () => {
+    const token = 'agw_setup_' + 'Ab9_-'.repeat(8) + 'xyz';
+
+    const result = filterOutput(`setup token ${token} issued`);
+
+    expect(result).toBe('setup token ***AGW_SETUP_REDACTED*** issued');
+  });
+
   it('DB URL pattern is length-capped and cannot consume unbounded text', () => {
     const longSuffix = 'a'.repeat(600);
     const input = `postgres://u:p@h/db${longSuffix} end`;
@@ -113,7 +121,7 @@ describe('filterOutput — span-based overlap resolution (#203)', () => {
 
   it('replacement markers do not match any pattern (idempotent)', () => {
     const markers = [
-      '***AGW_KEY_REDACTED***', '***SK_REDACTED***', '***AWS_KEY_REDACTED***',
+      '***AGW_KEY_REDACTED***', '***AGW_SETUP_REDACTED***', '***SK_REDACTED***', '***AWS_KEY_REDACTED***',
       '***GITHUB_TOKEN_REDACTED***', '***JWT_REDACTED***', '***DB_URL_REDACTED***',
       '***PRIVATE_KEY_REDACTED***', '***TELEGRAM_TOKEN_REDACTED***',
       '***STRIPE_KEY_REDACTED***', '***SLACK_TOKEN_REDACTED***',
