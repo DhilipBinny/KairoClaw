@@ -19,7 +19,8 @@ import {
 // ── Session store interface (subset of SessionRepository) ────
 export interface SessionLister {
   listByTenant(tenantId: string, limit?: number): Promise<SessionRow[]>;
-  update(id: string, data: Partial<{ metadata: string }>): Promise<void>;
+  /** Read-modify-write metadata under the session's lock; `touch` marks it as chat activity. */
+  mutateMetadata(id: string, mutate: (meta: Record<string, unknown>) => void, opts?: { touch?: boolean }): Promise<unknown>;
 }
 
 /** Context needed by slash command handlers. */
@@ -149,10 +150,7 @@ export async function handleSlashCommand(
       };
     }
     // Store per-session override in metadata instead of mutating global config
-    let meta: Record<string, unknown> = {};
-    try { meta = JSON.parse(session.metadata || '{}'); } catch { /* corrupt metadata */ }
-    meta.model_override = newModel;
-    await sessionStore.update(session.id, { metadata: JSON.stringify(meta) });
+    await sessionStore.mutateMetadata(session.id, (meta) => { meta.model_override = newModel; }, { touch: true });
     return {
       text: `Model switched for this session: \`${newModel}\``,
     };

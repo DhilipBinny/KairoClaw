@@ -18,6 +18,7 @@ export {
   getSessionMemoryPath,
   readSessionMemory,
   getSessionMemoryForCompaction,
+  formatMessagesForExtraction,
   loadSessionMemoryState,
   saveSessionMemoryState,
   createInitialState,
@@ -27,7 +28,13 @@ export {
   setSessionMemoryLogger,
   SESSION_MEMORY_TEMPLATE,
 } from './session-memory.js';
-export type { SessionMemoryState } from './session-memory.js';
+export type { SessionMemoryState, ExtractionBatch, ExtractSessionMemoryOptions } from './session-memory.js';
+export {
+  SESSION_MEMORY_BATCH_MAX_CHARS,
+  SESSION_MEMORY_MAX_BATCHES_PER_RUN,
+  SESSION_MEMORY_COVERAGE_VERSION,
+  SESSION_MEMORY_COMPACTION_MAX_CHARS,
+} from './constants.js';
 export { formatDailyEntry, newestEntriesWithin } from './daily-notes.js';
 
 // ── Auto-memory (profile extraction + consolidation) ──────

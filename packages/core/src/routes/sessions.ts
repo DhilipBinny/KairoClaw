@@ -156,11 +156,8 @@ export const registerSessionRoutes: FastifyPluginAsync<SessionRoutesOptions> = a
     if (!assertSessionAccess(session, request, reply)) return;
 
     if (title !== undefined) {
-      // Store title in metadata JSON
-      const metadata = JSON.parse(session.metadata || '{}');
-      metadata.title = title.slice(0, 200);
       // A rename is not chat activity: keep the session's place and expiry unchanged.
-      await sessionRepo.updateMetadata(id, JSON.stringify(metadata));
+      await sessionRepo.mutateMetadata(id, (metadata) => { metadata.title = title.slice(0, 200); });
     }
 
     return { success: true };
