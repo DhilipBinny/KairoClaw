@@ -105,6 +105,16 @@ export const IMAGE_GEN_MAX_INPUT_IMAGES = 10;
 /** Headroom over the provider request timeout, so the tool timeout never fires while a paid call is still running. */
 export const IMAGE_GEN_TOOL_TIMEOUT_MARGIN_MS = 30_000;
 
+/** Folder inside a scope (or shared/) that holds uploaded and generated images. */
+export const MEDIA_DIR_NAME = 'media';
+/** File extension for each accepted chat image type; other uploads are saved as JPEG. */
+export const CHAT_IMAGE_EXTENSIONS: Readonly<Record<string, string>> = {
+  'image/png': 'png', 'image/jpeg': 'jpg', 'image/webp': 'webp', 'image/gif': 'gif',
+};
+export const DEFAULT_CHAT_IMAGE_MIME = 'image/jpeg';
+/** Most earlier images the agent is reminded of (with their saved paths) when history is loaded. */
+export const HISTORY_MEDIA_NOTES_MAX = 10;
+
 /** Built-in provider ids; an OpenAI-compatible endpoint may not use one as its id. */
 export const RESERVED_PROVIDER_IDS: readonly string[] = ['anthropic', 'openai', 'ollama', 'kairo-premium', 'gemini', 'compatible'];
 /** OpenAI-compatible endpoint id: lowercase slug, used as the model-reference prefix. */
