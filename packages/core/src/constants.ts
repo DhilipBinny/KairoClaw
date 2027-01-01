@@ -169,3 +169,12 @@ export const ROUTING_TIER_MEMORY_MAX = 1_000;
 
 /** Random bytes in an uploaded file name so two uploads never collide. */
 export const UPLOAD_NAME_RANDOM_BYTES = 6;
+
+/** Most files one web chat message may attach. */
+export const WEBCHAT_ATTACHMENTS_MAX = 10;
+/** Most images one web chat message sends to the model (inline images included). */
+export const WEBCHAT_IMAGES_MAX = 5;
+/** Raw bytes of all images one web chat message sends to the model (inline images included). */
+export const WEBCHAT_IMAGE_BYTES_TOTAL_MAX = 15_000_000;
+/** Largest upload read back for a text preview (same as the upload limit). */
+export const WEBCHAT_ATTACHMENT_MAX_BYTES = 20 * 1024 * 1024;
