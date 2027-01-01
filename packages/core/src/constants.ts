@@ -155,3 +155,6 @@ export const USAGE_DAYS_MAX = 366;
 /** Session list page size: default and upper bound for the `limit` query value. */
 export const SESSION_LIST_DEFAULT = 50;
 export const SESSION_LIST_MAX = 200;
+
+/** Random bytes in an uploaded file name so two uploads never collide. */
+export const UPLOAD_NAME_RANDOM_BYTES = 6;

@@ -49,3 +49,6 @@ export {
   migrateScopesToUserUUID,
   migrateToSharedDir,
 } from './scope.js';
+
+// ── Symlink-safe workspace folders ────────────────────────
+export { resolvePlainDir, resolvePlainDirSync, plainDirExistsSync } from './plain-dirs.js';

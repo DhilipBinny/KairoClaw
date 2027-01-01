@@ -16,9 +16,12 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import type { DatabaseAdapter } from '@agw/types';
+import { plainDirExistsSync, resolvePlainDirSync } from './plain-dirs.js';
 
 // ── Inlined constants (previously from core/constants.ts) ─────
 const SCOPE_DIR_NAME = 'scopes';
+/** Folders every scope gets, relative to the scope root. */
+const SCOPE_SUBDIRS = [path.join('memory', 'sessions'), path.join('memory', 'session-context'), 'documents', 'media'];
 
 /**
  * A scope key is used as a single path segment under scopes/. It must not be
@@ -155,17 +158,13 @@ export function ensureScopeDir(
   if (!isSafeScopeKey(scopeKey)) {
     throw new Error('Unsafe scope key');
   }
-  const scopeDir = path.join(workspace, SCOPE_DIR_NAME, scopeKey);
-  const memoryDir = path.join(scopeDir, 'memory', 'sessions');
-  const sessionContextDir = path.join(scopeDir, 'memory', 'session-context');
-  const docsDir = path.join(scopeDir, 'documents');
-  const mediaDir = path.join(scopeDir, 'media');
-  const isNew = !fs.existsSync(scopeDir);
-
-  fs.mkdirSync(memoryDir, { recursive: true });
-  fs.mkdirSync(sessionContextDir, { recursive: true });
-  fs.mkdirSync(docsDir, { recursive: true });
-  fs.mkdirSync(mediaDir, { recursive: true });
+  const scopeRel = path.join(SCOPE_DIR_NAME, scopeKey);
+  // Every level is created or checked without following symlinks, so a folder
+  // that is already a link is refused. A swap racing this check is not covered
+  // (see plain-dirs.ts).
+  const isNew = !plainDirExistsSync(workspace, scopeRel);
+  const scopeDir = resolvePlainDirSync(workspace, scopeRel);
+  for (const sub of SCOPE_SUBDIRS) resolvePlainDirSync(workspace, path.join(scopeRel, sub));
 
   // Seed USER.md on first creation (skip for group scopes — groups aren't a person)
   if (isNew && senderInfo && !scopeKey.startsWith('group_')) {
@@ -181,7 +180,12 @@ export function ensureScopeDir(
       `- **First seen**: ${new Date().toISOString().split('T')[0]}\n\n` +
       `_This is a new user. Learn their preferences as you chat._\n`;
 
-    fs.writeFileSync(userMd, content, 'utf8');
+    // 'wx': never follow or overwrite something already at this path.
+    try {
+      fs.writeFileSync(userMd, content, { encoding: 'utf8', flag: 'wx' });
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== 'EEXIST') throw e;
+    }
   }
 }
 
