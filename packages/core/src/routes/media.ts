@@ -91,7 +91,7 @@ export const registerMediaRoutes: FastifyPluginAsync<{ mediaStore: MediaStore }>
   });
 
   // POST /api/v1/media/upload — upload a file to workspace/media (auth required)
-  app.post('/api/v1/media/upload', { preHandler: [requireRole('user')] }, async (request, reply) => {
+  app.post('/api/v1/media/upload', { preHandler: [requireRole('admin', 'user')] }, async (request, reply) => {
     const config = (request as any).ctx?.config as { agent?: { workspace?: string } } | undefined;
     const workspace = config?.agent?.workspace || process.cwd();
 
