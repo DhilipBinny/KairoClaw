@@ -41,6 +41,8 @@ export {
 export {
   deriveScopeKey,
   deriveGroupScopeKey,
+  isGroupScopeKey,
+  isSafeScopeKey,
   resolveScopedFile,
   getScopedMemoryDir,
   ensureScopeDir,

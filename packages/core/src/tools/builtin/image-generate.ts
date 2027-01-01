@@ -18,7 +18,7 @@ import {
 import type { GatewayConfig, ImageGenerationToolConfig, ToolExecutionContext } from '@agw/types';
 import {
   IMAGE_GEN_MAX_CONCURRENT, IMAGE_GEN_MAX_INPUT_IMAGES, IMAGE_GEN_MAX_TOTAL_INPUT_BYTES, IMAGE_GEN_TOOL_NAME,
-  IMAGE_GEN_TOOL_TIMEOUT_MARGIN_MS, SCOPE_DIR_NAME, SHARED_DIR,
+  IMAGE_GEN_TOOL_TIMEOUT_MARGIN_MS, MEDIA_DIR_NAME, SHARED_DIR,
 } from '../../constants.js';
 import { UsageRepository } from '../../db/repositories/usage.js';
 import type { DatabaseAdapter } from '../../db/index.js';
@@ -28,6 +28,7 @@ import type { UsageOutcome } from '../../constants.js';
 import { loadImageInput, totalInputBytes, ImageInputError } from '../../image-generation/inputs.js';
 import { imageGenerationLimits } from '../../image-generation/limits.js';
 import { createModuleLogger } from '../../observability/logger.js';
+import { resolveMediaDir, scopeMediaRelDir } from '../../agent/media-refs.js';
 
 const log = createModuleLogger('image-gen');
 
@@ -115,11 +116,8 @@ function safetyIdentifier(tenantId: string, userId: string | undefined): string 
  * (including into shared storage).
  */
 async function saveOutput(image: GeneratedImage, workspace: string, ctx: Ctx): Promise<{ filePath: string; relPath: string; fileName: string }> {
-  const relDir = ctx.scopeKey ? path.join(SCOPE_DIR_NAME, ctx.scopeKey, 'media') : path.join(SHARED_DIR, 'media');
-  await fs.promises.mkdir(path.join(workspace, relDir), { recursive: true });
-  const realWorkspace = await fs.promises.realpath(workspace);
-  const realDir = await fs.promises.realpath(path.join(workspace, relDir));
-  if (realDir !== path.join(realWorkspace, relDir)) throw new Error('Image output folder resolves outside its expected location');
+  const relDir = ctx.scopeKey ? scopeMediaRelDir(ctx.scopeKey) : path.join(SHARED_DIR, MEDIA_DIR_NAME);
+  const realDir = await resolveMediaDir(workspace, relDir);
   const fileName = `${OUTPUT_FILE_PREFIX}${Date.now()}-${crypto.randomBytes(4).toString('hex')}.${IMAGE_EXTENSION[image.mimeType]}`;
   const filePath = path.join(realDir, fileName);
   await fs.promises.writeFile(filePath, new Uint8Array(image.data), { mode: 0o600, flag: 'wx' });
