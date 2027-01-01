@@ -88,10 +88,14 @@ export class MessageRepository {
     await this.db.run('UPDATE messages SET content = ? WHERE id = ?', [content, id]);
   }
 
-  /** List messages in a session after a given message ID (for incremental processing). */
+  /**
+   * List messages in a session after a given message ID (for incremental processing).
+   * Ordered by id, not time: callers keep the id of the last row they handled as a
+   * cursor, so every row after it must come later in this order.
+   */
   async listSinceId(sessionId: string, sinceId: number): Promise<MessageRow[]> {
     return await this.db.query<MessageRow>(
-      'SELECT * FROM messages WHERE session_id = ? AND id > ? ORDER BY created_at ASC, id ASC',
+      'SELECT * FROM messages WHERE session_id = ? AND id > ? ORDER BY id ASC',
       [sessionId, sinceId],
     );
   }

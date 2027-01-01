@@ -48,7 +48,7 @@ function repoToSessionLister(db: DatabaseAdapter): SessionLister {
   const repo = new SessionRepository(db);
   return {
     listByTenant: (tenantId, limit) => repo.listByTenant(tenantId, limit),
-    update: (id, data) => repo.update(id, data),
+    mutateMetadata: (id, mutate, opts) => repo.mutateMetadata(id, mutate, opts),
   };
 }
 

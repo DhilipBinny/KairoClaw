@@ -16,7 +16,8 @@ import {
   type SessionMemoryState,
 } from '../session-memory.js';
 import type { GatewayConfig } from '@agw/types';
-import type { SessionRow } from '../../db/repositories/session.js';
+import { SessionRepository, type SessionRow } from '../../db/repositories/session.js';
+import { createTestDb } from '../../db/__tests__/test-db.js';
 
 // ── Test helpers ─────────────────────────────────────────
 
@@ -255,39 +256,27 @@ describe('loadSessionMemoryState', () => {
 });
 
 describe('saveSessionMemoryState', () => {
-  it('saves state to session metadata', async () => {
-    const state: SessionMemoryState = {
-      lastExtractedMessageId: 42,
-      tokensAtLastExtraction: 12500,
-      extractionCount: 3,
-    };
+  it('saves state to session metadata and keeps other keys', async () => {
+    const db = createTestDb();
+    await db.run(`INSERT INTO sessions (id, tenant_id, channel, metadata) VALUES ('sess-test-123', 'test-tenant', 'web', ?)`, [JSON.stringify({ existingField: 'kept' })]);
+    const repo = new SessionRepository(db as never);
+    const state: SessionMemoryState = { lastExtractedMessageId: 42, tokensAtLastExtraction: 12500, extractionCount: 3 };
 
-    let savedMetadata = '';
-    const mockSessionRepo = {
-      getById: vi.fn().mockResolvedValue(makeSessionRow({ existingField: 'kept' })),
-      updateMetadata: vi.fn().mockImplementation((_id: string, metadata: string) => {
-        savedMetadata = metadata;
-        return Promise.resolve();
-      }),
-    } as any;
+    await saveSessionMemoryState('sess-test-123', state, repo);
 
-    await saveSessionMemoryState('sess-test-123', state, mockSessionRepo);
-
-    expect(mockSessionRepo.updateMetadata).toHaveBeenCalledWith('sess-test-123', expect.any(String));
-
-    const parsed = JSON.parse(savedMetadata);
-    expect(parsed.sessionMemory).toEqual(state);
-    expect(parsed.existingField).toBe('kept'); // preserves existing metadata
+    const parsed = JSON.parse((await repo.getById('sess-test-123'))!.metadata);
+    expect([parsed.sessionMemory, parsed.existingField]).toEqual([state, 'kept']);
+    db.close();
   });
 
   it('handles missing session gracefully', async () => {
-    const mockSessionRepo = {
-      getById: vi.fn().mockResolvedValue(undefined),
-      updateMetadata: vi.fn(),
-    } as any;
+    const db = createTestDb();
+    const repo = new SessionRepository(db as never);
 
-    await saveSessionMemoryState('nonexistent', createInitialState(), mockSessionRepo);
-    expect(mockSessionRepo.updateMetadata).not.toHaveBeenCalled();
+    await expect(saveSessionMemoryState('nonexistent', createInitialState(), repo)).resolves.toBeUndefined();
+
+    expect(await repo.getById('nonexistent')).toBeUndefined();
+    db.close();
   });
 });
 
@@ -456,8 +445,8 @@ None
       callLLM: mockCallLLM,
     });
 
-    // State unchanged — extraction discarded
-    expect(result).toEqual(state);
+    // Cursor unchanged — extraction discarded and retried next turn
+    expect(result).toEqual({ ...state, pending: true });
     // No file written
     expect(readSessionMemory(tmpDir, null, 'sess-test')).toBe('');
   });

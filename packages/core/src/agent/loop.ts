@@ -87,16 +87,15 @@ import {
   type SessionMemoryState,
   createInitialState,
   loadSessionMemoryState,
-  saveSessionMemoryState,
   shouldExtractSessionMemory,
-  extractSessionMemory,
+  isSessionExtractionActive,
+  withSessionExtraction,
+  extractAndSaveSessionMemory,
 } from './session-memory.js';
 import { routeModel, stripModelOverride, type RoutingTier } from './router.js';
 import { routingTierMemory, routingMemoryKey } from './routing-memory.js';
 import { classifyError, logClassifiedError } from '@agw/provider-bridge';
 
-/** Sessions currently running memory extraction — prevents concurrent extraction races. */
-const _activeExtractions = new Set<string>();
 
 // Re-export from @agw/agent-core for backward compatibility
 export { sanitizeMessagesForLog, renderToolResultForLLM } from '@agw/agent-core';
@@ -671,49 +670,32 @@ function triggerMemoryExtraction(s: RunState, context: AgentContext): void {
   if (isGroupScope && userRole !== 'admin' && userRole !== 'power_user') return;
 
   const check = shouldExtractSessionMemory(s.totalInputTokens, s.sessionMemoryState, context.config);
-  if (!check.shouldExtract) {
-    if (s.sessionMemoryState.extractionCount === 0 && s.sessionRepo) {
-      saveSessionMemoryState(context.session.id, s.sessionMemoryState, s.sessionRepo).catch(() => {});
-    }
-    return;
-  }
+  if (!check.shouldExtract) return;
 
-  if (_activeExtractions.has(context.session.id)) {
+  const sessionId = context.session.id;
+  if (isSessionExtractionActive(sessionId)) {
     s.reqLog.debug({ category: 'memory' }, 'Session memory extraction already in progress — skipping');
     return;
   }
 
   s.reqLog.info({ reason: check.reason, category: 'memory' }, 'Session memory extraction triggered');
-  _activeExtractions.add(context.session.id);
-  const state = s.sessionMemoryState;
-
-  try {
-  extractSessionMemory({
-    sessionId: context.session.id,
+  withSessionExtraction(sessionId, () => extractAndSaveSessionMemory({
+    sessionId,
     scopeKey: context.scopeKey ?? null,
     db: context.db, config: context.config,
-    state, currentTokens: s.totalInputTokens,
+    currentTokens: s.totalInputTokens,
     callLLM: context.callLLM,
-  }).then((newState) => {
-    if (s.sessionRepo) {
-      saveSessionMemoryState(context.session.id, newState, s.sessionRepo).catch((e) => {
-        s.reqLog.warn({ err: e instanceof Error ? e.message : String(e) }, 'Failed to persist session memory state');
-      });
-    }
+  })).then((result) => {
+    // Profile extraction reads the notes; after a wholly failed run they are unchanged.
+    if (!result?.advanced) return undefined;
     return maybeExtractToProfile({
-      sessionId: context.session.id, channel: s.inbound.channel,
+      sessionId, channel: s.inbound.channel,
       scopeKey: context.scopeKey, db: context.db,
       config: context.config, callLLM: context.callLLM, minTurns: 5,
     });
   }).catch((e) => {
     s.reqLog.warn({ err: e instanceof Error ? e.message : String(e), category: 'memory' }, 'Session memory extraction or profile extraction failed');
-  }).finally(() => {
-    _activeExtractions.delete(context.session.id);
   });
-  } catch (e) {
-    _activeExtractions.delete(context.session.id);
-    s.reqLog.warn({ err: e instanceof Error ? e.message : String(e), category: 'memory' }, 'Session memory extraction setup failed');
-  }
 }
 
 // ─── Agent loop ─────────────────────────────────────────────

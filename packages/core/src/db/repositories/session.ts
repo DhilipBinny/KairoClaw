@@ -1,5 +1,22 @@
 import type { DatabaseAdapter } from '../index.js';
 import { SUBAGENT_CHAT_PREFIX } from '../../constants.js';
+import { KeyedMutex } from '../../queue/keyed-mutex.js';
+
+/**
+ * Serializes metadata read-modify-write per session across every repository
+ * instance in this process, so a title rename, a model override and a
+ * session-memory save cannot overwrite each other's keys.
+ */
+const metadataLocks = new KeyedMutex();
+
+function parseMetadata(raw: string | null | undefined): Record<string, unknown> {
+  try {
+    const parsed: unknown = JSON.parse(raw || '{}');
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed as Record<string, unknown> : {};
+  } catch {
+    return {};
+  }
+}
 
 export interface SessionRow {
   id: string;
@@ -102,6 +119,29 @@ export class SessionRepository {
    */
   async updateMetadata(id: string, metadata: string): Promise<void> {
     await this.db.run('UPDATE sessions SET metadata = ? WHERE id = ?', [metadata, id]);
+  }
+
+  /**
+   * Change some metadata keys and keep the rest. Reads the current row, applies
+   * `mutate`, and writes it back under the session's metadata lock. By default
+   * this is background bookkeeping (`updated_at` unchanged); pass `touch: true`
+   * when the change is chat activity. Returns false when the session is gone.
+   */
+  async mutateMetadata(
+    id: string,
+    mutate: (meta: Record<string, unknown>) => void,
+    opts: { touch?: boolean } = {},
+  ): Promise<boolean> {
+    return metadataLocks.run(id, async () => {
+      const row = await this.getById(id);
+      if (!row) return false;
+      const meta = parseMetadata(row.metadata);
+      mutate(meta);
+      const json = JSON.stringify(meta);
+      if (opts.touch) await this.update(id, { metadata: json });
+      else await this.updateMetadata(id, json);
+      return true;
+    });
   }
 
   async update(id: string, data: Partial<{ model: string; metadata: string; updated_at: string }>): Promise<void> {
