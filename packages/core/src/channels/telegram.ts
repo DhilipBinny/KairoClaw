@@ -20,13 +20,15 @@ const THINKING_DONE_LABEL = 'Thinking:';
 import { extractMedia } from '../media/detector.js';
 import type { MediaItem } from '../media/detector.js';
 import type { Context } from 'grammy';
+import type { Message } from 'grammy/types';
+import { buildReplyContext, extractReplySource, isAddressedToBot } from './telegram-reply.js';
 import type { GatewayConfig, InboundMessage, MediaAttachment } from '@agw/types';
 import type { DatabaseAdapter } from '../db/index.js';
 import { PendingSenderRepository } from '../db/repositories/pending-sender.js';
 import type { SecretsStore } from '../secrets/store.js';
 import type { Channel, AgentRunner } from './types.js';
 import { AgentQueue } from '../queue/index.js';
-import { splitMessage, appendModelIndicator, shouldShowModelIndicator } from './utils.js';
+import { splitMessage, appendModelIndicator, shouldShowModelIndicator, readBodyWithin } from './utils.js';
 import { markdownToTelegramHtml, thinkingToTelegramHtml } from './markdown.js';
 import { createModuleLogger, withTraceIdAsync } from '../observability/logger.js';
 import { sanitizeInput, detectPromptInjection, prefixInjectionWarning } from '@agw/security';
@@ -95,6 +97,8 @@ class TelegramChannel implements Channel {
     images: Array<{ data: string; mimeType: string; filename?: string }>;
     caption: string;
     ctx: Context;
+    /** The album item that replies to a message, if any; any item may carry it. */
+    replyMessage?: Message;
     timer: ReturnType<typeof setTimeout>;
   }>();
   private static readonly MEDIA_GROUP_DEBOUNCE_MS = 500;
@@ -118,14 +122,20 @@ class TelegramChannel implements Channel {
     caption: string,
   ): void {
     const existing = this.mediaGroupBuffer.get(mediaGroupId);
+    const replyMessage = ctx.message?.reply_to_message ? ctx.message : undefined;
     if (existing) {
       existing.images.push(image);
-      if (caption && !existing.caption) existing.caption = caption;
+      // The captioned item decides mentions in groups, so handle the album through it.
+      if (caption && !existing.caption) {
+        existing.caption = caption;
+        existing.ctx = ctx;
+      }
+      existing.replyMessage ??= replyMessage;
       clearTimeout(existing.timer);
       existing.timer = setTimeout(() => this.flushMediaGroup(mediaGroupId), TelegramChannel.MEDIA_GROUP_DEBOUNCE_MS);
     } else {
       const timer = setTimeout(() => this.flushMediaGroup(mediaGroupId), TelegramChannel.MEDIA_GROUP_DEBOUNCE_MS);
-      this.mediaGroupBuffer.set(mediaGroupId, { images: [image], caption, ctx, timer });
+      this.mediaGroupBuffer.set(mediaGroupId, { images: [image], caption, ctx, replyMessage, timer });
     }
   }
 
@@ -135,7 +145,7 @@ class TelegramChannel implements Channel {
     this.mediaGroupBuffer.delete(mediaGroupId);
 
     const text = group.caption || `What's in ${group.images.length === 1 ? 'this image' : `these ${group.images.length} images`}?`;
-    this.handleMessage(group.ctx, text, group.images).catch((e) => {
+    this.handleMessage(group.ctx, text, group.images, group.replyMessage).catch((e) => {
       log.error({ err: e instanceof Error ? e.message : String(e), mediaGroupId }, 'Failed to handle media group');
     });
   }
@@ -362,7 +372,12 @@ class TelegramChannel implements Channel {
 
   // ── Message handling ─────────────────────────────────────
 
-  private async handleMessage(ctx: Context, overrideText?: string, images?: Array<{ data: string; mimeType: string; filename?: string }>): Promise<void> {
+  private async handleMessage(
+    ctx: Context,
+    overrideText?: string,
+    images?: Array<{ data: string; mimeType: string; filename?: string }>,
+    replyMessage?: Message,
+  ): Promise<void> {
     return withTraceIdAsync(async () => {
     if (!ctx.from || !ctx.chat || !ctx.message) return;
     if (!this.runner) return;
@@ -413,11 +428,7 @@ class TelegramChannel implements Channel {
       }
 
       if (cfg.groupRequireMention && this.bot) {
-        const botInfo = this.bot.botInfo;
-        const text = ctx.message.text || ctx.message.caption || '';
-        const mentioned = botInfo.username ? text.includes(`@${botInfo.username}`) : false;
-        const replied = ctx.message.reply_to_message?.from?.id === botInfo.id;
-        if (!mentioned && !replied) return;
+        if (!isAddressedToBot(ctx.message, replyMessage, this.bot.botInfo)) return;
       }
 
       // Per-user check inside groups: sender must be in allowFrom
@@ -449,6 +460,11 @@ class TelegramChannel implements Channel {
       msgText = prefixInjectionWarning(msgText, injection.patterns);
     }
 
+    const replySource = extractReplySource(replyMessage ?? ctx.message, this.bot?.botInfo?.id);
+    const replyContext = replySource
+      ? await buildReplyContext(replySource, (fileId, maxBytes) => this.downloadFileAsBase64(fileId, maxBytes))
+      : undefined;
+
     const inbound: InboundMessage = {
       text: msgText,
       channel: 'telegram',
@@ -458,10 +474,14 @@ class TelegramChannel implements Channel {
       senderName:
         [ctx.from.first_name, ctx.from.last_name].filter(Boolean).join(' ') || 'Unknown',
       ...(images && images.length > 0 ? { images } : {}),
+      ...(replyContext ? { replyContext } : {}),
     };
 
     log.info(
-      { sender: inbound.senderName, chat: chatType, text: inbound.text.slice(0, 80) },
+      {
+        sender: inbound.senderName, chat: chatType, text: inbound.text.slice(0, 80),
+        ...(replyContext ? { replyTo: replyContext.fromAssistant ? 'assistant' : 'other', replyImage: !!replyContext.images } : {}),
+      },
       'Telegram message',
     );
 
@@ -683,20 +703,21 @@ class TelegramChannel implements Channel {
    * Download a Telegram file and return its contents as a base64 string.
    * Returns null if the download fails.
    */
-  private async downloadFileAsBase64(fileId: string): Promise<string | null> {
+  private async downloadFileAsBase64(fileId: string, maxBytes?: number): Promise<string | null> {
     if (!this.bot) return null;
     try {
       const file = await this.bot.api.getFile(fileId);
       const filePath = file.file_path;
       if (!filePath) return null;
+      if (maxBytes !== undefined && file.file_size !== undefined && file.file_size > maxBytes) return null;
 
       const token = this.resolvedBotToken;
       const url = `https://api.telegram.org/file/bot${token}/${filePath}`;
       const res = await fetch(url, { signal: AbortSignal.timeout(30_000) });
       if (!res.ok) return null;
 
-      const buffer = Buffer.from(await res.arrayBuffer());
-      return buffer.toString('base64');
+      const buffer = maxBytes === undefined ? Buffer.from(await res.arrayBuffer()) : await readBodyWithin(res, maxBytes);
+      return buffer ? buffer.toString('base64') : null;
     } catch (e: unknown) {
       const errMsg = e instanceof Error ? e.message : String(e);
       log.error({ err: errMsg }, 'Failed to download Telegram file as base64');
