@@ -40,6 +40,7 @@ import { checkAndCompact, compactSession } from './compaction.js';
 import { handleSlashCommand } from './slash-commands.js';
 import { IMAGE_GEN_TOOL_NAME, MAX_TOOL_RESULT_CHARS, MAX_TOTAL_TOOL_RESULTS, TOOL_LOOP_THRESHOLD } from '../constants.js';
 import { SubAgentRegistry } from './subagent-registry.js';
+import { addHistoryMediaNotes, generatedMediaRef, mediaNote, saveUploadedImages, type MediaRef, type MediaScope } from './media-refs.js';
 import { SUBAGENT_PENDING_MARKER } from '../tools/builtin/subagent.js';
 import { getModelCapabilities } from '@agw/provider-bridge';
 import { createModuleLogger, getTraceId } from '../observability/logger.js';
@@ -197,6 +198,8 @@ interface RunState {
   fullText: string;
   finalThinkingText: string | null;
   collectedMedia: MediaAttachment[];
+  /** Images image_generate saved for this reply, recorded on the persisted assistant message. */
+  generatedMediaRefs: MediaRef[];
   toolCallCounts: Map<string, number>;
   subagentRegistry: SubAgentRegistry;
   sessionMemoryState: SessionMemoryState | null;
@@ -268,47 +271,9 @@ async function runSessionStartHooksStage(
 }
 
 
-// ─── Stage: Save images to disk ──────────────────────────────
-
-/** File extensions for uploaded images, by MIME type; anything else is saved as .jpg. */
-const UPLOAD_IMAGE_EXTENSIONS: Record<string, string> = {
-  'image/png': 'png', 'image/jpeg': 'jpg', 'image/webp': 'webp', 'image/gif': 'gif',
-};
-const DEFAULT_UPLOAD_IMAGE_EXTENSION = 'jpg';
-
-async function saveImagesToDisk(
-  inbound: InboundMessage,
-  config: GatewayConfig,
-  userIdStr: string,
-): Promise<{ fileNames: string[]; relDir: string }> {
-  const safeUserId = userIdStr.replace(/[^a-zA-Z0-9_\-]/g, '_');
-  const relDir = path.join('scopes', safeUserId, 'media');
-  if (!inbound.images || inbound.images.length === 0) return { fileNames: [], relDir };
-  const mediaDir = path.join(config.agent.workspace, relDir);
-  fs.mkdirSync(mediaDir, { recursive: true });
-  const fileNames: string[] = [];
-  for (const img of inbound.images) {
-    const ext = UPLOAD_IMAGE_EXTENSIONS[img.mimeType ?? ''] ?? DEFAULT_UPLOAD_IMAGE_EXTENSION;
-    const filename = `${Date.now()}-${Math.random().toString(36).slice(2, 6)}.${ext}`;
-    try {
-      fs.writeFileSync(path.join(mediaDir, filename), Buffer.from(img.data, 'base64'));
-      fileNames.push(filename);
-    } catch { /* non-fatal */ }
-  }
-  return { fileNames, relDir };
-}
-
-/**
- * Tell the model where the user's attached images were saved, so tools (e.g.
- * image editing) can open them. Only when the caller's file scope can read
- * that folder: in group chats the scope is the group, not the sender.
- */
-function attachedImagesNote(saved: { fileNames: string[]; relDir: string }, context: AgentContext): string {
-  if (saved.fileNames.length === 0) return '';
-  const readable = context.user?.role === 'admin' || saved.relDir === path.join('scopes', context.scopeKey ?? '', 'media');
-  if (!readable) return '';
-  const paths = saved.fileNames.map(name => path.join(saved.relDir, name)).join(', ');
-  return `\n\n[Attached images saved at: ${paths}]`;
+/** Where this conversation's images are saved: the group's scope in a group chat, else the user's. */
+function mediaScopeOf(context: AgentContext): MediaScope {
+  return { workspace: context.config.agent.workspace, scopeKey: context.scopeKey };
 }
 
 // ─── Stage: Execute a single tool call ───────────────────────
@@ -340,6 +305,10 @@ function collectToolMedia(result: unknown, toolName: string, s: RunState, contex
         }
         const attachment = item as MediaAttachment;
         s.collectedMedia.push(attachment);
+        if (toolName === IMAGE_GEN_TOOL_NAME) {
+          const ref = generatedMediaRef(attachment, mediaScopeOf(context));
+          if (ref) s.generatedMediaRefs.push(ref);
+        }
         if (callbacks.onMedia) {
           try { callbacks.onMedia(attachment); } catch { /* ignore */ }
         }
@@ -634,6 +603,7 @@ async function persistResults(s: RunState, context: AgentContext): Promise<void>
     if (s.collectedMedia.length > 0) {
       msgMetadata.media = s.collectedMedia.map(m => ({ type: m.type, fileName: m.fileName, mimeType: m.mimeType }));
     }
+    if (s.generatedMediaRefs.length > 0) msgMetadata.mediaRefs = s.generatedMediaRefs;
     await s.messageRepo.create({
       sessionId: context.session.id, tenantId: context.tenantId,
       role: 'assistant', content: s.fullText || '',
@@ -821,10 +791,10 @@ export async function runAgent(
   const caps = getModelCapabilities(model, config);
   const systemPrompt = buildSystemPrompt(config, tools, context.scopeKey, inbound.channel, session.id, hasContextSummary, { supportsVision: caps.supportsVision });
   const history: Message[] = historyRows.map(rowToMessage);
+  addHistoryMediaNotes(historyRows, history, mediaScopeOf(context));
   // ── Save images + persist user message ──────────────────
-  const savedImages = await saveImagesToDisk(inbound, config, context.user?.id || 'anonymous');
-  const savedImagePaths = savedImages.fileNames;
-  const imagesNote = attachedImagesNote(savedImages, context);
+  const uploadRefs = await saveUploadedImages(inbound.images, mediaScopeOf(context));
+  const imagesNote = mediaNote(uploadRefs);
   const userText = inbound.text + imagesNote;
   const userContent = buildUserContent(userText, inbound.images, caps.supportsVision, sniffBase64Mime);
   const messages = normalizeMessages(history, userContent);
@@ -836,7 +806,7 @@ export async function runAgent(
     metadata: JSON.stringify({
       channel: inbound.channel, sender: inbound.senderName,
       ...(inbound.images && inbound.images.length > 0 ? { imageCount: inbound.images.length } : {}),
-      ...(savedImagePaths.length > 0 ? { images: savedImagePaths } : {}),
+      ...(uploadRefs.length > 0 ? { images: uploadRefs.map(r => r.fileName), mediaRefs: uploadRefs } : {}),
     }),
   }) : null;
 
@@ -858,7 +828,7 @@ export async function runAgent(
     inbound, model, messages, tools, systemPrompt, caps,
     totalInputTokens: 0, totalOutputTokens: 0,
     fullText: '', finalThinkingText: null,
-    collectedMedia: [], toolCallCounts: new Map(),
+    collectedMedia: [], generatedMediaRefs: [], toolCallCounts: new Map(),
     subagentRegistry: new SubAgentRegistry(),
     sessionMemoryState, userMsgResult,
     totalContentSize: initialContentSize,
@@ -945,7 +915,9 @@ export async function runAgent(
             reqLog.info('Stage 2: Forcing hard compaction');
             await compactSession(session.id, tenantId, model, db, config, (a) => context.callLLM({ ...a, signal: context.signal }), context.scopeKey);
             const freshRows = await s.messageRepo.listBySession(session.id);
-            s.messages.splice(0, s.messages.length, ...freshRows.map(rowToMessage));
+            const freshMessages = freshRows.map(rowToMessage);
+            addHistoryMediaNotes(freshRows, freshMessages, mediaScopeOf(context));
+            s.messages.splice(0, s.messages.length, ...freshMessages);
             s.totalContentSize = s.messages.reduce((sum, m) => sum + contentLen(m.content), 0);
             // Compaction rewrote the table (delete-all + re-insert with new ids),
             // so this turn's rows no longer exist as a contiguous suffix and the
