@@ -53,6 +53,8 @@ import { databaseUrlFromEnv } from '../config/bootstrap-env.js';
 const MIGRATE_TABLES = [
   'tenants',
   'users',
+  // Pending first-run setup; the next boot rotates its token.
+  'setup_tokens',
   'sessions',
   'messages',
   'tool_calls',

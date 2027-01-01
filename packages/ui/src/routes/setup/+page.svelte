@@ -1,33 +1,100 @@
 <script lang="ts">
-  import { login, testProvider, saveProviderCredentials } from '$lib/api';
-  import { setUser } from '$lib/stores/auth.svelte';
+  import { onMount } from 'svelte';
+  import { ApiError, getHealth, login, redeemSetup, testProvider, saveProviderCredentials } from '$lib/api';
+  import { generateAdminApiKey } from '$lib/setup-key';
+  import { getIsAuthenticated, setUser } from '$lib/stores/auth.svelte';
   import { goto } from '$app/navigation';
 
+  const STEPS = [0, 1, 2, 3, 4];
+  const MAX_NAME_LENGTH = 100;
+
   let step = $state(0);
+  let setupExpired = $state(false);
+  // Setup sends the setup token and the new permanent key, so it runs only in a
+  // secure context: HTTPS, or localhost (e.g. through an SSH tunnel).
+  let insecureContext = $state(typeof window !== 'undefined' && !window.isSecureContext);
+  const DEFAULT_HTTP_PORT = '80';
+  const serverPort = typeof window !== 'undefined' ? (window.location.port || DEFAULT_HTTP_PORT) : DEFAULT_HTTP_PORT;
 
-  // Step 1: API key
+  // Step 1: setup token + admin name. The token lives only in this component.
+  let setupToken = $state('');
+  let adminName = $state('Admin');
+
+  // Step 2: permanent key generated in the browser
   let apiKey = $state('');
-  let authError = $state('');
-  let authLoading = $state(false);
+  let keySaved = $state(false);
+  let keyCopied = $state(false);
+  let setupError = $state('');
+  let setupLoading = $state(false);
 
-  // Step 2: Provider
+  // Step 3: Provider
   let providerKey = $state('');
   let providerLoading = $state(false);
   let providerError = $state('');
   let providerSuccess = $state(false);
   let providerModels = $state<Array<{ id: string; name: string }>>([]);
 
-  async function handleLogin() {
-    authError = '';
-    authLoading = true;
+  onMount(() => {
+    insecureContext = !window.isSecureContext;
+    getHealth().then((health) => {
+      if (health.firstRun) {
+        setupExpired = !!health.setupExpired;
+      } else {
+        goto(getIsAuthenticated() ? '/' : '/login');
+      }
+    }).catch(() => { /* stay on the page; the setup request reports errors */ });
+    return () => { setupToken = ''; apiKey = ''; };
+  });
+
+  function continueToKey() {
+    if (insecureContext) return;
+    if (!apiKey) apiKey = generateAdminApiKey();
+    setupError = '';
+    step = 2;
+  }
+
+  async function copyKey() {
+    try {
+      await navigator.clipboard.writeText(apiKey);
+      keyCopied = true;
+    } catch {
+      keyCopied = false;
+    }
+  }
+
+  /**
+   * If an earlier attempt committed but its response was lost, the token is
+   * spent and the generated key already works: sign in with it instead.
+   */
+  async function recoverWithSavedKey(): Promise<boolean> {
     try {
       const result = await login(apiKey);
-      setUser(result.user);
-      step = 2;
+      setUser({ id: result.user.id, name: result.user.name, role: result.user.role });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  async function handleCreateAdmin() {
+    if (insecureContext) return;
+    setupError = '';
+    setupLoading = true;
+    try {
+      const result = await redeemSetup({ token: setupToken.trim(), name: adminName.trim(), apiKey });
+      setUser({ id: result.user.id, name: result.user.name, role: result.user.role });
+      setupToken = '';
+      step = 3;
     } catch (e: unknown) {
-      authError = e instanceof Error ? e.message : 'Invalid API key';
+      const clientError = e instanceof ApiError && (e.status === 400 || e.status === 429);
+      if (!clientError && await recoverWithSavedKey()) {
+        setupToken = '';
+        step = 3;
+        return;
+      }
+      setupError = e instanceof Error ? e.message : 'Setup failed';
     } finally {
-      authLoading = false;
+      setupLoading = false;
     }
   }
 
@@ -60,6 +127,14 @@
   }
 </script>
 
+{#snippet insecureNotice()}
+  <div class="step-error">
+    Setup is disabled on this connection: the setup token and your new admin key would travel unencrypted.
+    Open this page over HTTPS, or on the server itself at <code>http://localhost:{serverPort}/setup</code>.
+    From another machine, tunnel with <code>ssh -L {serverPort}:localhost:{serverPort} your-server</code> and open that localhost address.
+  </div>
+{/snippet}
+
 <svelte:head>
   <title>Setup - Kairo</title>
 </svelte:head>
@@ -71,7 +146,7 @@
   <div class="setup-card">
     <!-- Progress dots -->
     <div class="progress-dots">
-      {#each [0, 1, 2, 3] as i}
+      {#each STEPS as i}
         <span class="dot" class:active={step === i} class:done={step > i}></span>
       {/each}
     </div>
@@ -85,47 +160,82 @@
         </div>
         <h1 class="setup-title">Welcome to Kairo</h1>
         <p class="setup-desc">Your personal AI gateway. Let's get you set up in a few quick steps.</p>
-        <button class="btn btn-primary setup-btn" onclick={() => { step = 1; }}>
+        {#if insecureContext}
+          {@render insecureNotice()}
+        {/if}
+        <button class="btn btn-primary setup-btn" onclick={() => { step = 1; }} disabled={insecureContext}>
           Get Started
         </button>
       </div>
 
-    <!-- Step 1: API Key -->
+    <!-- Step 1: Setup token -->
     {:else if step === 1}
       <div class="step">
-        <h2 class="step-title">Sign In</h2>
-        <p class="step-desc">Enter your admin API key to continue.</p>
+        <h2 class="step-title">Create the Admin Account</h2>
+        <p class="step-desc">Enter the one-time setup token printed in the server console at startup.</p>
+        {#if insecureContext}
+          {@render insecureNotice()}
+        {/if}
+        {#if setupExpired}
+          <div class="step-error">This setup token has expired. Restart the server to print a new one.</div>
+        {/if}
         <div class="step-field">
-          <label class="label" for="setup-key">Admin API Key</label>
+          <label class="label" for="setup-token">Setup Token</label>
           <input
-            id="setup-key"
+            id="setup-token"
             type="password"
             class="input"
-            bind:value={apiKey}
-            placeholder="agw_sk_..."
+            bind:value={setupToken}
+            placeholder="agw_setup_..."
             autocomplete="off"
-            disabled={authLoading}
-            onkeydown={(e) => { if (e.key === 'Enter') handleLogin(); }}
+            disabled={insecureContext}
           />
-          <p class="step-field-hint">
-            Check your server logs for the key printed under "FIRST RUN":
-          </p>
+          <p class="step-field-hint">Find it under "FIRST RUN" in the server output:</p>
           <ul class="step-field-hints">
             <li><strong>Docker:</strong> <code>docker logs kairo</code></li>
-            <li><strong>Local:</strong> Check the terminal where you ran <code>startup.sh</code></li>
-            <li><strong>Cloud (Railway, Render, RunPod):</strong> Set <code>AGW_ADMIN_KEY</code> in your platform's environment variables before deploying, then use that value here</li>
+            <li><strong>Local:</strong> the terminal where you started the server</li>
+            <li>It works once and expires after 15 minutes. Restart the server for a new one.</li>
           </ul>
         </div>
-        {#if authError}
-          <div class="step-error">{authError}</div>
-        {/if}
-        <button class="btn btn-primary setup-btn" onclick={handleLogin} disabled={!apiKey.trim() || authLoading}>
-          {authLoading ? 'Connecting...' : 'Continue'}
+        <div class="step-field">
+          <label class="label" for="setup-name">Your Name</label>
+          <input id="setup-name" type="text" class="input" bind:value={adminName} maxlength={MAX_NAME_LENGTH} autocomplete="name" disabled={insecureContext} />
+        </div>
+        <button class="btn btn-primary setup-btn" onclick={continueToKey} disabled={insecureContext || !setupToken.trim() || !adminName.trim()}>
+          Continue
         </button>
       </div>
 
-    <!-- Step 2: Provider -->
+    <!-- Step 2: Save the permanent key -->
     {:else if step === 2}
+      <div class="step">
+        <h2 class="step-title">Save Your API Key</h2>
+        <p class="step-desc">This is your permanent admin key. It signs you in from now on and is not shown again.</p>
+        {#if insecureContext}
+          {@render insecureNotice()}
+        {/if}
+        <div class="step-field">
+          <label class="label" for="setup-key">Admin API Key</label>
+          <input id="setup-key" type="text" class="input key-output" value={apiKey} readonly />
+          <button class="btn copy-btn" onclick={copyKey}>{keyCopied ? 'Copied' : 'Copy'}</button>
+        </div>
+        <label class="key-saved">
+          <input type="checkbox" bind:checked={keySaved} disabled={setupLoading} />
+          I have saved this key somewhere safe
+        </label>
+        {#if setupError}
+          <div class="step-error">{setupError}</div>
+        {/if}
+        <div class="step-actions">
+          <button class="btn" onclick={() => { step = 1; }} disabled={setupLoading}>Back</button>
+          <button class="btn btn-primary setup-btn" onclick={handleCreateAdmin} disabled={insecureContext || !keySaved || setupLoading}>
+            {setupLoading ? 'Creating...' : 'Create Admin'}
+          </button>
+        </div>
+      </div>
+
+    <!-- Step 3: Provider -->
+    {:else if step === 3}
       <div class="step">
         <h2 class="step-title">Connect a Provider</h2>
         <p class="step-desc">Add an API key for your LLM provider. You can configure more providers later in Settings.</p>
@@ -151,9 +261,9 @@
           </div>
         {/if}
         <div class="step-actions">
-          <button class="btn" onclick={() => { step = 3; }}>Skip</button>
+          <button class="btn" onclick={() => { step = 4; }}>Skip</button>
           {#if providerSuccess}
-            <button class="btn btn-primary setup-btn" onclick={() => { step = 3; }}>Continue</button>
+            <button class="btn btn-primary setup-btn" onclick={() => { step = 4; }}>Continue</button>
           {:else}
             <button class="btn btn-primary setup-btn" onclick={handleTestProvider} disabled={!providerKey.trim() || providerLoading}>
               {providerLoading ? 'Testing...' : 'Test & Save'}
@@ -162,8 +272,8 @@
         </div>
       </div>
 
-    <!-- Step 3: Done -->
-    {:else if step === 3}
+    <!-- Step 4: Done -->
+    {:else if step === 4}
       <div class="step">
         <div class="done-check">
           <svg width="48" height="48" viewBox="0 0 24 24" fill="none" stroke="var(--green)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
@@ -271,10 +381,11 @@
   .step-field { text-align: left; margin-bottom: 20px; }
   .step-field .label { display: block; font-size: 13px; font-weight: 500; margin-bottom: 6px; color: var(--text-secondary); }
   .step-field-hint { font-size: 12px; color: var(--text-muted); margin-top: 10px; line-height: 1.5; }
-  .step-field-hint code, .step-field-hints code { font-size: 11px; background: var(--bg-raised); padding: 2px 6px; border-radius: 3px; color: var(--text-primary); }
+  .step-field-hints code { font-size: 11px; background: var(--bg-raised); padding: 2px 6px; border-radius: 3px; color: var(--text-primary); }
   .step-field-hints { font-size: 12px; color: var(--text-muted); margin: 6px 0 0; padding-left: 18px; line-height: 1.8; }
   .step-field-hints strong { color: var(--text-secondary); font-weight: 600; }
 
+  .step-error code { font-size: 11px; background: var(--bg-raised); padding: 1px 5px; border-radius: 3px; }
   .step-error {
     padding: 10px 14px;
     background: var(--red-subtle);
@@ -301,6 +412,10 @@
   .step-actions .btn { flex: 1; padding: 10px; font-size: 14px; }
 
   .done-check { margin-bottom: 20px; }
+
+  .key-output { font-family: var(--font-mono, monospace); font-size: 12px; }
+  .copy-btn { margin-top: 8px; width: 100%; }
+  .key-saved { display: flex; align-items: center; gap: 8px; font-size: 13px; color: var(--text-secondary); margin-bottom: 20px; text-align: left; }
 
   @keyframes fadeIn { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: translateY(0); } }
   @keyframes fadeInScale { from { opacity: 0; transform: scale(0.96); } to { opacity: 1; transform: scale(1); } }

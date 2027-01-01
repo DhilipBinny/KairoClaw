@@ -69,7 +69,18 @@ cd KairoClaw
 docker compose up -d
 ```
 
-Open **http://localhost:18181**, paste your API key, and start chatting. Works with **Anthropic** (Claude), **OpenAI** (GPT-4o), or **Ollama** (local models).
+Open **http://localhost:18181/setup** and enter the one-time setup token printed in the server output (`docker logs kairo`, under "FIRST RUN"). The setup page creates your admin account and a permanent API key for you to save; the token works once and expires after 15 minutes (restart the server for a new one). Container and service logs keep that console line, so restrict who can read them until setup is done. Then start chatting.
+
+Setup only runs over HTTPS or on `localhost`, because the setup token and your new admin key would otherwise cross the network unencrypted. To set up a remote server without HTTPS yet, tunnel to it and use the localhost address:
+
+```bash
+ssh -L 18181:localhost:18181 your-server
+# then open http://localhost:18181/setup on your own machine
+```
+
+Works with **Anthropic** (Claude), **OpenAI** (GPT-4o), or **Ollama** (local models).
+
+> **Upgrading an existing install?** Nothing changes: your admin key keeps working. `AGW_ADMIN_KEY` / `AGW_ADMIN_KEY_FILE` is now deprecated. After confirming you can sign in with your key, save it somewhere safe and remove the variable or its mounted secret; rotate the key from **Admin → Users** if you like. Keep `AGW_MASTER_KEY` — it has a separate purpose.
 
 ### Bare Metal
 

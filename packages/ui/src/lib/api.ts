@@ -120,12 +120,31 @@ export async function login(apiKey: string): Promise<{ user: { id: string; name:
   return result;
 }
 
+export interface SetupRequest {
+  token: string;
+  name: string;
+  apiKey: string;
+}
+
+/**
+ * Redeem the one-time setup token and create the first admin with a key the
+ * browser generated. On success that key becomes the stored credential.
+ */
+export async function redeemSetup(body: SetupRequest): Promise<{ user: { id: string; name: string; role: string; email: string | null }; tenantId: string }> {
+  const result = await request<{ user: { id: string; name: string; role: string; email: string | null }; tenantId: string }>('/auth/setup', {
+    method: 'POST',
+    body,
+  });
+  setApiKey(body.apiKey);
+  return result;
+}
+
 export async function getMe(): Promise<{ user: { id: string; name: string; role: string } }> {
   return request('/auth/me');
 }
 
 // ── Health ────────────────────────────────
-export async function getHealth(): Promise<{ status: string; version: string; uptime: number; model: string; firstRun?: boolean }> {
+export async function getHealth(): Promise<{ status: string; version: string; uptime: number; model: string; firstRun?: boolean; setupExpired?: boolean }> {
   return request('/health');
 }
 

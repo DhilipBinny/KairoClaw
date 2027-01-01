@@ -4,6 +4,7 @@ import { dirname, resolve } from 'node:path';
 import type { FastifyPluginAsync } from 'fastify';
 import type { SecretsStore } from '../secrets/store.js';
 import { getDb } from './utils.js';
+import { getSetupStatus } from '../auth/setup.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const pkg = JSON.parse(readFileSync(resolve(__dirname, '../../package.json'), 'utf8')) as { version: string };
@@ -25,15 +26,19 @@ export const registerHealthRoutes: FastifyPluginAsync<{ secretsStore?: SecretsSt
     // Database connectivity check
     let dbOk = true;
     let firstRun = false;
+    let setupExpired = false;
     let totalUsers = 0;
     let activeUsers = 0;
     try {
       const userCount = await db.get<{ count: number }>('SELECT COUNT(*) as count FROM users');
       const activeCount = await db.get<{ count: number }>('SELECT COUNT(*) as count FROM users WHERE active = 1');
-      const sessionCount = await db.get<{ count: number }>('SELECT COUNT(*) as count FROM sessions');
       totalUsers = userCount?.count ?? 0;
       activeUsers = activeCount?.count ?? 0;
-      firstRun = totalUsers <= 1 && (sessionCount?.count ?? 0) === 0;
+      // First run only while a fresh installation awaits its setup token, never
+      // inferred from user or session counts.
+      const setup = await getSetupStatus(db);
+      firstRun = setup.pending;
+      setupExpired = setup.expired;
     } catch {
       dbOk = false;
       warnings.push('Database connection failed');
@@ -58,6 +63,7 @@ export const registerHealthRoutes: FastifyPluginAsync<{ secretsStore?: SecretsSt
       model: (config as Record<string, Record<string, string>>)?.model?.primary || 'not configured',
       database: dbOk ? 'connected' : 'disconnected',
       firstRun,
+      ...(setupExpired ? { setupExpired } : {}),
       users: { total: totalUsers, active: activeUsers },
       ...(warnings.length > 0 ? { warnings } : {}),
     };
