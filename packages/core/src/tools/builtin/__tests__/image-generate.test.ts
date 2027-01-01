@@ -75,6 +75,53 @@ describe('image_generate tool', () => {
     expect(row!.cost_usd).toBeGreaterThan(0);
   });
 
+  it('ties the image charge to the chat session that asked for it', async () => {
+    stubOpenAI();
+
+    await tool.executor({ prompt: 'a lighthouse' }, ctx() as never);
+
+    const row = await db.get<{ session_id: string | null }>('SELECT session_id FROM usage_records');
+    expect(row?.session_id).toBe('session-1');
+  });
+
+  it('ties a possibly billed failure to the chat session too', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => { throw new Error('socket hang up'); }));
+
+    await tool.executor({ prompt: 'a lighthouse' }, ctx() as never);
+
+    const row = await db.get<{ session_id: string | null; outcome: string }>('SELECT session_id, outcome FROM usage_records');
+    expect(row).toEqual({ session_id: 'session-1', outcome: 'uncertain' });
+  });
+
+  it('accepts the declared Session shape, which names the id sessionId', async () => {
+    stubOpenAI();
+
+    await tool.executor({ prompt: 'a lighthouse' }, ctx({ session: { sessionId: 'session-1' } }) as never);
+
+    const row = await db.get<{ session_id: string | null }>('SELECT session_id FROM usage_records');
+    expect(row?.session_id).toBe('session-1');
+  });
+
+  it('still records the charge when there is no session (e.g. a direct tool call)', async () => {
+    stubOpenAI();
+
+    await tool.executor({ prompt: 'a lighthouse' }, ctx({ session: undefined }) as never);
+
+    const row = await db.get<{ session_id: string | null }>('SELECT session_id FROM usage_records');
+    expect(row?.session_id).toBeNull();
+  });
+
+  it('keeps image spend and drops only the session link when the conversation is deleted', async () => {
+    stubOpenAI();
+    await tool.executor({ prompt: 'a lighthouse' }, ctx() as never);
+
+    await new SessionRepository(db as never).deleteWithCascade('session-1');
+
+    const row = await db.get<{ session_id: string | null; cost_usd: number }>('SELECT session_id, cost_usd FROM usage_records');
+    expect(row?.session_id).toBeNull();
+    expect(row!.cost_usd).toBeGreaterThan(0);
+  });
+
   it('keeps image spend when the conversation is deleted', async () => {
     stubOpenAI();
     await tool.executor({ prompt: 'a lighthouse' }, ctx() as never);
