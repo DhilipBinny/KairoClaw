@@ -28,7 +28,7 @@ export function setCompactionLogger(logger: AgwLogger): void {
 // ─── MessageWriter interface ─────────────────────────────────
 
 export interface MessageWriter {
-  create(msg: { sessionId: string; tenantId: string; role: string; content: string; toolCalls?: string; toolCallId?: string; metadata?: string }): Promise<{ id: number }>;
+  create(msg: { sessionId: string; tenantId: string; role: string; content: string; toolCalls?: string; toolCallId?: string; thinkingBlocks?: string; metadata?: string }): Promise<{ id: number }>;
   deleteBySession(sessionId: string): Promise<void>;
   updateContent(id: number, content: string): Promise<void>;
 }
@@ -695,6 +695,7 @@ export async function compactSession(
         content: msg.content,
         toolCalls: msg.tool_calls ?? undefined,
         toolCallId: msg.tool_call_id ?? undefined,
+        thinkingBlocks: msg.thinking_blocks ?? undefined,
         metadata: msg.metadata ?? undefined,
       });
     }

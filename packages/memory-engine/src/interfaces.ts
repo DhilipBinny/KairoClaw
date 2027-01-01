@@ -11,6 +11,7 @@ export interface MessageRow {
   content: string;
   tool_calls: string | null;
   tool_call_id: string | null;
+  thinking_blocks?: string | null;
   metadata: string | null;
   created_at: string;
 }
