@@ -553,11 +553,19 @@ async function main(): Promise<void> {
     const scopeKey = isGroupChat
       ? deriveGroupScopeKey(inbound.channel, chatIdStr)
       : deriveScopeKey(inbound.channel, inbound.userId, resolvedUser?.id);
-    if (scopeKey) ensureScopeDir(config.agent.workspace, scopeKey, {
-      name: inbound.senderName,
-      channel: inbound.channel,
-      userId: inbound.userId,
-    });
+    if (scopeKey) {
+      try {
+        ensureScopeDir(config.agent.workspace, scopeKey, {
+          name: inbound.senderName,
+          channel: inbound.channel,
+          userId: inbound.userId,
+        });
+      } catch (e) {
+        // Fail closed: a scope folder that is a symlink (or not a folder) must not be written through.
+        _agentLog.error({ scopeKey, err: e instanceof Error ? e.message : String(e), category: 'security' }, 'Refusing to use an unsafe scope folder');
+        throw e;
+      }
+    }
 
     // ── Phase 6 per-turn services ──────────────────────────
     // One instance per createRunner invocation (= one inbound message =

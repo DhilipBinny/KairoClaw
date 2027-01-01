@@ -166,3 +166,6 @@ export const SESSION_LIST_MAX = 200;
 export const ROUTING_TIER_MEMORY_TTL_MS = 30 * 60_000;
 /** Upper bound on sessions whose last routed tier is remembered (oldest dropped first). */
 export const ROUTING_TIER_MEMORY_MAX = 1_000;
+
+/** Random bytes in an uploaded file name so two uploads never collide. */
+export const UPLOAD_NAME_RANDOM_BYTES = 6;

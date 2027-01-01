@@ -2,7 +2,7 @@
  * Chat file uploads are open to admins and users, not viewers. Role checks are
  * exact, so each allowed role must be listed.
  */
-import { describe, it, expect, beforeAll, afterAll } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest';
 import Fastify from 'fastify';
 import type { FastifyInstance } from 'fastify';
 import multipart from '@fastify/multipart';
@@ -83,7 +83,7 @@ describe('POST /api/v1/media/upload', () => {
   it.each(['admin', 'user'])('accepts an upload from a %s into their own media folder', async (role) => {
     const res = await upload(keys[role]);
 
-    expect([res.statusCode, res.json().filePath]).toEqual([200, expect.stringMatching(new RegExp(`^scopes/${ids[role]}/media/\\d+-photo\\.png\\.png$`))]);
+    expect([res.statusCode, res.json().filePath]).toEqual([200, expect.stringMatching(new RegExp(`^scopes/${ids[role]}/media/\\d+-[0-9a-f]{12}-photo\\.png\\.png$`))]);
   });
 
   it('rejects a viewer', async () => {
@@ -96,5 +96,43 @@ describe('POST /api/v1/media/upload', () => {
     const res = await upload();
 
     expect(res.statusCode).toBe(401);
+  });
+
+  it('gives two uploads of the same file in the same millisecond different names', async () => {
+    const now = vi.spyOn(Date, 'now').mockReturnValue(1_800_000_000_000);
+    const first = (await upload(keys.admin)).json().filePath;
+    const second = (await upload(keys.admin)).json().filePath;
+    now.mockRestore();
+
+    expect(first).not.toBe(second);
+  });
+
+  it('returns scopes/<id>/media/<name> when the workspace is reached through a symlink', async () => {
+    const real = workspace;
+    const linkParent = fs.mkdtempSync(path.join(os.tmpdir(), 'media-link-'));
+    fs.symlinkSync(real, path.join(linkParent, 'ws'));
+    workspace = path.join(linkParent, 'ws');
+    const filePath = (await upload(keys.admin)).json().filePath as string;
+    workspace = real;
+    fs.rmSync(linkParent, { recursive: true, force: true });
+
+    expect(filePath).toMatch(new RegExp(`^scopes/${ids.admin}/media/\\d+-[0-9a-f]{12}-photo\\.png\\.png$`));
+    expect(fs.existsSync(path.join(real, filePath))).toBe(true);
+  });
+});
+
+describe('upload folder safety', () => {
+  it('refuses to save into a media folder that is a symlink, leaving the target untouched', async () => {
+    const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'media-outside-'));
+    const scopeDir = path.join(workspace, 'scopes', ids.user!);
+    fs.rmSync(scopeDir, { recursive: true, force: true });
+    fs.mkdirSync(scopeDir, { recursive: true });
+    fs.symlinkSync(outside, path.join(scopeDir, 'media'));
+
+    const res = await upload(keys.user);
+
+    expect([res.statusCode, fs.readdirSync(outside)]).toEqual([500, []]);
+    fs.rmSync(scopeDir, { recursive: true, force: true });
+    fs.rmSync(outside, { recursive: true, force: true });
   });
 });

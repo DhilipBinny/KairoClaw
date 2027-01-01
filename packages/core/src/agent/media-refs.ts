@@ -12,7 +12,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { Message } from '@agw/types';
-import { isGroupScopeKey, isSafeScopeKey } from '@agw/memory-engine';
+import { isGroupScopeKey, isSafeScopeKey, resolvePlainDir } from '@agw/memory-engine';
 import {
   CHAT_IMAGE_EXTENSIONS,
   DEFAULT_CHAT_IMAGE_MIME,
@@ -58,24 +58,7 @@ export function scopeMediaRelDir(scopeKey: string): string {
  * is created inside it, so no folder is ever made outside the workspace.
  */
 export async function resolveMediaDir(workspace: string, relDir: string): Promise<string> {
-  const segments = relDir.split(path.sep);
-  if (segments.some(seg => !seg || seg === '.' || seg === '..')) throw new Error('Invalid media folder');
-  let current = await fs.promises.realpath(workspace);
-  for (const segment of segments) {
-    current = path.join(current, segment);
-    await ensurePlainDir(current);
-  }
-  return current;
-}
-
-async function ensurePlainDir(dir: string): Promise<void> {
-  try {
-    await fs.promises.mkdir(dir);
-  } catch (e) {
-    if ((e as NodeJS.ErrnoException).code !== 'EEXIST') throw e;
-  }
-  const stat = await fs.promises.lstat(dir);
-  if (stat.isSymbolicLink() || !stat.isDirectory()) throw new Error('Media folder path is not a plain folder');
+  return resolvePlainDir(workspace, relDir);
 }
 
 function isValidRef(ref: unknown): ref is MediaRef {
