@@ -44,6 +44,8 @@
   interface UsageRecord {
     model: string;
     provider: string;
+    /** 'image' for image generation; older servers omit it. */
+    operation?: string;
     input_tokens: number;
     output_tokens: number;
     cost_usd: number;
@@ -502,7 +504,7 @@
               {:else if entry.type === 'llm_call' && entry.usageRecord}
                 <div class="llm-call-row">
                   <div class="llm-call-header">
-                    <span class="llm-call-label">LLM Call</span>
+                    <span class="llm-call-label">{entry.usageRecord.operation === 'image' ? 'Image' : 'LLM Call'}</span>
                     <span class="llm-call-model">{entry.usageRecord.model}</span>
                     <span class="llm-call-tokens">{formatTokens(entry.usageRecord.input_tokens)} in / {formatTokens(entry.usageRecord.output_tokens)} out</span>
                     <span class="llm-call-cost">${entry.usageRecord.cost_usd.toFixed(4)}</span>
