@@ -29,7 +29,8 @@ export interface MessageLister {
  */
 export interface SessionUpdater {
   getById(id: string): Promise<SessionRow | undefined>;
-  update(id: string, data: Partial<{ metadata: string }>): Promise<void>;
+  /** Replace metadata without counting as session activity (no `updated_at` change). */
+  updateMetadata(id: string, metadata: string): Promise<void>;
 }
 
 export interface SessionRow {

@@ -13,7 +13,7 @@ import type { GatewayConfig, StructuredSystemPrompt } from '@agw/types';
 import type { ToolDefinition } from '@agw/types';
 import type { AgwLogger } from '@agw/types';
 import { noopLogger } from '@agw/types';
-import { resolveScopedFile, getScopedMemoryDir, readSessionMemory } from '@agw/memory-engine';
+import { resolveScopedFile, getScopedMemoryDir, readSessionMemory, newestEntriesWithin } from '@agw/memory-engine';
 
 // ── Logger (module-level setter, like other extracted packages) ──
 let log: AgwLogger = noopLogger;
@@ -346,7 +346,8 @@ Model: ${config.model.primary}`);
         .slice(0, dailySessionDays);
       const sessionSummaries: string[] = [];
       for (const file of sessionFiles) {
-        const content = fs.readFileSync(path.join(sessionsDir, file), 'utf8').slice(0, dailySessionMaxChars);
+        // Entries are appended in time order: keep the newest ones that fit.
+        const content = newestEntriesWithin(fs.readFileSync(path.join(sessionsDir, file), 'utf8'), dailySessionMaxChars);
         if (content.trim()) {
           sessionSummaries.push(`#### ${file.replace('.md', '')}\n<user_memory source="daily_session">\n${content}\n</user_memory>`);
         }

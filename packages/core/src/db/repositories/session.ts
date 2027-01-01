@@ -93,6 +93,17 @@ export class SessionRepository {
     );
   }
 
+  /**
+   * Replace a session's metadata without touching `updated_at`.
+   * `updated_at` means conversational activity: it picks which session a chat
+   * continues (`findByChat`) and drives idle expiry. Background writes such as
+   * session-memory bookkeeping or a title rename must not make a session look
+   * recently used.
+   */
+  async updateMetadata(id: string, metadata: string): Promise<void> {
+    await this.db.run('UPDATE sessions SET metadata = ? WHERE id = ?', [metadata, id]);
+  }
+
   async update(id: string, data: Partial<{ model: string; metadata: string; updated_at: string }>): Promise<void> {
     const fields: string[] = [];
     const values: unknown[] = [];
