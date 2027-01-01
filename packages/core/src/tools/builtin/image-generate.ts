@@ -244,6 +244,10 @@ async function settle(state: RunState, model: string, usage: ImageUsage, costUsd
   const recorded = await spendGuard.settle(state.reservation, () => state.usage.record({
     tenantId: state.reservation.tenantId,
     userId: state.accountId,
+    // Ties the image charge to the chat that asked for it (usage drill-down by session).
+    // The loop passes the session row (key `id`, same cast as subagent.ts); the
+    // declared Session type names it `sessionId`.
+    sessionId: (state.ctx.session as { id?: string } | undefined)?.id ?? state.ctx.session?.sessionId,
     model,
     provider: `${state.resolved.ref.providerId}${IMAGE_USAGE_PROVIDER_SUFFIX}`,
     operation: 'image',

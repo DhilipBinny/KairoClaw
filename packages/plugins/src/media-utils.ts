@@ -1,6 +1,6 @@
 /**
- * Media detection utilities — exact copies from packages/core/src/media/store.ts.
- * Duplicated here so @agw/plugins doesn't depend on core's media module.
+ * Media detection utilities, shared with core (which re-exports them) so the
+ * signature rules live in one place.
  */
 
 /** Known base64 magic bytes for image formats. */
@@ -8,8 +8,24 @@ const BASE64_IMAGE_SIGNATURES: Array<{ prefix: string; ext: string; mime: string
   { prefix: 'iVBOR', ext: 'png', mime: 'image/png' },
   { prefix: '/9j/', ext: 'jpg', mime: 'image/jpeg' },
   { prefix: 'R0lG', ext: 'gif', mime: 'image/gif' },
+  // RIFF container: WAV and AVI share this prefix, so the WEBP FourCC is checked too.
   { prefix: 'UklG', ext: 'webp', mime: 'image/webp' },
 ];
+
+const RIFF_FOURCC = 'RIFF';
+const WEBP_FOURCC = 'WEBP';
+/** Base64 characters that decode to the first 12 bytes ("RIFF" + size + "WEBP"). */
+const RIFF_HEADER_BASE64_CHARS = 16;
+const RIFF_HEADER_BYTES = 12;
+const RIFF_FORMAT_OFFSET = 8;
+
+/** True only for a RIFF container whose format FourCC is WEBP. */
+function isWebpBase64(base64Data: string): boolean {
+  const head = Buffer.from(base64Data.slice(0, RIFF_HEADER_BASE64_CHARS), 'base64');
+  return head.length >= RIFF_HEADER_BYTES
+    && head.toString('latin1', 0, 4) === RIFF_FOURCC
+    && head.toString('latin1', RIFF_FORMAT_OFFSET, RIFF_HEADER_BYTES) === WEBP_FOURCC;
+}
 
 const DATA_URI_RE = /^data:image\/[a-z+]+;base64,/i;
 
@@ -33,9 +49,9 @@ export function detectBase64Image(value: string): { ext: string; mime: string } 
 export function sniffBase64Mime(base64Data: string): { ext: string; mime: string } | null {
   if (!base64Data) return null;
   for (const sig of BASE64_IMAGE_SIGNATURES) {
-    if (base64Data.startsWith(sig.prefix)) {
-      return { ext: sig.ext, mime: sig.mime };
-    }
+    if (!base64Data.startsWith(sig.prefix)) continue;
+    if (sig.mime === 'image/webp' && !isWebpBase64(base64Data)) return null;
+    return { ext: sig.ext, mime: sig.mime };
   }
   return null;
 }

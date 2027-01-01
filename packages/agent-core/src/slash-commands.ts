@@ -36,6 +36,8 @@ export interface SlashCommandContext {
 /** Result of a slash command. */
 export interface SlashCommandResult {
   text: string;
+  /** The conversation was cleared (/new, /reset): per-conversation state should be dropped too. */
+  reset?: boolean;
 }
 
 const SLASH_COMMANDS: Record<string, string> = {
@@ -69,6 +71,7 @@ export async function handleSlashCommand(
     await messageStore.deleteBySession(session.id);
     return {
       text: `Session reset. New session: \`${session.id.slice(0, 8)}\``,
+      reset: true,
     };
   }
 

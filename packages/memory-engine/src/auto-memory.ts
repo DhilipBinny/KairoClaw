@@ -23,6 +23,10 @@ import { noopLogger } from '@agw/types';
 import type { MessageLister } from './interfaces.js';
 import { getScopedMemoryDir } from './scope.js';
 import { readSessionMemory, cleanupSessionMemoryFiles } from './session-memory.js';
+import { formatDailyEntry, newestEntriesWithin } from './daily-notes.js';
+
+/** Budget for today's notes shown to the extractor to avoid re-saving known facts. */
+const TODAY_NOTES_MAX_CHARS = 2000;
 
 // ── Inlined constants (previously from core/constants.ts) ─────
 const MEMORY_SESSION_RETENTION_DAYS = 7;
@@ -103,7 +107,8 @@ export async function autoSummarizeToMemory(opts: {
 
     const existingMemory = [
       existingProfile ? `## Existing Profile:\n${existingProfile.slice(0, 3000)}` : '',
-      existingSessionNotes ? `## Today's Notes:\n${existingSessionNotes.slice(0, 2000)}` : '',
+      // Newest entries, so the model sees what was just saved and does not repeat it.
+      existingSessionNotes ? `## Today's Notes:\n${newestEntriesWithin(existingSessionNotes, TODAY_NOTES_MAX_CHARS)}` : '',
     ].filter(Boolean).join('\n\n');
 
     // Ask LLM to extract ONLY NEW facts — conversation delimited to prevent injection
@@ -140,7 +145,7 @@ Rules:
     // Append to daily session file
     ensureDir(sessionsDir);
     const timestamp = new Date().toISOString().split('T')[1].slice(0, 8);
-    const entry = `\n## ${timestamp} (${channel})\n${summary}\n`;
+    const entry = formatDailyEntry(timestamp, channel, summary);
     fs.appendFileSync(sessionFile, entry, 'utf8');
 
     log.info({
@@ -214,7 +219,8 @@ export async function maybeExtractToProfile(opts: {
 
     const existingMemory = [
       existingProfile ? `## Existing Profile:\n${existingProfile.slice(0, 3000)}` : '',
-      existingSessionNotes ? `## Today's Notes:\n${existingSessionNotes.slice(0, 2000)}` : '',
+      // Newest entries, so the model sees what was just saved and does not repeat it.
+      existingSessionNotes ? `## Today's Notes:\n${newestEntriesWithin(existingSessionNotes, TODAY_NOTES_MAX_CHARS)}` : '',
     ].filter(Boolean).join('\n\n');
 
     // Use explicit extraction model or primary — fallback is for agent
@@ -255,7 +261,7 @@ Rules:
     // Append to daily session file
     ensureDir(sessionsDir);
     const timestamp = new Date().toISOString().split('T')[1]!.slice(0, 8);
-    const entry = `\n## ${timestamp} (${channel})\n${summary}\n`;
+    const entry = formatDailyEntry(timestamp, channel, summary);
     fs.appendFileSync(sessionFile, entry, 'utf8');
 
     log.info({
