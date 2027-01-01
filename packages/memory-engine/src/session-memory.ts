@@ -190,7 +190,7 @@ export async function saveSessionMemoryState(
       meta = {};
     }
     meta.sessionMemory = state;
-    await sessionRepo.update(sessionId, { metadata: JSON.stringify(meta) });
+    await sessionRepo.updateMetadata(sessionId, JSON.stringify(meta));
   };
   const next = prev.then(run, run).finally(() => {
     if (_metadataLocks.get(sessionId) === next) _metadataLocks.delete(sessionId);
