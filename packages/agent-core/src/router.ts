@@ -83,7 +83,8 @@ export function classifyByRules(
   }
 
   // ── Images → standard (vision quality matters) ──
-  if (inbound.images && inbound.images.length > 0) {
+  // A quoted message's image is seen by the model just like an attached one.
+  if ((inbound.images?.length ?? 0) + (inbound.replyContext?.images?.length ?? 0) > 0) {
     return { tier: 'standard', reason: 'has images' };
   }
 

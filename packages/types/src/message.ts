@@ -92,6 +92,26 @@ export interface InboundMessage {
     mimeType: string;   // image/jpeg, image/png, etc.
     filename?: string;  // original filename
   }>;
+  /**
+   * The message the sender replied to, when the channel supports replies.
+   * Shown to the model as quoted reference material only; it is never part
+   * of the sender's own text or stored history.
+   */
+  replyContext?: InboundReplyContext;
+}
+
+/** A quoted message attached to an inbound message. */
+export interface InboundReplyContext {
+  /** Display name of whoever wrote the quoted message. */
+  senderName: string;
+  /** True when the quoted message was sent by this assistant. */
+  fromAssistant: boolean;
+  /** Sanitised, length-limited text or caption of the quoted message. */
+  text?: string;
+  /** Prompt-injection patterns found in the quoted text, if any. */
+  injectionPatterns?: string[];
+  /** Image from the quoted message, when it carried one and it could be fetched. */
+  images?: Array<{ data: string; mimeType: string }>;
 }
 
 /**

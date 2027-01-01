@@ -114,6 +114,12 @@ export const CHAT_IMAGE_EXTENSIONS: Readonly<Record<string, string>> = {
 export const DEFAULT_CHAT_IMAGE_MIME = 'image/jpeg';
 /** Most earlier images the agent is reminded of (with their saved paths) when history is loaded. */
 export const HISTORY_MEDIA_NOTES_MAX = 10;
+/** Longest quoted-message text passed to the agent when a user replies to a message. */
+export const REPLY_QUOTE_MAX_CHARS = 1_000;
+/** Longest quoted-message sender name passed to the agent. */
+export const REPLY_SENDER_MAX_CHARS = 64;
+/** Largest image fetched from a quoted message. */
+export const REPLY_IMAGE_MAX_BYTES = 10_000_000;
 
 /** Built-in provider ids; an OpenAI-compatible endpoint may not use one as its id. */
 export const RESERVED_PROVIDER_IDS: readonly string[] = ['anthropic', 'openai', 'ollama', 'kairo-premium', 'gemini', 'compatible'];

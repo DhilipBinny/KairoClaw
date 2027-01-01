@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { toSuperscript, getModelShortName, appendModelIndicator, shouldShowModelIndicator } from '../utils.js';
+import { toSuperscript, getModelShortName, appendModelIndicator, shouldShowModelIndicator, readBodyWithin } from '../utils.js';
 
 // ── toSuperscript ──────────────────────────────────────────
 
@@ -128,5 +128,31 @@ describe('shouldShowModelIndicator', () => {
   });
   it('returns false for undefined role when setting is admin_only', () => {
     expect(shouldShowModelIndicator('admin_only', undefined)).toBe(false);
+  });
+});
+
+describe('readBodyWithin', () => {
+  function streamed(chunks: number[], headers: Record<string, string> = {}): Response {
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        chunks.forEach(n => controller.enqueue(new Uint8Array(n)));
+        controller.close();
+      },
+    });
+    return new Response(body, { headers });
+  }
+
+  it('returns the body when it fits', async () => {
+    const buf = await readBodyWithin(streamed([3, 4]), 10);
+
+    expect(buf?.length).toBe(7);
+  });
+
+  it('refuses a body whose declared length is over the limit', async () => {
+    expect(await readBodyWithin(streamed([3], { 'content-length': '11' }), 10)).toBeNull();
+  });
+
+  it('stops reading once the streamed body passes the limit', async () => {
+    expect(await readBodyWithin(streamed([6, 6]), 10)).toBeNull();
   });
 });
