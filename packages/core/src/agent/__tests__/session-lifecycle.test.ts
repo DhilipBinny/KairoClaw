@@ -1,4 +1,4 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { isSessionExpired } from '../session-lifecycle.js';
 import type { SessionRow } from '../../db/repositories/session.js';
 
@@ -6,7 +6,7 @@ import type { SessionRow } from '../../db/repositories/session.js';
 // interferes with idle-only tests. Adding 12 hours ensures that any
 // session from minutesAgo(N) or hoursAgo(N) is always AFTER the most
 // recent reset boundary, so only the idle check determines expiry.
-const SAFE_RESET_HOUR = (new Date().getHours() + 12) % 24;
+const SAFE_RESET_HOUR = (new Date().getUTCHours() + 12) % 24;
 const IDLE_ONLY_CONFIG = { resetHour: SAFE_RESET_HOUR, idleMinutes: 60 };
 const IDLE_DISABLED_CONFIG = { resetHour: SAFE_RESET_HOUR, idleMinutes: 0 };
 
@@ -154,13 +154,124 @@ describe('isSessionExpired', () => {
         'Asia/Singapore',
       )).toBe(true);
     });
+  });
+
+  // The server process usually runs in UTC while the configured timezone is
+  // the users' own, so the boundary must not depend on the process timezone.
+  describe('daily reset when the server clock is UTC', () => {
+    const SGT_RESET_4AM = { resetHour: 4, idleMinutes: 0 };
+
+    beforeEach(() => {
+      vi.stubEnv('TZ', 'UTC');
+      vi.useFakeTimers();
+    });
+
+    afterEach(() => {
+      vi.useRealTimers();
+      vi.unstubAllEnvs();
+    });
+
+    it('keeps a session used seconds ago between 4 AM and noon SGT', () => {
+      vi.setSystemTime(new Date('2027-01-01T02:03:55Z')); // 10:03 SGT
+
+      expect(isSessionExpired(
+        makeSession('2027-01-01T02:03:28Z'),
+        SGT_RESET_4AM,
+        'Asia/Singapore',
+      )).toBe(false);
+    });
+
+    it('keeps a session used after 4 AM SGT today', () => {
+      vi.setSystemTime(new Date('2027-01-01T10:00:00Z')); // 18:00 SGT
+
+      expect(isSessionExpired(
+        makeSession('2026-12-31T20:30:00Z'), // 04:30 SGT
+        SGT_RESET_4AM,
+        'Asia/Singapore',
+      )).toBe(false);
+    });
+
+    it('expires a session last used before 4 AM SGT today', () => {
+      vi.setSystemTime(new Date('2027-01-01T02:00:00Z')); // 10:00 SGT
+
+      expect(isSessionExpired(
+        makeSession('2026-12-31T19:30:00Z'), // 03:30 SGT
+        SGT_RESET_4AM,
+        'Asia/Singapore',
+      )).toBe(true);
+    });
+
+    it('places the boundary correctly on a daylight-saving change day', () => {
+      vi.setSystemTime(new Date('2027-03-14T16:00:00Z')); // 12:00 EDT, after the 02:00 jump
+
+      expect(isSessionExpired(
+        makeSession('2027-03-14T05:30:00Z'), // 00:30 EST, before the 01:00 reset
+        { resetHour: 1, idleMinutes: 0 },
+        'America/New_York',
+      )).toBe(true);
+    });
+
+    it('uses yesterday\'s own offset the morning after clocks go forward', () => {
+      vi.setSystemTime(new Date('2027-03-14T07:30:00Z')); // 03:30 EDT, reset at 04:00 not yet reached
+
+      expect(isSessionExpired(
+        makeSession('2027-03-13T08:30:00Z'), // 03:30 EST yesterday, before yesterday's 04:00 reset
+        { resetHour: 4, idleMinutes: 0 },
+        'America/New_York',
+      )).toBe(true);
+    });
+
+    it('uses yesterday\'s own offset the morning after clocks go back', () => {
+      vi.setSystemTime(new Date('2027-11-07T08:30:00Z')); // 03:30 EST, reset at 04:00 not yet reached
+
+      expect(isSessionExpired(
+        makeSession('2027-11-06T08:15:00Z'), // 04:15 EDT yesterday, after yesterday's 04:00 reset
+        { resetHour: 4, idleMinutes: 0 },
+        'America/New_York',
+      )).toBe(false);
+    });
 
     it('falls back to UTC for invalid timezone', () => {
-      expect(() => isSessionExpired(
-        makeSession(daysAgo(2)),
-        { resetHour: SAFE_RESET_HOUR, idleMinutes: 0 },
-        'Invalid/Timezone',
-      )).not.toThrow();
+      vi.setSystemTime(new Date('2027-01-01T05:00:00Z'));
+      const cfg = { resetHour: 4, idleMinutes: 0 };
+
+      const beforeUtcReset = isSessionExpired(makeSession('2027-01-01T03:30:00Z'), cfg, 'Invalid/Timezone');
+      const afterUtcReset = isSessionExpired(makeSession('2027-01-01T04:30:00Z'), cfg, 'Invalid/Timezone');
+
+      expect([beforeUtcReset, afterUtcReset]).toEqual([true, false]);
+    });
+
+    // [case, now, last activity, resetHour, timezone, expected expired]
+    it.each([
+      ['midnight SGT, 1 ms before', '2027-01-01T05:00:00Z', '2026-12-31T15:59:59.999Z', 0, 'Asia/Singapore', true],
+      ['midnight SGT, exactly at', '2027-01-01T05:00:00Z', '2026-12-31T16:00:00.000Z', 0, 'Asia/Singapore', false],
+      ['23:00 SGT yesterday, 1 ms before', '2027-01-01T05:00:00Z', '2026-12-31T14:59:59.999Z', 23, 'Asia/Singapore', true],
+      ['23:00 SGT yesterday, exactly at', '2027-01-01T05:00:00Z', '2026-12-31T15:00:00.000Z', 23, 'Asia/Singapore', false],
+      ['Kathmandu +5:45, 1 ms before', '2027-01-01T05:00:00Z', '2026-12-31T22:14:59.999Z', 4, 'Asia/Kathmandu', true],
+      ['Kathmandu +5:45, exactly at', '2027-01-01T05:00:00Z', '2026-12-31T22:15:00.000Z', 4, 'Asia/Kathmandu', false],
+      ['skipped 02:00 New York moves to 03:00 EDT, 1 ms before', '2027-03-14T08:00:00Z', '2027-03-14T06:59:59.999Z', 2, 'America/New_York', true],
+      ['skipped 02:00 New York moves to 03:00 EDT, exactly at', '2027-03-14T08:00:00Z', '2027-03-14T07:00:00.000Z', 2, 'America/New_York', false],
+      ['skipped 02:00 New York does not reset early', '2027-03-14T06:30:00Z', '2027-03-14T05:50:00Z', 2, 'America/New_York', false],
+      ['skipped 02:00 Lord Howe moves to 02:30, 1 ms before', '2027-10-03T00:00:00Z', '2027-10-02T15:29:59.999Z', 2, 'Australia/Lord_Howe', true],
+      ['skipped 02:00 Lord Howe moves to 02:30, exactly at', '2027-10-03T00:00:00Z', '2027-10-02T15:30:00.000Z', 2, 'Australia/Lord_Howe', false],
+      ['repeated 01:00 New York uses first occurrence, 1 ms before', '2027-11-07T07:00:00Z', '2027-11-07T04:59:59.999Z', 1, 'America/New_York', true],
+      ['repeated 01:00 New York, between occurrences', '2027-11-07T07:00:00Z', '2027-11-07T05:30:00Z', 1, 'America/New_York', false],
+      ['repeated 02:00 Berlin uses first occurrence, 1 ms before', '2027-10-31T03:00:00Z', '2027-10-30T23:59:59.999Z', 2, 'Europe/Berlin', true],
+      ['repeated 02:00 Berlin, between occurrences', '2027-10-31T03:00:00Z', '2027-10-31T00:30:00Z', 2, 'Europe/Berlin', false],
+    ] as const)('%s', (_case, now, lastActivity, resetHour, timezone, expected) => {
+      vi.setSystemTime(new Date(now));
+
+      expect(isSessionExpired(makeSession(lastActivity), { resetHour, idleMinutes: 0 }, timezone)).toBe(expected);
+    });
+
+    it('uses yesterday 4 AM SGT as the boundary before 4 AM SGT', () => {
+      vi.setSystemTime(new Date('2026-12-31T19:00:00Z')); // 03:00 SGT
+
+      expect(isSessionExpired(
+        makeSession('2026-12-31T14:00:00Z'), // 22:00 SGT previous evening
+        SGT_RESET_4AM,
+        'Asia/Singapore',
+      )).toBe(false);
     });
   });
 });
