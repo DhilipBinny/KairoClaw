@@ -38,11 +38,12 @@ import {
 } from '@agw/agent-core';
 import { checkAndCompact, compactSession } from './compaction.js';
 import { handleSlashCommand } from './slash-commands.js';
-import { IMAGE_GEN_TOOL_NAME, MAX_TOOL_RESULT_CHARS, MAX_TOTAL_TOOL_RESULTS, TOOL_LOOP_THRESHOLD } from '../constants.js';
+import { IMAGE_GEN_TOOL_NAME, MAX_TOOL_RESULT_CHARS, MAX_TOTAL_TOOL_RESULTS, TOOL_LOOP_THRESHOLD, SESSION_RESET_INCOMPLETE_TEXT } from '../constants.js';
 import { SubAgentRegistry } from './subagent-registry.js';
 import { addHistoryMediaNotes, generatedMediaRef, mediaNote, saveUploadedImages, type MediaRef, type MediaScope } from './media-refs.js';
 import { renderReplyContext, restoreReplyBlock, withQuotedImages } from './reply-context.js';
 import { imagesToReplay, REPLAY_NOTE, withoutReplayNote } from './image-replay.js';
+import { buildSessionHandoff, clearPendingHandoff, pendingHandoffFrom, revokePendingHandoff } from './session-handoff.js';
 import { SUBAGENT_PENDING_MARKER } from '../tools/builtin/subagent.js';
 import { getModelCapabilities } from '@agw/provider-bridge';
 import { createModuleLogger, getTraceId } from '../observability/logger.js';
@@ -219,6 +220,8 @@ interface RunState {
   hasContextSummary: boolean;
   /** The saved state restarted coverage from zero, so the notes on disk must not be injected. */
   notesSuperseded: boolean;
+  /** Handoff from the chat's expired previous session, shown in every prompt of this run. */
+  handoff: string | null;
   userContent: string | MessageContentPart[];
   thinkingConfig?: { enabled: true; mode: string; budgetTokens?: number };
   sdkToolExecutor?: (name: string, args: Record<string, unknown>) => Promise<string>;
@@ -708,6 +711,48 @@ async function reloadSessionMemoryState(s: RunState, context: AgentContext): Pro
   s.sessionMemoryState = (row && loadSessionMemoryState(row)) ?? createInitialState();
 }
 
+// ─── Stage: Session handoff ──────────────────────────────────
+
+/** The previous session's handoff for this run; failures only cost the handoff. */
+async function resolveHandoff(context: AgentContext, channel: string, reqLog: RunState['reqLog']): Promise<string | null> {
+  try {
+    const handoff = await buildSessionHandoff({
+      db: context.db, workspace: context.config.agent.workspace, session: context.session,
+      channel, scopeKey: context.scopeKey, ephemeral: context.ephemeral ?? false,
+    });
+    if (handoff) reqLog.info({ chars: handoff.length, category: 'memory' }, 'Continuing from the previous session');
+    return handoff;
+  } catch (e) {
+    reqLog.warn({ err: e instanceof Error ? e.message : String(e), category: 'memory' }, 'Previous session handoff failed');
+    return null;
+  }
+}
+
+/**
+ * Discard a pending handoff on /new or /reset. False when its pointer could not
+ * be removed: it is still never delivered, but the reset must not be reported as done.
+ */
+async function discardHandoffOnReset(repo: SessionRepository | null, session: SessionRow, reqLog: RunState['reqLog']): Promise<boolean> {
+  if (!repo || !pendingHandoffFrom(session)) return true;
+  try {
+    await revokePendingHandoff(repo, session.id);
+    return true;
+  } catch (e) {
+    reqLog.warn({ err: e instanceof Error ? e.message : String(e), category: 'memory' }, 'Failed to discard the previous session handoff on reset');
+    return false;
+  }
+}
+
+/** Clear a pending handoff pointer so it is never shown again. */
+async function consumeHandoff(repo: SessionRepository | null, session: SessionRow, reqLog: RunState['reqLog']): Promise<void> {
+  if (!repo || !pendingHandoffFrom(session)) return;
+  try {
+    await clearPendingHandoff(repo, session.id);
+  } catch (e) {
+    reqLog.warn({ err: e instanceof Error ? e.message : String(e), category: 'memory' }, 'Failed to clear the previous session handoff');
+  }
+}
+
 // ─── Agent loop ─────────────────────────────────────────────
 
 export async function runAgent(
@@ -763,7 +808,10 @@ export async function runAgent(
     });
     if (slashResult) {
       // A cleared conversation must not carry the old task's tier into its first "yes".
-      if (slashResult.reset) routingTierMemory.clear(routingMemoryKey(tenantId, session.id));
+      if (slashResult.reset) {
+        routingTierMemory.clear(routingMemoryKey(tenantId, session.id));
+        if (!(await discardHandoffOnReset(sessionRepo, session, reqLog))) return { text: SESSION_RESET_INCOMPLETE_TEXT, slashResult: true, error: true };
+      }
       return { text: slashResult.text, slashResult: true };
     }
   }
@@ -800,7 +848,8 @@ export async function runAgent(
   );
   const tools = context.tools ?? [];
   const caps = getModelCapabilities(model, config);
-  const systemPrompt = buildSystemPrompt(config, tools, context.scopeKey, inbound.channel, session.id, hasContextSummary || notesSuperseded, { supportsVision: caps.supportsVision });
+  const handoff = await resolveHandoff(context, inbound.channel, reqLog);
+  const systemPrompt = buildSystemPrompt(config, tools, context.scopeKey, inbound.channel, session.id, hasContextSummary || notesSuperseded, { supportsVision: caps.supportsVision, handoff: handoff ?? undefined });
   const history: Message[] = historyRows.map(rowToMessage);
   addHistoryMediaNotes(historyRows, history, mediaScopeOf(context));
   // ── Save images + persist user message ──────────────────
@@ -848,7 +897,7 @@ export async function runAgent(
     sessionMemoryState, userMsgResult,
     totalContentSize: initialContentSize,
     reactiveCompactFailures: 0, round: 0, aborted: false, usedUntrustedContent: false, injectionDetected: false,
-    hasContextSummary, notesSuperseded, userContent, thinkingConfig,
+    hasContextSummary, notesSuperseded, handoff, userContent, thinkingConfig,
     sdkToolExecutor: undefined, reqLog,
     sessionRepo, messageRepo, toolCallRepo,
   };
@@ -877,7 +926,7 @@ export async function runAgent(
         const fresh = await context.refreshTools();
         if (fresh.length !== s.tools.length) {
           s.tools = fresh;
-          s.systemPrompt = buildSystemPrompt(config, s.tools, context.scopeKey, inbound.channel, session.id, s.hasContextSummary || s.notesSuperseded, { supportsVision: s.caps.supportsVision });
+          s.systemPrompt = buildSystemPrompt(config, s.tools, context.scopeKey, inbound.channel, session.id, s.hasContextSummary || s.notesSuperseded, { supportsVision: s.caps.supportsVision, handoff: s.handoff ?? undefined });
         }
       } catch { /* keep existing tools */ }
     }
@@ -1122,6 +1171,8 @@ export async function runAgent(
   }, 'Agent turn completed');
 
   await persistResults(s, context);
+  // The handoff belongs to the first ordinary turn only, completed or cancelled.
+  await consumeHandoff(sessionRepo, session, reqLog);
 
   // Remember the tier only for a turn that really completed, so the next "yes" continues it.
   // A completed turn that was not routed (fixed model, routing off) clears it instead, so a

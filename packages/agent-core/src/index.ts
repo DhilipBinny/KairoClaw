@@ -22,7 +22,7 @@ export type {
 export { resetCoverageState } from './compaction-memory.js';
 
 // ── System Prompt ────────────────────────────────────────
-export { buildSystemPrompt, setPromptLogger } from './prompt.js';
+export { buildSystemPrompt, setPromptLogger, PREVIOUS_SESSION_TAG } from './prompt.js';
 
 // ── Router ───────────────────────────────────────────────
 export {

@@ -79,6 +79,15 @@ export class MessageRepository {
     return await this.db.query<MessageRow>(sql, params);
   }
 
+  /** The newest `limit` messages of a session, oldest first. */
+  async listRecentBySession(sessionId: string, limit: number): Promise<MessageRow[]> {
+    const rows = await this.db.query<MessageRow>(
+      'SELECT * FROM messages WHERE session_id = ? ORDER BY id DESC LIMIT ?',
+      [sessionId, limit],
+    );
+    return rows.reverse();
+  }
+
   async deleteBySession(sessionId: string): Promise<void> {
     await this.db.run('DELETE FROM messages WHERE session_id = ?', [sessionId]);
   }
