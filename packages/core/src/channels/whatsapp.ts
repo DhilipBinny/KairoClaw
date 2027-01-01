@@ -8,10 +8,12 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
-import { PENDING_SEEN_CAP, PENDING_PENDING_CAP, WHATSAPP_VERSION_FETCH_TIMEOUT_MS } from '../constants.js';
+import { PENDING_SEEN_CAP, PENDING_PENDING_CAP, WHATSAPP_JID_USER_PATTERN, WHATSAPP_VERSION_FETCH_TIMEOUT_MS } from '../constants.js';
 
 /** WhatsApp image size limit — larger images sent as documents to avoid upload failures. */
 const IMAGE_SIZE_LIMIT = 10 * 1024 * 1024;
+/** Most LID → phone pairs cached before the cache is cleared. */
+const LID_CACHE_MAX = 10_000;
 import { extractMedia } from '../media/detector.js';
 import type { MediaItem } from '../media/detector.js';
 import type { MediaAttachment } from '@agw/types';
@@ -21,15 +23,16 @@ import {
   fetchLatestWaWebVersion,
   DisconnectReason,
   downloadMediaMessage,
-  getContentType,
   isJidGroup,
   isJidStatusBroadcast,
+  jidDecode,
   jidNormalizedUser,
+  type Contact,
   type WASocket,
   type WAMessage,
   type WAVersion,
 } from 'baileys';
-import type { GatewayConfig, InboundMessage } from '@agw/types';
+import type { GatewayConfig, InboundMessage, InboundReplyContext } from '@agw/types';
 import { ALERT_TYPES } from '@agw/types';
 import type { DatabaseAdapter } from '../db/index.js';
 import { PendingSenderRepository } from '../db/repositories/pending-sender.js';
@@ -38,6 +41,7 @@ import { AgentQueue } from '../queue/index.js';
 import { splitMessage, appendModelIndicator, shouldShowModelIndicator } from './utils.js';
 import { markdownToWhatsAppFmt } from './markdown.js';
 import { resolveWaWebVersion } from './whatsapp-version.js';
+import { buildWhatsAppReplyContext, isAssistantJid, lidMappingOf, quotedContextOf, unwrapMessage, type WhatsAppIdentity } from './whatsapp-reply.js';
 import { createModuleLogger, withTraceIdAsync } from '../observability/logger.js';
 import { sanitizeInput, detectPromptInjection, prefixInjectionWarning } from '@agw/security';
 
@@ -90,6 +94,9 @@ class WhatsAppChannel implements Channel {
     images: Array<{ data: string; mimeType: string; filename?: string }>;
     caption: string;
     msg: WAMessage;
+    /** First batch item that quotes a message, and the quoted message's id. */
+    replyMsg?: WAMessage;
+    quoteId?: string;
     timer: ReturnType<typeof setTimeout>;
   }>();
   private static readonly IMAGE_BATCH_DEBOUNCE_MS = 500;
@@ -107,7 +114,9 @@ class WhatsAppChannel implements Channel {
   /**
    * Buffer an image from a sender. If more images arrive within the debounce
    * window, they're combined into one batch. When the timer fires, all images
-   * are passed as a single handleMessage call.
+   * are passed as a single handleMessage call. The first item that quotes a
+   * message carries the quote for the batch; an image quoting a different
+   * message starts a new batch so it cannot inherit another message's quote.
    */
   private bufferImage(
     senderJid: string,
@@ -115,15 +124,23 @@ class WhatsAppChannel implements Channel {
     image: { data: string; mimeType: string; filename?: string },
     caption: string,
   ): void {
-    const existing = this.imageBuffer.get(senderJid);
+    const quote = quotedContextOf(msg.message);
+    const quoteId = quote ? (quote.stanzaId ?? '') : undefined;
+    let existing = this.imageBuffer.get(senderJid);
+    if (existing && quoteId !== undefined && existing.quoteId !== undefined && existing.quoteId !== quoteId) {
+      clearTimeout(existing.timer);
+      this.flushImageBuffer(senderJid);
+      existing = undefined;
+    }
+    const timer = setTimeout(() => this.flushImageBuffer(senderJid), WhatsAppChannel.IMAGE_BATCH_DEBOUNCE_MS);
     if (existing) {
       existing.images.push(image);
       if (caption && !existing.caption) existing.caption = caption;
+      if (quote && !existing.replyMsg) Object.assign(existing, { replyMsg: msg, quoteId });
       clearTimeout(existing.timer);
-      existing.timer = setTimeout(() => this.flushImageBuffer(senderJid), WhatsAppChannel.IMAGE_BATCH_DEBOUNCE_MS);
+      existing.timer = timer;
     } else {
-      const timer = setTimeout(() => this.flushImageBuffer(senderJid), WhatsAppChannel.IMAGE_BATCH_DEBOUNCE_MS);
-      this.imageBuffer.set(senderJid, { images: [image], caption, msg, timer });
+      this.imageBuffer.set(senderJid, { images: [image], caption, msg, ...(quote ? { replyMsg: msg, quoteId } : {}), timer });
     }
   }
 
@@ -133,7 +150,7 @@ class WhatsAppChannel implements Channel {
     this.imageBuffer.delete(senderJid);
 
     const text = batch.caption || `What's in ${batch.images.length === 1 ? 'this image' : `these ${batch.images.length} images`}?`;
-    this.handleMessage(batch.msg, text, batch.images).catch((e) => {
+    this.handleMessage(batch.msg, text, batch.images, batch.replyMsg).catch((e) => {
       log.error({ err: e instanceof Error ? e.message : String(e), senderJid }, 'Failed to handle image batch');
     });
   }
@@ -270,25 +287,13 @@ class WhatsAppChannel implements Channel {
     // Build LID → phone mapping from contact sync events
     this.sock.ev.on('messaging-history.set', ({ contacts }) => {
       if (!contacts) return;
-      for (const contact of contacts) {
-        if (contact.id && contact.lid) {
-          this.lidToPhone.set(phoneFromJid(contact.lid), phoneFromJid(contact.id));
-        }
-      }
-      if (this.lidToPhone.size > 10000) this.lidToPhone.clear();
+      this.rememberLidMappings(contacts);
       if (this.lidToPhone.size > 0) {
         log.info({ mappings: this.lidToPhone.size }, 'WhatsApp: LID→phone mappings loaded from history');
       }
     });
 
-    this.sock.ev.on('contacts.update', (updates) => {
-      for (const update of updates) {
-        if (update.id && update.lid) {
-          this.lidToPhone.set(phoneFromJid(update.lid), phoneFromJid(update.id));
-        }
-      }
-      if (this.lidToPhone.size > 10000) this.lidToPhone.clear();
-    });
+    this.sock.ev.on('contacts.update', (updates) => this.rememberLidMappings(updates));
 
     // Handle incoming messages
     this.sock.ev.on('messages.upsert', async (upsert) => {
@@ -349,12 +354,16 @@ class WhatsAppChannel implements Channel {
     msg: WAMessage,
     overrideText?: string,
     preloadedImages?: Array<{ data: string; mimeType: string; filename?: string }>,
+    replyMessage?: WAMessage,
   ): Promise<void> {
     return withTraceIdAsync(async () => {
     if (!this.runner || !this.sock) return;
     if (!msg.message || !msg.key.remoteJid) return;
 
     const jid = msg.key.remoteJid;
+    // Disappearing, edited and similar wrappers removed; view-once is refused below.
+    const unwrapped = unwrapMessage(msg.message);
+    const content = unwrapped.content ?? {};
 
     // Ignore status broadcasts
     if (isJidStatusBroadcast(jid)) return;
@@ -419,7 +428,7 @@ class WhatsAppChannel implements Channel {
 
       // Mention check in groups
       if (cfg.groupRequireMention) {
-        const msgContent = msg.message;
+        const msgContent = content;
         const textContent =
           msgContent?.conversation ||
           msgContent?.extendedTextMessage?.text ||
@@ -438,36 +447,21 @@ class WhatsAppChannel implements Channel {
         const ownPhone = this.connectedPhone || (this.ownJid ? phoneFromJid(this.ownJid) : '');
         // Build list of identifiers others might use to @mention us (phone + LID)
         const ownIdentifiers = [ownPhone];
-        // Look up our own LID from auth state
-        try {
-          const lidPath = path.join(this.authDir, `lid-mapping-${ownPhone}.json`);
-          await fs.promises.access(lidPath);
-          const lid = JSON.parse(await fs.promises.readFile(lidPath, 'utf8'));
-          if (typeof lid === 'string') ownIdentifiers.push(lid);
-        } catch { /* non-critical — file may not exist */ }
+        const ownLid = await this.readOwnLid(ownPhone);
+        if (ownLid) ownIdentifiers.push(ownLid);
 
-        // Resolve mentioned JIDs to phone numbers for comparison (async)
+        // A mention or reply counts only when the JID reliably identifies this account:
+        // its phone JID, a known own LID, or a LID with a real mapping to its number.
+        const identity = await this.quoteIdentity(senderJid, waSenderName);
         let mentionMatchesOwn = false;
-        if (this.ownJid && !mentionedJids.includes(this.ownJid)) {
-          for (const j of mentionedJids) {
-            const resolved = await this.resolveLidToPhone(phoneFromJid(j));
-            if (resolved === ownPhone) { mentionMatchesOwn = true; break; }
-          }
+        for (const j of mentionedJids) {
+          if (await isAssistantJid(j, identity)) { mentionMatchesOwn = true; break; }
         }
         const isMentioned = this.ownJid
-          ? mentionedJids.includes(this.ownJid) ||
-            mentionMatchesOwn ||
-            ownIdentifiers.some(id => textContent.includes(`@${id}`))
+          ? mentionMatchesOwn || ownIdentifiers.some(id => textContent.includes(`@${id}`))
           : false;
-        const ctxParticipant =
-          msgContent?.extendedTextMessage?.contextInfo?.participant ||
-          msgContent?.imageMessage?.contextInfo?.participant ||
-          msgContent?.documentMessage?.contextInfo?.participant || '';
-        const resolvedParticipant = ctxParticipant
-          ? await this.resolveLidToPhone(phoneFromJid(ctxParticipant))
-          : '';
-        const isQuoteReply = ctxParticipant === this.ownJid ||
-          (ctxParticipant && ownPhone && resolvedParticipant === ownPhone);
+        const quote = quotedContextOf(content);
+        const isQuoteReply = !!quote && await isAssistantJid(quote.participant, identity);
 
         log.debug({ jid, isMentioned, isQuoteReply }, 'WhatsApp: group mention check');
 
@@ -504,9 +498,11 @@ class WhatsAppChannel implements Channel {
     }
 
     // Determine message content type
-    const contentType = getContentType(msg.message);
+    // View-once content is never read or passed on.
+    if (unwrapped.viewOnce) return;
+    const contentType = unwrapped.type;
     // Log raw message keys for debugging image+mention issues
-    const msgKeys = msg.message ? Object.keys(msg.message) : [];
+    const msgKeys = Object.keys(msg.message);
     log.debug({ contentType, msgKeys }, 'WhatsApp: message content type');
     let msgText = '';
     let images: Array<{ data: string; mimeType: string; filename?: string }> | undefined;
@@ -516,26 +512,12 @@ class WhatsAppChannel implements Channel {
       msgText = overrideText;
       images = preloadedImages;
     } else if (contentType === 'conversation') {
-      msgText = msg.message.conversation || '';
+      msgText = content.conversation || '';
     } else if (contentType === 'extendedTextMessage') {
-      msgText = msg.message.extendedTextMessage?.text || '';
-      // Check if this extended text message also has an image (WhatsApp sometimes wraps image+mention as extendedText)
-      const ctxInfo = msg.message.extendedTextMessage?.contextInfo;
-      if (ctxInfo?.quotedMessage?.imageMessage) {
-        // The user quoted/replied to an image — treat the quoted image as an attachment
-        try {
-          const imgMsg = ctxInfo.quotedMessage.imageMessage;
-          const buffer = await downloadMediaMessage(
-            { ...msg, message: { imageMessage: imgMsg } } as any,
-            'buffer', {},
-            { logger: silentLogger, reuploadRequest: this.sock!.updateMediaMessage },
-          );
-          const base64 = Buffer.from(buffer).toString('base64');
-          images = [{ data: base64, mimeType: imgMsg.mimetype || 'image/jpeg' }];
-        } catch { /* fall through to text-only */ }
-      }
+      // A quoted image is passed as reply context below, never as the user's own attachment.
+      msgText = content.extendedTextMessage?.text || '';
     } else if (contentType === 'imageMessage') {
-      const imgMsg = msg.message.imageMessage!;
+      const imgMsg = content.imageMessage!;
       const caption = imgMsg.caption || '';
       try {
         const buffer = await downloadMediaMessage(msg, 'buffer', {}, {
@@ -557,10 +539,9 @@ class WhatsAppChannel implements Channel {
           ? `[Image saved to ${path.relative(workspace, localPath)}] ${caption}`.trim()
           : caption || '[Image received but download failed]';
       }
-    } else if (contentType === 'documentMessage' || contentType === 'documentWithCaptionMessage') {
-      const docMsg = contentType === 'documentWithCaptionMessage'
-        ? msg.message.documentWithCaptionMessage?.message?.documentMessage
-        : msg.message.documentMessage;
+    } else if (contentType === 'documentMessage') {
+      // A captioned document arrives here too: its wrapper was removed above.
+      const docMsg = content.documentMessage;
       if (!docMsg) return;
 
       const fileName = docMsg.fileName || 'document';
@@ -625,7 +606,7 @@ class WhatsAppChannel implements Channel {
         }
       }
     } else if (contentType === 'videoMessage') {
-      const videoMsg = msg.message.videoMessage!;
+      const videoMsg = content.videoMessage!;
       const localPath = await this.downloadMediaToDisk(msg, 'video.mp4', senderPhone);
       const workspace = this.config.agent.workspace;
       const caption = videoMsg.caption || '';
@@ -654,6 +635,9 @@ class WhatsAppChannel implements Channel {
     // Get sender name from push name or phone
     const senderName = msg.pushName || senderPhone || 'Unknown';
 
+    // Built only now, after the sender was admitted and their own text screened.
+    const replyContext = await this.replyContextFor(replyMessage ?? msg, senderJid, senderName);
+
     // For private chats, use the resolved phone JID (not raw LID) so that
     // session chat_id is a deliverable address (e.g. "6590890177@s.whatsapp.net")
     // rather than an internal LID (e.g. "145256465039448@lid").
@@ -669,10 +653,14 @@ class WhatsAppChannel implements Channel {
       userId: senderPhone,
       senderName,
       ...(images && images.length > 0 ? { images } : {}),
+      ...(replyContext ? { replyContext } : {}),
     };
 
     log.info(
-      { sender: inbound.senderName, chat: isGroup ? 'group' : 'private', text: inbound.text.slice(0, 80) },
+      {
+        sender: inbound.senderName, chat: isGroup ? 'group' : 'private', text: inbound.text.slice(0, 80),
+        ...(replyContext ? { replyTo: replyContext.fromAssistant ? 'assistant' : 'other', replyImage: !!replyContext.images } : {}),
+      },
       'WhatsApp message',
     );
 
@@ -862,7 +850,58 @@ class WhatsAppChannel implements Channel {
     }
   }
 
+  // ── Reply context ──────────────────────────────────────
+
+  /** What the message replies to, or undefined when it quotes nothing. */
+  private async replyContextFor(msg: WAMessage, senderJid: string, senderName: string): Promise<InboundReplyContext | undefined> {
+    const info = quotedContextOf(msg.message);
+    if (!info) return undefined;
+    try {
+      return await buildWhatsAppReplyContext(info, await this.quoteIdentity(senderJid, senderName));
+    } catch (e: unknown) {
+      log.warn({ err: e instanceof Error ? e.message : String(e) }, 'WhatsApp: could not read the quoted message');
+      return undefined;
+    }
+  }
+
+  /** The connected account's phone and LIDs, and the current sender, for quote attribution. */
+  private async quoteIdentity(senderJid: string, senderName: string): Promise<WhatsAppIdentity> {
+    const ownPhone = this.connectedPhone || (this.ownJid ? phoneFromJid(this.ownJid) : null);
+    const ownLids = new Set<string>();
+    const sessionLid = jidDecode(this.sock?.user?.lid)?.user;
+    if (sessionLid) ownLids.add(sessionLid);
+    const storedLid = ownPhone ? await this.readOwnLid(ownPhone) : null;
+    if (storedLid) ownLids.add(phoneFromJid(storedLid));
+    return {
+      ownPhone,
+      ownLids,
+      currentSenderJid: senderJid,
+      currentSenderName: senderName,
+      resolveLid: (user) => this.lookupLidPhone(user),
+    };
+  }
+
+  /** The connected account's LID from Baileys' auth state, or null. */
+  private async readOwnLid(ownPhone: string): Promise<string | null> {
+    if (!WHATSAPP_JID_USER_PATTERN.test(ownPhone)) return null;
+    try {
+      const lid = JSON.parse(await fs.promises.readFile(path.join(this.authDir, `lid-mapping-${ownPhone}.json`), 'utf8'));
+      return typeof lid === 'string' && lid ? lid : null;
+    } catch {
+      return null; // non-critical — file may not exist
+    }
+  }
+
   // ── LID resolution ─────────────────────────────────────
+
+  /** Cache LID → phone pairs from synced contacts, keeping only verified phone-format pairs. */
+  private rememberLidMappings(contacts: Iterable<Partial<Contact>>): void {
+    for (const contact of contacts) {
+      const mapping = lidMappingOf(contact);
+      if (mapping) this.lidToPhone.set(mapping.lid, mapping.phone);
+    }
+    if (this.lidToPhone.size > LID_CACHE_MAX) this.lidToPhone.clear();
+  }
 
   /**
    * Resolve a LID (Linked Identity) to a real phone number.
@@ -870,9 +909,16 @@ class WhatsAppChannel implements Channel {
    * reverse mapping files (lid-mapping-{LID}_reverse.json → "phone").
    */
   private async resolveLidToPhone(rawPhone: string): Promise<string> {
+    return (await this.lookupLidPhone(rawPhone)) ?? rawPhone;
+  }
+
+  /** The phone number a LID is known to map to, or null when there is no mapping. */
+  private async lookupLidPhone(rawPhone: string): Promise<string | null> {
     // Check in-memory cache first
     const cached = this.lidToPhone.get(rawPhone);
     if (cached) return cached;
+    // The identifier becomes part of a file name, so only digits are looked up.
+    if (!WHATSAPP_JID_USER_PATTERN.test(rawPhone)) return null;
 
     // Try the Baileys auth state reverse file: lid-mapping-{LID}_reverse.json
     try {
@@ -886,7 +932,7 @@ class WhatsAppChannel implements Channel {
       }
     } catch { /* non-critical — file may not exist */ }
 
-    return rawPhone;
+    return null;
   }
 
   // ── Public API ──────────────────────────────────────────

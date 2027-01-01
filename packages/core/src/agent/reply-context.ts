@@ -17,6 +17,9 @@ const LINE_BREAK = /\r\n|[\n\r\v\f\u0085\u2028\u2029]/;
 /** Shown in place of a sender name that is empty or reads like instructions. */
 export const UNKNOWN_SENDER = 'someone';
 
+/** Sender label for a quoted message the assistant itself sent. */
+export const ASSISTANT_SENDER = 'the assistant';
+
 /**
  * A sender name safe to place inside the quote header: one line, no control
  * or bracket characters, length-limited, and not phrased like instructions.

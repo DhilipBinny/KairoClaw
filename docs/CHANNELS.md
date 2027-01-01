@@ -91,6 +91,7 @@ No setup needed. Available at `http://localhost:18181` after starting the server
 - Group chat support (configurable)
 - Mention detection (`@phone` or quote-reply)
 - Text, image, document, voice, and video messages
+- Quoted replies passed to the agent as reference context (see below)
 - Read receipts (configurable)
 - QR code pairing from admin UI
 - Auto-reconnect with exponential backoff
@@ -121,6 +122,18 @@ No setup needed. Available at `http://localhost:18181` after starting the server
 | Send images to bot | Yes | Converted to base64 for vision models |
 | Send documents | Yes | Downloaded to workspace, path shared with agent |
 | Send voice messages | Yes | Downloaded to workspace as .ogg file |
+| Reply to an earlier message | Yes | The quoted message is shown to the agent as reference (see Quoted Replies) |
+
+### Quoted Replies
+
+When someone replies to an earlier message, the agent sees what was quoted, marked as reference material rather than instructions from the current sender.
+
+- **What is passed:** the quoted text or caption, and the quoted image when there is one (a photo, or an image sent as a document). Voice messages and stickers appear as a fixed label; videos contribute only their caption. Contacts, locations, polls, file names and URLs are not passed as fallback text.
+- **Safety:** quoted text is sanitised, cut to 1,000 characters and screened for prompt injection. Text that would be rejected if sent directly is withheld. The quote is never merged into the sender's own message.
+- **Images:** at most one quoted image, up to 10 MB, downloaded within 30 seconds. The size is checked while downloading and the content must be a real supported image. If the download fails, the quoted text is still passed. The quoted image goes to the model ahead of any image the sender attached now; it is not saved as the sender's upload.
+- **Who sent it:** the quote is attributed to the assistant only when the quoted sender's phone number matches the connected account, or their linked identity (LID) is the account's own or has a known mapping to its number. The same rule decides whether a group reply counts as addressing the assistant. Because the assistant uses your number, this includes messages you typed yourself from the phone. A sender quoting their own message is shown with their display name; anyone else is shown as "someone".
+- **Not passed:** view-once media (including its caption, at any wrapper depth; a view-once message sent to the assistant is ignored altogether), replies nested inside the quoted message, and quotes on messages the channel ignores (senders outside Allow From, group messages that do not address the assistant, rejected input).
+- **Storage:** conversation history and memory keep only what the sender wrote. The opt-in prompt recorder logs the quote along with the rest of each model request.
 
 ### Critical Constraints
 
