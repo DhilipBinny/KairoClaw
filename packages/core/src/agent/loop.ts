@@ -91,7 +91,8 @@ import {
   shouldExtractSessionMemory,
   extractSessionMemory,
 } from './session-memory.js';
-import { routeModel, stripModelOverride } from './router.js';
+import { routeModel, stripModelOverride, type RoutingTier } from './router.js';
+import { routingTierMemory, routingMemoryKey } from './routing-memory.js';
 import { classifyError, logClassifiedError } from '@agw/provider-bridge';
 
 /** Sessions currently running memory extraction — prevents concurrent extraction races. */
@@ -236,15 +237,16 @@ function storedUserText(inbound: InboundMessage, supportsVision: boolean): strin
 async function resolveModel(
   inbound: InboundMessage,
   context: AgentContext,
-): Promise<{ model: string; inbound: InboundMessage }> {
+): Promise<{ model: string; inbound: InboundMessage; tier?: RoutingTier }> {
   if (context.model) return { model: context.model, inbound };
   if (context.config.agent?.routing?.enabled) {
-    const result = await routeModel(inbound, context.callLLM, context.config, context.isProviderAvailable);
+    const previousTier = context.ephemeral ? undefined : routingTierMemory.get(routingMemoryKey(context.tenantId, context.session.id));
+    const result = await routeModel(inbound, context.callLLM, context.config, context.isProviderAvailable, previousTier);
     log.info({ tier: result.tier, reason: result.reason, stage: result.stage, model: result.model, category: 'routing' }, 'Model routed');
     if (result.stage === 'rule' && result.reason.startsWith('user override')) {
-      return { model: result.model, inbound: { ...inbound, text: stripModelOverride(inbound.text) } };
+      return { model: result.model, inbound: { ...inbound, text: stripModelOverride(inbound.text) }, tier: result.tier };
     }
-    return { model: result.model, inbound };
+    return { model: result.model, inbound, tier: result.tier };
   }
   return { model: context.config.model.primary, inbound };
 }
@@ -767,7 +769,11 @@ export async function runAgent(
     const slashResult = await handleSlashCommand(cmd!, rest.join(' '), {
       db, config, session, tenantId, userId, callLLM: context.callLLM,
     });
-    if (slashResult) return { text: slashResult.text, slashResult: true };
+    if (slashResult) {
+      // A cleared conversation must not carry the old task's tier into its first "yes".
+      if (slashResult.reset) routingTierMemory.clear(routingMemoryKey(tenantId, session.id));
+      return { text: slashResult.text, slashResult: true };
+    }
   }
 
   if (!trimmed) return { text: null };
@@ -1114,6 +1120,15 @@ export async function runAgent(
   }, 'Agent turn completed');
 
   await persistResults(s, context);
+
+  // Remember the tier only for a turn that really completed, so the next "yes" continues it.
+  // A completed turn that was not routed (fixed model, routing off) clears it instead, so a
+  // later continuation never inherits an older task's tier.
+  if (!ephemeral && !s.aborted) {
+    const tierKey = routingMemoryKey(tenantId, session.id);
+    if (routing.tier) routingTierMemory.set(tierKey, routing.tier);
+    else routingTierMemory.clear(tierKey);
+  }
   triggerMemoryExtraction(s, context);
 
   return {

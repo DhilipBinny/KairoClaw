@@ -28,6 +28,7 @@ export {
   SESSION_MEMORY_TEMPLATE,
 } from './session-memory.js';
 export type { SessionMemoryState } from './session-memory.js';
+export { formatDailyEntry, newestEntriesWithin } from './daily-notes.js';
 
 // ── Auto-memory (profile extraction + consolidation) ──────
 export {
@@ -49,3 +50,6 @@ export {
   migrateScopesToUserUUID,
   migrateToSharedDir,
 } from './scope.js';
+
+// ── Symlink-safe workspace folders ────────────────────────
+export { resolvePlainDir, resolvePlainDirSync, plainDirExistsSync } from './plain-dirs.js';
