@@ -3,6 +3,9 @@ import { randomUUID } from 'node:crypto';
 import type { AgwLogger } from '@agw/types';
 import { noopLogger } from '@agw/types';
 import { validateServerEnv, validateMcpUrl, validateResolvedMcpIP } from './security.js';
+import { SseParser, type SseEvent } from './sse-parser.js';
+import { resolveSessionEndpoint } from './sse-endpoint.js';
+import { SSE_ENDPOINT_TIMEOUT_MS } from './constants.js';
 import type {
   MCPServerConfig,
   MCPServerStatus,
@@ -211,7 +214,8 @@ class StdioTransport {
   }
 }
 
-class SSETransport {
+/** @internal Exported for tests. */
+export class SSETransport {
   private url: string;
   private headers: Record<string, string>;
   private sessionUrl: string | null = null;
@@ -220,6 +224,10 @@ class SSETransport {
   private _abortController: AbortController | null = null;
   private _connected = false;
   private log: AgwLogger;
+  private endpointWaiter: { resolve: () => void; reject: (e: Error) => void } | null = null;
+  private failed = false;
+  /** Called once when an open connection ends for any reason (code is always null). */
+  _onClose: ((code: number | null) => void) | null = null;
 
   constructor(url: string, headers: Record<string, string>, log: AgwLogger) {
     this.url = url;
@@ -227,60 +235,50 @@ class SSETransport {
     this.log = log;
   }
 
+  /** Opens the stream and resolves once the server has announced a valid session endpoint. */
   async connect(): Promise<void> {
+    this.failed = false;
     this._abortController = new AbortController();
-
     const response = await fetch(this.url, {
       headers: { ...this.headers, Accept: 'text/event-stream' },
       signal: this._abortController.signal,
+      redirect: 'error',
     });
-
     if (!response.ok) {
       throw new Error(`SSE connection failed: HTTP ${response.status}`);
     }
 
     this._connected = true;
+    const endpointReady = new Promise<void>((resolve, reject) => { this.endpointWaiter = { resolve, reject }; });
     this._readStream(response.body!).catch(() => {});
-    await new Promise(resolve => setTimeout(resolve, 1000));
-
-    if (!this._connected) {
-      throw new Error('SSE stream disconnected during initial connection');
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeout = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new Error('MCP SSE server did not announce a session endpoint in time')), SSE_ENDPOINT_TIMEOUT_MS);
+    });
+    try {
+      await Promise.race([endpointReady, timeout]);
+      // A valid endpoint followed at once by an invalid one (same read) leaves the transport failed.
+      if (!this._connected || !this.sessionUrl) throw new Error('MCP SSE connection closed before it was ready');
+    } catch (e) {
+      this.fail(e as Error);
+      throw e;
+    } finally {
+      clearTimeout(timer);
+      this.endpointWaiter = null;
     }
   }
 
   private async _readStream(body: ReadableStream<Uint8Array>): Promise<void> {
     const reader = body.getReader();
     const decoder = new TextDecoder();
-    let buffer = '';
-
+    const parser = new SseParser();
     try {
       while (true) {
         const { done, value } = await reader.read();
-        if (done) break;
-
-        buffer += decoder.decode(value, { stream: true });
-        const lines = buffer.split('\n');
-        buffer = lines.pop() || '';
-
-        let eventType = 'message';
-        let eventData = '';
-
-        for (const line of lines) {
-          if (line.startsWith('event: ')) {
-            eventType = line.slice(7).trim();
-          } else if (line.startsWith('data: ')) {
-            eventData += line.slice(6);
-          } else if (line === '') {
-            if (eventType === 'endpoint' && eventData) {
-              const baseUrl = new URL(this.url);
-              this.sessionUrl = new URL(eventData.trim(), baseUrl).toString();
-            } else if (eventType === 'message' && eventData) {
-              const msg = parseJsonrpcResponse(eventData);
-              if (msg) this._handleMessage(msg);
-            }
-            eventType = 'message';
-            eventData = '';
-          }
+        if (done || this.failed) break;
+        for (const event of parser.push(decoder.decode(value, { stream: true }))) {
+          if (this.failed) break;
+          this._handleEvent(event);
         }
       }
     } catch (err) {
@@ -288,8 +286,38 @@ class SSETransport {
         this.log.error({ err: (err as Error).message }, 'SSE stream error');
       }
     } finally {
-      this._connected = false;
+      this.fail(new Error('MCP SSE stream closed'));
     }
+  }
+
+  private _handleEvent(event: SseEvent): void {
+    if (event.event === 'endpoint') {
+      try {
+        this.sessionUrl = resolveSessionEndpoint(this.url, event.data);
+      } catch (e) {
+        // Never log the announced URL: it can carry tokens in its query string.
+        this.log.warn({ err: (e as Error).message }, 'Rejected MCP SSE session endpoint');
+        this.fail(e as Error);
+        return;
+      }
+      this.endpointWaiter?.resolve();
+    } else if (event.event === 'message') {
+      const msg = parseJsonrpcResponse(event.data);
+      if (msg) this._handleMessage(msg);
+    }
+  }
+
+  /** Tear the connection down (once) and reject everything waiting on it, in-flight POSTs included. */
+  private fail(error: Error): void {
+    if (this.failed) return;
+    this.failed = true;
+    this._connected = false;
+    this.sessionUrl = null;
+    this._abortController?.abort();
+    this.endpointWaiter?.reject(error);
+    for (const pending of this.pendingRequests.values()) pending.reject(error);
+    this.pendingRequests.clear();
+    this._onClose?.(null);
   }
 
   private _handleMessage(msg: JsonRpcResponse): void {
@@ -308,7 +336,9 @@ class SSETransport {
   }
 
   async send(method: string, params: Record<string, unknown>, timeoutMs = 30000): Promise<unknown> {
-    const postUrl = this.sessionUrl || this.url;
+    // No fallback to the configured URL: requests only go to the validated session endpoint.
+    const postUrl = this.sessionUrl;
+    if (!this._connected || !postUrl) throw new Error('MCP SSE transport is not connected');
 
     const id = randomUUID();
     const body = jsonrpcRequest(method, params, id);
@@ -328,6 +358,8 @@ class SSETransport {
         method: 'POST',
         headers: { ...this.headers, 'Content-Type': 'application/json' },
         body,
+        redirect: 'error',
+        signal: this._abortController?.signal,
       }).catch(err => {
         clearTimeout(timer);
         this.pendingRequests.delete(id);
@@ -341,10 +373,7 @@ class SSETransport {
   }
 
   async close(): Promise<void> {
-    if (this._abortController) {
-      this._abortController.abort();
-    }
-    this._connected = false;
+    this.fail(new Error('MCP SSE connection closed'));
   }
 
   get connected(): boolean {
@@ -587,18 +616,21 @@ export class MCPClient {
       this._statusMessage = 'Discovering tools...';
       await this.refreshTools();
 
-      if (this.transport instanceof StdioTransport) {
+      if (this.transport instanceof StdioTransport || this.transport instanceof SSETransport) {
+        const isSse = this.transport instanceof SSETransport;
         this.transport._onClose = (code) => {
           if (this._status === 'connected') {
             this._status = 'error';
-            this._error = `Process exited unexpectedly (code ${code})`;
+            this._error = isSse ? 'Connection to the MCP server was lost' : `Process exited unexpectedly (code ${code})`;
             this._statusMessage = null;
-            this.log.warn({ server: this.name, code }, 'MCP server process exited unexpectedly');
+            this.log.warn({ server: this.name, code }, 'MCP server connection ended unexpectedly');
           }
           if (this._onTransportCloseHandler) {
             this._onTransportCloseHandler(code);
           }
         };
+        // It may have ended while tools were being listed, before the handler was set.
+        if (!this.transport.connected) throw new Error('MCP server connection ended during setup');
       }
 
       this._status = 'connected';
@@ -606,6 +638,10 @@ export class MCPClient {
       this._statusMessage = `Connected with ${this.tools.length} tool${this.tools.length !== 1 ? 's' : ''}`;
       this.log.info({ server: this.name, tools: this.tools.length }, 'MCP server connected');
     } catch (err) {
+      // Don't leave a half-open transport (SSE stream, child process) behind a failed handshake.
+      const failed = this.transport;
+      this.transport = null;
+      await failed?.close().catch(() => {});
       this._status = 'error';
       this._error = (err as Error).message;
       this._statusMessage = null;
