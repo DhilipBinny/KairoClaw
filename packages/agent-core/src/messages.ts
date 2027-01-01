@@ -6,6 +6,7 @@
 import type { Message, MessageContentPart, ToolCall } from '@agw/types';
 import type { AgwLogger } from '@agw/types';
 import { noopLogger } from '@agw/types';
+import { CONTEXT_SUMMARY_PREFIX } from './history-rows.js';
 
 // ── Logger (module-level setter, like other extracted packages) ──
 let log: AgwLogger = noopLogger;
@@ -56,7 +57,7 @@ export function normalizeMessages(
     const last = result[result.length - 1];
     if (last && last.role === msg.role && msg.role === 'user' &&
         typeof last.content === 'string' && typeof msg.content === 'string' &&
-        !last.content.startsWith('[Context Summary')) {
+        !last.content.startsWith(CONTEXT_SUMMARY_PREFIX)) {
       last.content = last.content + '\n' + msg.content;
     } else {
       result.push({ ...msg });

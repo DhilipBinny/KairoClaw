@@ -34,7 +34,6 @@ import { sessionNotesSuperseded } from './session-memory.js';
 
 /** Channels whose sessions are always fresh and never continue a conversation. */
 const SYSTEM_CHANNELS: readonly string[] = ['cron', 'internal'];
-const CONTEXT_SUMMARY_PREFIX = '[Context Summary';
 const TRUNCATED = ' [...]';
 const BINARY_OMITTED = '[binary data omitted]';
 const BASE64_RUN = new RegExp(`(?:data:[\\w.+-]+/[\\w.+-]+;base64,)?[A-Za-z0-9+/=_-]{${SESSION_HANDOFF_BASE64_MIN_RUN},}`, 'g');
@@ -165,7 +164,7 @@ function quotable(text: string, max: number): string {
 function isConversational(row: MessageRow): boolean {
   if (!row.content?.trim()) return false;
   if (row.role === 'assistant') return !row.tool_calls;
-  return row.role === 'user' && historyRowKind(row) === 'turn' && !row.content.startsWith(CONTEXT_SUMMARY_PREFIX);
+  return row.role === 'user' && historyRowKind(row) === 'turn';
 }
 
 /** The last exchanges, each rendered as one string, oldest first. */

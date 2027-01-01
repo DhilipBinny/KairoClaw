@@ -27,6 +27,17 @@ export function safeSenderName(name: string): string {
   return flat && !detectPromptInjection(flat).suspicious ? flat : UNKNOWN_SENDER;
 }
 
+/** Line of the quote block that announces the quoted message's image. */
+const QUOTED_IMAGE_NOTE = '[The quoted message\'s image is attached before any image the user sent now.]';
+
+/**
+ * Text with the quoted-image announcement removed, for when the images had to
+ * be dropped from a request that is not rebuilt from storage.
+ */
+export function withoutQuotedImageNote(text: string): string {
+  return text.replace(`${QUOTED_IMAGE_NOTE}\n`, '');
+}
+
 /** Model-only description of the quoted message, or '' when there is none. */
 export function renderReplyContext(reply: InboundReplyContext | undefined): string {
   if (!reply) return '';
@@ -40,7 +51,7 @@ export function renderReplyContext(reply: InboundReplyContext | undefined): stri
   } else if (reply.injectionPatterns?.length) {
     lines.push('> [quoted text withheld]');
   }
-  if (reply.images?.length) lines.push('[The quoted message\'s image is attached before any image the user sent now.]');
+  if (reply.images?.length) lines.push(QUOTED_IMAGE_NOTE);
   lines.push('[End of quoted message]', '', '');
   return lines.join('\n');
 }

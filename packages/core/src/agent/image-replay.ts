@@ -10,6 +10,7 @@
  * used. Nothing here is stored.
  */
 import type { InboundMessage } from '@agw/types';
+import { classifyHistoryRow, type HistoryRowClass } from '@agw/agent-core';
 import { isSafeScopeKey } from '@agw/memory-engine';
 import { REPLAY_IMAGE_MAX_BYTES, REPLAY_IMAGES_MAX } from '../constants.js';
 import { readOwnFile, toChatImage, type ChatImage } from '../media/own-file.js';
@@ -28,27 +29,21 @@ export function withoutReplayNote(text: string): string {
 
 type Kind = 'turn' | 'boundary' | 'skip';
 
-function parseMeta(metadata: string | null): Record<string, unknown> {
-  if (!metadata) return {};
-  try {
-    const parsed: unknown = JSON.parse(metadata);
-    return parsed && typeof parsed === 'object' ? parsed as Record<string, unknown> : {};
-  } catch {
-    return {};
-  }
-}
+const KIND_OF_CLASS: Record<HistoryRowClass, Kind> = {
+  'user-turn': 'turn',
+  'context-summary': 'boundary',
+  'file-restoration': 'skip',
+  other: 'skip',
+};
 
 /**
  * How a history row relates to turn boundaries. A real user message starts a
  * turn; a compaction summary ends what came before it; the file-restoration
- * note compaction adds is not a turn at all.
+ * note compaction adds is not a turn at all. Uses the shared row classifier,
+ * so a user who types "[Context Summary" still starts a turn.
  */
 export function historyRowKind(row: HistoryRow): Kind {
-  if (row.role !== 'user') return 'skip';
-  const meta = parseMeta(row.metadata);
-  if (meta.type === 'file-restoration') return 'skip';
-  if (meta.compacted === true) return 'boundary';
-  return 'turn';
+  return KIND_OF_CLASS[classifyHistoryRow({ role: row.role, content: row.content ?? null, metadata: row.metadata })];
 }
 
 /**

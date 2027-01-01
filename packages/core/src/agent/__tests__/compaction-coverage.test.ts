@@ -35,7 +35,15 @@ const KEEP = 4;
 const ROWS = 16;
 /** Long enough that 16 rows pass the hard threshold of the small test window below. */
 const BODY = 'x'.repeat(600);
-const SMALL_WINDOW = 10_000;
+/**
+ * Pre-turn compaction budgets history against the window minus the measured
+ * request (prompt + reply allowance). With this window and allowance the
+ * 16-row history is over the hard threshold yet the request alone still fits.
+ */
+const SMALL_WINDOW = 5_000;
+const SMALL_OUTPUT_ALLOWANCE = 1_000;
+/** `/compact` measures no request, so it budgets with the fixed default overhead and needs a larger window. */
+const MANUAL_COMPACT_WINDOW = 10_000;
 const GROWN_INPUT_TOKENS = 5_000;
 const THINKING = JSON.stringify([{ thinking: 'Check the totals first', signature: 'sig-xyz' }]);
 /** Pushes the notes past the 12,000-character compaction limit but under the 20,000 write cap. */
@@ -48,10 +56,10 @@ type Db = TestDb | SQLiteAdapter;
 let workspace: string;
 let db: Db;
 
-function config(): GatewayConfig {
+function config(contextWindow = SMALL_WINDOW): GatewayConfig {
   return {
     model: { primary: MODEL, fallback: '', fallbackChain: [] },
-    models: { capabilities: { [MODEL]: { contextWindow: SMALL_WINDOW } } },
+    models: { capabilities: { [MODEL]: { contextWindow, maxOutputTokens: SMALL_OUTPUT_ALLOWANCE } } },
     agent: {
       name: 'Test', workspace, maxToolRounds: 5,
       compactionThreshold: 0.75, softCompactionThreshold: 0.5, keepRecentMessages: KEEP,
@@ -309,7 +317,7 @@ describe('manual /compact', () => {
     const session = (await new SessionRepository(db as never).getById('s1'))!;
     const callLLM = llm();
 
-    const result = await handleSlashCommand('/compact', '', { db: db as never, config: config(), session, tenantId: TENANT, scopeKey: SCOPE, callLLM: callLLM as never });
+    const result = await handleSlashCommand('/compact', '', { db: db as never, config: config(MANUAL_COMPACT_WINDOW), session, tenantId: TENANT, scopeKey: SCOPE, callLLM: callLLM as never });
 
     expect([result!.text.includes('(session-memory)'), callLLM.mock.calls.length, (await savedState()).lastExtractedMessageId])
       .toEqual([true, 0, await newIdOf(14)]);
@@ -356,7 +364,8 @@ describe('compaction inside a turn', () => {
 
     await runTurn(config(), turnLLM(prompts, false));
 
-    expect([prompts.length, prompts[1]!.includes('[User]: [Context Summary'), prompts[1]!.includes('message 1 ')]).toEqual([2, true, false]);
+    const rewritten = (await rows())[0]!.content.startsWith('[Context Summary');
+    expect([rewritten, prompts.length, prompts[1]!.includes('[User]: [Context Summary'), prompts[1]!.includes('message 1 ')]).toEqual([true, 2, true, false]);
   });
 
   it('lets a below-threshold turn check proceed while a background extraction is blocked', async () => {
