@@ -44,12 +44,14 @@ export class SessionRepository {
     channel: string;
     chatId?: string;
     model?: string;
+    /** Initial metadata (defaults to empty). */
+    metadata?: Record<string, unknown>;
   }): Promise<SessionRow> {
     const now = new Date().toISOString();
 
     await this.db.run(
       `INSERT INTO sessions (id, tenant_id, user_id, channel, chat_id, model, input_tokens, output_tokens, turns, metadata, created_at, updated_at, expires_at)
-       VALUES (?, ?, ?, ?, ?, ?, 0, 0, 0, '{}', ?, ?, NULL)`,
+       VALUES (?, ?, ?, ?, ?, ?, 0, 0, 0, ?, ?, ?, NULL)`,
       [
         session.id,
         session.tenantId,
@@ -57,6 +59,7 @@ export class SessionRepository {
         session.channel,
         session.chatId ?? null,
         session.model ?? null,
+        JSON.stringify(session.metadata ?? {}),
         now,
         now,
       ],

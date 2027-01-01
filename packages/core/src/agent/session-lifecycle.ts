@@ -2,6 +2,11 @@ import type { SessionConfig } from '@agw/types';
 import type { SessionRow } from '../db/repositories/session.js';
 
 const MS_PER_MINUTE = 60_000;
+
+/** True for a shared group chat (Telegram group or WhatsApp group), which no single user owns. */
+export function isGroupChatId(chatId: string): boolean {
+  return chatId.startsWith('telegram:-') || chatId.includes('@g.us');
+}
 const MS_PER_DAY = 24 * 60 * MS_PER_MINUTE;
 
 /**

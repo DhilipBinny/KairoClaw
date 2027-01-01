@@ -43,7 +43,7 @@ function parseMeta(metadata: string | null): Record<string, unknown> {
  * turn; a compaction summary ends what came before it; the file-restoration
  * note compaction adds is not a turn at all.
  */
-function rowKind(row: HistoryRow): Kind {
+export function historyRowKind(row: HistoryRow): Kind {
   if (row.role !== 'user') return 'skip';
   const meta = parseMeta(row.metadata);
   if (meta.type === 'file-restoration') return 'skip';
@@ -61,14 +61,14 @@ export function previousTurnRefs(rows: readonly HistoryRow[], media: MediaScope)
   const scope = media.scopeKey;
   if (!scope || !isSafeScopeKey(scope)) return [];
   let start = rows.length - 1;
-  while (start >= 0 && rowKind(rows[start]!) === 'skip') start--;
-  if (start >= 0 && rowKind(rows[start]!) === 'boundary') start++;
+  while (start >= 0 && historyRowKind(rows[start]!) === 'skip') start--;
+  if (start >= 0 && historyRowKind(rows[start]!) === 'boundary') start++;
   if (start < 0) start = 0;
   const picked: MediaRef[] = [];
   // Newest first, so only as many files are checked as are needed.
   for (let i = rows.length - 1; i >= start && picked.length < REPLAY_IMAGES_MAX; i--) {
     const row = rows[i]!;
-    const origin = row.role === 'user' && rowKind(row) === 'turn' ? 'upload' : row.role === 'assistant' ? 'generated' : null;
+    const origin = row.role === 'user' && historyRowKind(row) === 'turn' ? 'upload' : row.role === 'assistant' ? 'generated' : null;
     if (!origin) continue;
     const refs = parseMediaRefs(row.metadata).filter(r => r.origin === origin && r.scope === scope);
     for (let j = refs.length - 1; j >= 0 && picked.length < REPLAY_IMAGES_MAX; j--) {
