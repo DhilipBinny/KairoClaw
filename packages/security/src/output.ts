@@ -21,6 +21,7 @@ interface SecretPattern {
 
 const SECRET_PATTERNS: readonly SecretPattern[] = [
   { id: 'AGW_KEY', regex: /agw_sk_[a-f0-9]{64}/g, label: '***AGW_KEY_REDACTED***', priority: 100 },
+  { id: 'AGW_SETUP', regex: /agw_setup_[A-Za-z0-9_-]{43}/g, label: '***AGW_SETUP_REDACTED***', priority: 100 },
   { id: 'GITHUB_PAT', regex: /github_pat_[0-9a-zA-Z_]{22,100}/g, label: '***GITHUB_PAT_REDACTED***', priority: 95 },
   { id: 'SK_ANT', regex: /sk-ant-[a-zA-Z0-9-]{20,200}/g, label: '***SK_REDACTED***', priority: 90 },
   { id: 'SK_GENERIC', regex: /sk-(?!ant-)[a-zA-Z0-9]{20,200}/g, label: '***SK_REDACTED***', priority: 85 },

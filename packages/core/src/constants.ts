@@ -62,6 +62,24 @@ export const LOGIN_MAP_MAX_SIZE = 10_000;
 export const AUTH_FAIL_RATE_LIMIT = 20;
 export const AUTH_FAIL_RATE_WINDOW_MS = 60_000;
 
+// ── First-run setup ─────────────────────────────────────────
+
+/** How long a boot-issued setup token stays redeemable. A restart issues a new one. */
+export const SETUP_TOKEN_TTL_MS = 15 * 60_000;
+/** Random bytes in a setup token (encoded base64url after the prefix). */
+export const SETUP_TOKEN_BYTES = 32;
+export const SETUP_TOKEN_PREFIX = 'agw_setup_';
+/** Public endpoint that redeems the setup token and creates the first admin. */
+export const SETUP_ROUTE = '/api/v1/auth/setup';
+/** Upper bound on the setup request body; the real payload is well under 1 KB. */
+export const SETUP_BODY_LIMIT_BYTES = 4_096;
+export const SETUP_TOKEN_MAX_LENGTH = 256;
+export const SETUP_ADMIN_NAME_MAX_LENGTH = 100;
+/** Permanent API keys: prefix plus 32 random bytes as lowercase hex. */
+export const API_KEY_PREFIX = 'agw_sk_';
+export const API_KEY_BYTES = 32;
+export const API_KEY_FORMAT = /^agw_sk_[0-9a-f]{64}$/;
+
 // ── Alerts ─────────────────────────────────────────────────
 
 export const ALERT_GROUP_WAIT_MS = 30_000;

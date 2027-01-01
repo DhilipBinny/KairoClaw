@@ -3,7 +3,11 @@
 # Required environment variables (set in Railway dashboard → Variables):
 #   RAILWAY_RUN_UID=0       — fixes volume permission errors
 #   PORT=18181              — must match the app's listening port
-#   AGW_ADMIN_KEY=<secret>  — your admin login key (used in setup wizard)
+#
+# First run: open <your-app-url>/setup and enter the one-time setup token from
+# the deploy logs (under "FIRST RUN"). It expires after 15 minutes; restart for
+# a new one. Use the HTTPS app URL: setup refuses plain HTTP (except localhost).
+# AGW_ADMIN_KEY is deprecated and no longer needed.
 #
 # Volume: create a volume and mount at /data (persistent storage for DB + secrets)
 

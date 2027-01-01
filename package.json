@@ -27,6 +27,7 @@
     "dev:v2": "pnpm --filter @agw/core dev",
     "typecheck": "pnpm -r typecheck",
     "lint": "eslint packages/core/src/ packages/types/src/",
+    "pretest": "pnpm --filter @agw/ui exec svelte-kit sync",
     "test": "vitest run",
     "test:watch": "vitest",
     "test:coverage": "vitest run --coverage",

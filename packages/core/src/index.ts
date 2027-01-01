@@ -76,6 +76,8 @@ setTokenEstimatorLogger(toAgwLogger(_agentLog));
 // Routes
 import { registerHealthRoutes } from './routes/health.js';
 import { registerAuthRoutes } from './routes/auth.js';
+import { registerSetupRoutes } from './routes/setup.js';
+import { issueBootSetupToken } from './auth/setup-boot.js';
 import { registerSessionRoutes } from './routes/sessions.js';
 import { registerConfigRoutes } from './routes/config.js';
 import { registerUsageRoutes } from './routes/usage.js';
@@ -188,20 +190,15 @@ async function main(): Promise<void> {
     }
   } catch { /* non-critical */ }
 
-  // 4. Seed database (first run — skipped if migration populated tenants)
-  const { apiKey, isFirstRun, keyChosen } = await seedDatabase(db);
-  if (isFirstRun && keyChosen) {
-    _bootLog.info('First run: admin created with the key from AGW_ADMIN_KEY');
-  } else if (isFirstRun && apiKey) {
-    _bootLog.info([
-      '', '='.repeat(60),
-      '  FIRST RUN — Your admin API key:',
-      `  ${apiKey}`,
-      '',
-      '  Save this key! It will not be shown again.',
-      '  Tip: Set AGW_ADMIN_KEY (or AGW_ADMIN_KEY_FILE) to choose your own key.',
-      '='.repeat(60), '',
-    ].join('\n'));
+  // 4. Seed database (first run — skipped if migration populated tenants).
+  // The first admin is created by redeeming the setup token issued at step 18.
+  const seed = await seedDatabase(db);
+  if (seed.legacyAdminKey) {
+    _bootLog.warn(
+      'First run: admin created from AGW_ADMIN_KEY. This variable is deprecated; '
+      + 'save the key, then remove AGW_ADMIN_KEY / AGW_ADMIN_KEY_FILE. '
+      + 'Leave it unset on new installs to use the one-time setup token.',
+    );
   }
 
   // 4b. Seed default workspace persona files from workspace-defaults/
@@ -769,6 +766,7 @@ async function main(): Promise<void> {
   // 12. Register ALL routes
   await server.register(registerHealthRoutes, { secretsStore });
   await server.register(registerAuthRoutes);
+  await server.register(registerSetupRoutes, { tenantId, auditService });
   await server.register(registerSessionRoutes, { progressBus });
   // Config change handler — hot-reload channels when toggled via Settings UI
   const onConfigChange = async (dotPath: string, value: unknown) => {
@@ -1214,7 +1212,12 @@ async function main(): Promise<void> {
   const port = config.gateway?.port || 18181;
   const host = config.gateway?.host || '0.0.0.0';
 
+  // Issue the setup token just before listening so little of its lifetime is
+  // spent booting; its digest is committed before the token is shown.
+  const showSetupToken = await issueBootSetupToken({ db, tenantId, auditService, log: _bootLog, firstRun: seed.isFirstRun });
+
   await server.listen({ port, host });
+  showSetupToken?.(`http://${host === '0.0.0.0' ? 'localhost' : host}:${port}/setup`);
 
   _bootLog.info(
     { port, host, telegram: !!channelRegistry.telegram, whatsapp: !!channelRegistry.whatsapp, tools: toolRegistry.size },
