@@ -9,13 +9,14 @@
 export type {
   CompactionCheck,
   CompactionResult,
+  CompactionOptions,
   CallLLMFn,
   MessageWriter,
   MessageStore,
   CompactionMemoryStore,
 } from '@agw/agent-core';
 
-export { estimateTokens, estimateMessageTokens } from '@agw/agent-core';
+export { estimateTokens, estimateMessageTokens, COMPACTION_NOOP_REASONS } from '@agw/agent-core';
 export type { MessageRow } from '@agw/agent-core';
 
 // ── Wrapped re-exports ───────────────────────────────────────
@@ -35,6 +36,8 @@ import {
   type CompactionCheck,
   type CompactionResult,
   type CompactionMemoryStore,
+  type CompactionOptions,
+  COMPACTION_NOOP_REASONS,
 } from '@agw/agent-core';
 import { createModuleLogger } from '../observability/logger.js';
 
@@ -79,8 +82,14 @@ export async function needsCompaction(
   modelId: string,
   db: DatabaseAdapter,
   config: GatewayConfig,
+  options: CompactionOptions = {},
 ): Promise<CompactionCheck> {
-  return _needsCompaction(sessionId, modelId, repoToMessageStore(db), config);
+  return _needsCompaction(sessionId, modelId, repoToMessageStore(db), config, options);
+}
+
+/** The caller's options, with the session's own extraction state when none is given. */
+function withSessionMemory(db: DatabaseAdapter, sessionId: string, options: CompactionOptions): CompactionOptions {
+  return { ...options, memory: options.memory ?? sessionMemoryStore(db, sessionId) };
 }
 
 /**
@@ -96,9 +105,10 @@ export async function compactSession(
   config: GatewayConfig,
   callLLM?: CallLLMFn,
   scopeKey?: string | null,
+  options: CompactionOptions = {},
 ): Promise<CompactionResult> {
   return withSessionExtraction(sessionId, () => _compactSession(
-    sessionId, tenantId, modelId, repoToMessageStore(db), db, config, callLLM, scopeKey, { memory: sessionMemoryStore(db, sessionId) },
+    sessionId, tenantId, modelId, repoToMessageStore(db), db, config, callLLM, scopeKey, withSessionMemory(db, sessionId, options),
   ));
 }
 
@@ -109,9 +119,11 @@ export async function compactSession(
  * - Stage 1 (soft, 50% threshold): Strip old tool results in-place, no LLM call
  * - Stage 2 (hard, 75% threshold): Full LLM summarization with structured output
  *
- * The size check runs without any lock, so an ordinary turn never waits for a
- * background extraction. Only when a stage is due does it take the session's
- * extraction guard, where the check is repeated on fresh history.
+ * `options.overheadTokens` is the measured rest of the request; thresholds
+ * apply to what it leaves of the window. The size check runs without any
+ * lock, so an ordinary turn never waits for a background extraction. Only
+ * when a stage is due does it take the session's extraction guard, where the
+ * check is repeated on fresh history.
  */
 export async function checkAndCompact(
   sessionId: string,
@@ -121,11 +133,34 @@ export async function checkAndCompact(
   callLLM?: CallLLMFn,
   tenantId?: string,
   scopeKey?: string | null,
+  options: CompactionOptions = {},
 ): Promise<CompactionResult> {
   const messageStore = repoToMessageStore(db);
-  const { stage, tokens, threshold } = await _assessCompaction(sessionId, modelId, messageStore, config);
+  const { stage, tokens, threshold, overheadExceedsWindow } = await _assessCompaction(sessionId, modelId, messageStore, config, options);
+  if (overheadExceedsWindow) return { compacted: false, tokens, threshold, reason: COMPACTION_NOOP_REASONS.overheadExceedsWindow };
   if (stage === 'none') return { compacted: false, tokens, threshold };
   return withSessionExtraction(sessionId, () => _checkAndCompact(
-    sessionId, modelId, messageStore, db, config, callLLM, tenantId, scopeKey, { memory: sessionMemoryStore(db, sessionId) },
+    sessionId, modelId, messageStore, db, config, callLLM, tenantId, scopeKey, withSessionMemory(db, sessionId, options),
   ));
+}
+
+/**
+ * Manual `/compact`: the same stages as checkAndCompact, but a due hard
+ * compaction always runs. The ordinary pre-turn check skips a history whose
+ * summary was recently too large to help; a person asking for compaction
+ * gets a fresh attempt.
+ */
+export async function compactOnRequest(
+  sessionId: string,
+  modelId: string,
+  db: DatabaseAdapter,
+  config: GatewayConfig,
+  callLLM: CallLLMFn | undefined,
+  tenantId: string,
+  scopeKey?: string | null,
+): Promise<CompactionResult> {
+  const { stage } = await _assessCompaction(sessionId, modelId, repoToMessageStore(db), config);
+  if (stage === 'hard') return compactSession(sessionId, tenantId, modelId, db, config, callLLM, scopeKey);
+  // History can grow into the hard stage before the guarded re-check; it must still skip the memo.
+  return checkAndCompact(sessionId, modelId, db, config, callLLM, tenantId, scopeKey, { manual: true });
 }

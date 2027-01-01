@@ -35,7 +35,7 @@ import {
   clearSessionMemoryInAllScopes,
   SESSION_MEMORY_COVERAGE_VERSION,
 } from '@agw/memory-engine';
-import { resetCoverageState } from '@agw/agent-core';
+import { forgetIneffective, resetCoverageState } from '@agw/agent-core';
 import type { SessionMemoryState, MessageLister, SessionUpdater } from '@agw/memory-engine';
 import { createModuleLogger } from '../observability/logger.js';
 import { KeyedMutex } from '../queue/keyed-mutex.js';
@@ -93,7 +93,9 @@ export async function saveSessionMemoryState(
   state: SessionMemoryState,
   sessionRepo: SessionRepository,
 ): Promise<void> {
-  return _saveSessionMemoryState(sessionId, state, repoToSessionUpdater(sessionRepo));
+  await _saveSessionMemoryState(sessionId, state, repoToSessionUpdater(sessionRepo));
+  // New notes or coverage may let a summary that was too large now fit.
+  forgetIneffective(sessionId);
 }
 
 /** `saveSessionMemoryState` for callers already holding the session's metadata lock. */

@@ -11,7 +11,7 @@ import type { GatewayConfig, DatabaseAdapter } from '@agw/types';
 import type { SessionRow } from '../db/repositories/session.js';
 import { SessionRepository } from '../db/repositories/session.js';
 import { MessageRepository } from '../db/repositories/message.js';
-import { checkAndCompact } from './compaction.js';
+import { compactOnRequest } from './compaction.js';
 import { invalidateSessionNotes, withSessionExtraction } from './session-memory.js';
 import {
   handleSlashCommand as _handleSlashCommand,
@@ -82,6 +82,6 @@ export async function handleSlashCommand(
     tenantId,
     userId,
     callLLM,
-    compact: () => checkAndCompact(session.id, config.model.primary, db, config, callLLM, tenantId, scopeKey),
+    compact: () => compactOnRequest(session.id, config.model.primary, db, config, callLLM, tenantId, scopeKey),
   });
 }

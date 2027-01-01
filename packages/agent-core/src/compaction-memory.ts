@@ -52,6 +52,8 @@ export interface CoverageContext {
   messageLister: MessageLister;
   memory: CompactionMemoryStore;
   callLLM?: (args: ChatArgs) => Promise<ProviderResponse>;
+  /** False once this compaction already ran its catch-up: coverage is then only rechecked. */
+  allowCatchUp?: boolean;
 }
 
 /** The notes and the state that certifies them. */
@@ -80,23 +82,26 @@ function checkCoverage(ctx: CoverageContext, state: SessionMemoryState | null, m
 
 /**
  * Return notes that cover every removed row, running one catch-up extraction
- * when the saved notes fall short. The caller must already hold the session's
- * extraction guard. Returns the latest known state either way so the caller
- * can carry its counters forward.
+ * when the saved notes fall short (unless `ctx.allowCatchUp` is false). The
+ * caller must already hold the session's extraction guard. Returns the latest
+ * known state either way so the caller can carry its counters forward, and
+ * whether a catch-up was attempted.
  */
 export async function resolveCoveredNotes(
   ctx: CoverageContext,
   olderMessages: MessageRow[],
   allMessages: MessageRow[],
-): Promise<{ covered: CoveredNotes | null; state: SessionMemoryState | null }> {
+): Promise<{ covered: CoveredNotes | null; state: SessionMemoryState | null; caughtUp: boolean }> {
   const maxRemovedId = maxMessageId(olderMessages);
   let state: SessionMemoryState | null = null;
+  let caughtUp = false;
   try {
     state = await ctx.memory.loadState();
     const covered = checkCoverage(ctx, state, maxRemovedId);
-    if (covered || !ctx.callLLM || ctx.config.agent?.sessionMemory?.enabled === false) return { covered, state };
+    if (covered || !ctx.callLLM || ctx.allowCatchUp === false || ctx.config.agent?.sessionMemory?.enabled === false) return { covered, state, caughtUp };
 
     log.info({ sessionId: ctx.sessionId, cursor: state?.lastExtractedMessageId ?? 0, maxRemovedId }, 'Compaction: session notes do not cover removed messages, catching up');
+    caughtUp = true;
     state = await extractSessionMemory({
       sessionId: ctx.sessionId,
       scopeKey: ctx.scopeKey,
@@ -107,10 +112,10 @@ export async function resolveCoveredNotes(
       callLLM: ctx.callLLM,
     });
     await ctx.memory.saveState(state);
-    return { covered: checkCoverage(ctx, state, maxRemovedId), state };
+    return { covered: checkCoverage(ctx, state, maxRemovedId), state, caughtUp };
   } catch (err) {
     log.warn({ sessionId: ctx.sessionId, err: err instanceof Error ? err.message : String(err) }, 'Compaction: session notes unavailable, falling back');
-    return { covered: null, state };
+    return { covered: null, state, caughtUp };
   }
 }
 

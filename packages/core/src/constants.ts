@@ -120,6 +120,12 @@ export const REPLAY_IMAGES_MAX = 2;
 export const REPLAY_IMAGE_MAX_BYTES = 3_750_000;
 /** Longest side, in pixels, of an image shown again (the providers' hard limit is 8000). */
 export const REPLAY_IMAGE_MAX_DIMENSION = 8_000;
+/**
+ * Tokens one attached image is assumed to cost when budgeting a request for
+ * compaction. Roughly a 1.15-megapixel image on Anthropic's width*height/750
+ * scale; providers resize larger images down to about this.
+ */
+export const IMAGE_TOKEN_ESTIMATE = 1_600;
 /** Longest quoted-message text passed to the agent when a user replies to a message. */
 export const REPLY_QUOTE_MAX_CHARS = 1_000;
 /** Longest quoted-message sender name passed to the agent. */

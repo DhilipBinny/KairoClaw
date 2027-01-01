@@ -41,6 +41,8 @@ export interface MediaScope {
 export interface HistoryRow {
   role: string;
   metadata: string | null;
+  /** Row text; lets the row classifier recognise legacy summaries stored without metadata. */
+  content?: string | null;
 }
 
 const MEDIA_ORIGINS: readonly MediaOrigin[] = ['upload', 'generated'];
