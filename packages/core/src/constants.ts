@@ -114,6 +114,12 @@ export const CHAT_IMAGE_EXTENSIONS: Readonly<Record<string, string>> = {
 export const DEFAULT_CHAT_IMAGE_MIME = 'image/jpeg';
 /** Most earlier images the agent is reminded of (with their saved paths) when history is loaded. */
 export const HISTORY_MEDIA_NOTES_MAX = 10;
+/** Most images from the previous turn shown to the model again on the next message. */
+export const REPLAY_IMAGES_MAX = 2;
+/** Largest image shown again; about 5 MB once base64-encoded, within every provider's per-image limit. */
+export const REPLAY_IMAGE_MAX_BYTES = 3_750_000;
+/** Longest side, in pixels, of an image shown again (the providers' hard limit is 8000). */
+export const REPLAY_IMAGE_MAX_DIMENSION = 8_000;
 /** Longest quoted-message text passed to the agent when a user replies to a message. */
 export const REPLY_QUOTE_MAX_CHARS = 1_000;
 /** Longest quoted-message sender name passed to the agent. */

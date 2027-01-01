@@ -38,7 +38,7 @@ export interface MediaScope {
   scopeKey: string | null | undefined;
 }
 
-interface HistoryRow {
+export interface HistoryRow {
   role: string;
   metadata: string | null;
 }
@@ -145,7 +145,8 @@ export function generatedMediaRef(
   }
 }
 
-function expectedPath(workspace: string, ref: MediaRef): string {
+/** Where a referenced image is saved, as a real path under the workspace. */
+export function expectedPath(workspace: string, ref: MediaRef): string {
   return path.join(fs.realpathSync(workspace), scopeMediaRelDir(ref.scope), ref.fileName);
 }
 
