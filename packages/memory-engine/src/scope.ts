@@ -129,6 +129,15 @@ export function resolveScopedFile(
  * Get the memory directory for a scope.
  * Memory is always isolated — no fallback to global when scoped.
  */
+/** Every scope that has a directory in the workspace (unsafe names are skipped). */
+export function listScopeKeys(workspace: string): string[] {
+  const scopesDir = path.join(workspace, SCOPE_DIR_NAME);
+  if (!fs.existsSync(scopesDir)) return [];
+  return fs.readdirSync(scopesDir, { withFileTypes: true })
+    .filter(entry => entry.isDirectory() && isSafeScopeKey(entry.name))
+    .map(entry => entry.name);
+}
+
 export function getScopedMemoryDir(
   workspace: string,
   scopeKey: string | null,

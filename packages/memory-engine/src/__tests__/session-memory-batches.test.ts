@@ -175,6 +175,19 @@ describe('extractSessionMemory batches', () => {
     expect([messageLister.listSinceId.mock.calls[0]![1], result.lastExtractedMessageId]).toEqual([0, 3]);
   });
 
+  it('rebuilds from the start when the saved cursor is malformed', async () => {
+    writeNotes();
+    const messageLister = lister(rows(3));
+
+    const result = await extractSessionMemory({
+      sessionId: SESSION, scopeKey: null, messageLister, config: config(),
+      state: { coverageVersion: SESSION_MEMORY_COVERAGE_VERSION, extractionCount: 1 } as unknown as SessionMemoryState,
+      currentTokens: 9_000, callLLM: ok,
+    });
+
+    expect([messageLister.listSinceId.mock.calls[0]![1], result.lastExtractedMessageId]).toEqual([0, 3]);
+  });
+
   it('does not certify coverage when continuing an unversioned cursor', async () => {
     writeNotes();
 

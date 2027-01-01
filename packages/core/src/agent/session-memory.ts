@@ -24,14 +24,18 @@ export {
 import type { GatewayConfig, ChatArgs, ProviderResponse } from '@agw/types';
 import type { DatabaseAdapter } from '../db/index.js';
 import { MessageRepository } from '../db/repositories/message.js';
-import { SessionRepository } from '../db/repositories/session.js';
+import { SessionRepository, type SessionRow } from '../db/repositories/session.js';
 import {
   extractSessionMemory as _extractSessionMemory,
   saveSessionMemoryState as _saveSessionMemoryState,
   loadSessionMemoryState,
   createInitialState,
   setSessionMemoryLogger,
+  clearSessionMemory,
+  clearSessionMemoryInAllScopes,
+  SESSION_MEMORY_COVERAGE_VERSION,
 } from '@agw/memory-engine';
+import { resetCoverageState } from '@agw/agent-core';
 import type { SessionMemoryState, MessageLister, SessionUpdater } from '@agw/memory-engine';
 import { createModuleLogger } from '../observability/logger.js';
 import { KeyedMutex } from '../queue/keyed-mutex.js';
@@ -92,6 +96,17 @@ export async function saveSessionMemoryState(
   return _saveSessionMemoryState(sessionId, state, repoToSessionUpdater(sessionRepo));
 }
 
+/** `saveSessionMemoryState` for callers already holding the session's metadata lock. */
+export async function saveSessionMemoryStateUnlocked(
+  sessionId: string,
+  state: SessionMemoryState,
+  sessionRepo: SessionRepository,
+): Promise<void> {
+  return _saveSessionMemoryState(sessionId, state, {
+    mutateMetadata: (id, mutate) => sessionRepo.mutateMetadataUnlocked(id, mutate),
+  });
+}
+
 // ── Per-session extraction guard ─────────────────────────
 //
 // Turn-end extraction, session-end extraction and compaction all move the
@@ -139,4 +154,43 @@ export async function extractAndSaveSessionMemory(opts: {
   await saveSessionMemoryState(opts.sessionId, next, sessionRepo);
   // Every successful batch counts one extraction; an unchanged count means no notes were written.
   return { state: next, advanced: next.extractionCount > state.extractionCount };
+}
+
+// ── Destructive history edits ────────────────────────────
+
+/**
+ * True when the saved state says the notes on disk no longer describe the
+ * history: coverage was restarted from zero (after a fallback compaction, a
+ * reset or a deleted covered message). Such notes are never injected, even if
+ * removing the file failed. Sessions with no saved state (legacy) keep their
+ * notes as before.
+ */
+export function sessionNotesSuperseded(session: Pick<SessionRow, 'metadata'>): boolean {
+  const state = loadSessionMemoryState(session as SessionRow);
+  return state?.coverageVersion === SESSION_MEMORY_COVERAGE_VERSION && state.lastExtractedMessageId === 0;
+}
+
+/**
+ * History the notes may describe was removed (/new, /reset, or a deleted
+ * covered message): coverage restarts from zero, so neither the prompt nor the
+ * next extraction uses the old notes, and the notes file is removed (best
+ * effort). Without a known scope the session's notes are removed from every
+ * scope. The caller must hold the session's extraction guard.
+ */
+export async function invalidateSessionNotes(opts: {
+  db: DatabaseAdapter;
+  workspace: string;
+  sessionId: string;
+  scopeKey?: string | null;
+}): Promise<void> {
+  const repo = new SessionRepository(opts.db);
+  const row = await repo.getById(opts.sessionId);
+  if (!row) return;
+  await saveSessionMemoryState(opts.sessionId, resetCoverageState(loadSessionMemoryState(row)), repo);
+  try {
+    if (opts.scopeKey === undefined) clearSessionMemoryInAllScopes(opts.workspace, opts.sessionId);
+    else clearSessionMemory(opts.workspace, opts.scopeKey, opts.sessionId);
+  } catch (e) {
+    log.warn({ sessionId: opts.sessionId, err: e instanceof Error ? e.message : String(e) }, 'Failed to remove superseded session notes');
+  }
 }

@@ -6,6 +6,7 @@ import { SessionRepository } from '../db/repositories/session.js';
 import { MessageRepository } from '../db/repositories/message.js';
 import { ToolCallRepository } from '../db/repositories/tool-call.js';
 import { UsageRepository } from '../db/repositories/usage.js';
+import { invalidateSessionNotes, loadSessionMemoryState, withSessionExtraction } from '../agent/session-memory.js';
 import { getDb, getTenantId, assertSessionAccess, getConfig } from './utils.js';
 import type { ProgressBus } from '@agw/tool-platform';
 import { SESSION_LIST_DEFAULT, SESSION_LIST_MAX } from '../constants.js';
@@ -233,11 +234,21 @@ export const registerSessionRoutes: FastifyPluginAsync<SessionRoutesOptions> = a
     const msgId = parseInt(messageId);
     if (isNaN(msgId)) return reply.code(400).send({ error: 'Invalid message ID' });
 
-    await messageRepo.deleteFromId(id, msgId);
-
-    // Update session turn count
-    const turns = await sessionRepo.countUserTurns(id);
-    await sessionRepo.setTurns(id, turns);
+    // Compaction rewrites history from a snapshot while holding this guard, so
+    // deleting inside it keeps a rewrite from re-inserting the removed rows. A
+    // rewrite also renumbers rows: if the id is gone, the request is stale.
+    const workspace = getConfig(request).agent?.workspace || '';
+    const deleted = await withSessionExtraction(id, async () => {
+      if (!(await messageRepo.existsInSession(id, msgId))) return false;
+      const saved = loadSessionMemoryState((await sessionRepo.getById(id)) ?? session);
+      await messageRepo.deleteFromId(id, msgId);
+      // The notes may describe the deleted rows (always assumed without a saved
+      // cursor): they must not bring them back through the prompt or compaction.
+      if (!saved || msgId <= saved.lastExtractedMessageId) await invalidateSessionNotes({ db, workspace, sessionId: id });
+      await sessionRepo.setTurns(id, await sessionRepo.countUserTurns(id));
+      return true;
+    });
+    if (!deleted) return reply.code(409).send({ error: 'The conversation changed. Reload it and try again.' });
 
     return { success: true };
   });

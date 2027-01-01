@@ -5,6 +5,7 @@ export {
   needsCompaction,
   compactSession,
   checkAndCompact,
+  assessCompaction,
   setCompactionLogger,
 } from './compaction.js';
 export type {
@@ -14,7 +15,11 @@ export type {
   CompactionCheck,
   CompactionResult,
   CallLLMFn,
+  CompactionMemoryStore,
+  CompactionOptions,
+  CompactionAssessment,
 } from './compaction.js';
+export { resetCoverageState } from './compaction-memory.js';
 
 // ── System Prompt ────────────────────────────────────────
 export { buildSystemPrompt, setPromptLogger } from './prompt.js';

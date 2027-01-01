@@ -13,6 +13,8 @@ export { consolidateMemory } from '@agw/memory-engine';
 import type { GatewayConfig, ChatArgs, ProviderResponse } from '@agw/types';
 import type { DatabaseAdapter } from '../db/index.js';
 import { MessageRepository } from '../db/repositories/message.js';
+import { SessionRepository } from '../db/repositories/session.js';
+import { sessionNotesSuperseded } from './session-memory.js';
 import {
   autoSummarizeToMemory as _autoSummarizeToMemory,
   maybeExtractToProfile as _maybeExtractToProfile,
@@ -63,6 +65,9 @@ export async function autoSummarizeToMemory(opts: {
 /**
  * Extract long-term facts from session memory to profile.
  * Backward-compatible wrapper that accepts `db: DatabaseAdapter`.
+ * The session notes are the only input, so the step is skipped while the
+ * saved state marks them superseded (a reset, a deleted covered message or a
+ * fallback compaction whose file removal failed).
  */
 export async function maybeExtractToProfile(opts: {
   sessionId: string;
@@ -74,6 +79,11 @@ export async function maybeExtractToProfile(opts: {
   minTurns?: number;
   skipChannelCheck?: boolean;
 }): Promise<void> {
+  const session = await new SessionRepository(opts.db).getById(opts.sessionId);
+  if (session && sessionNotesSuperseded(session)) {
+    log.info({ sessionId: opts.sessionId }, 'Profile extraction skipped: session notes are superseded');
+    return;
+  }
   return _maybeExtractToProfile({
     sessionId: opts.sessionId,
     channel: opts.channel,

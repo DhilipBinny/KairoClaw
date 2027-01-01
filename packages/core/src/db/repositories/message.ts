@@ -100,6 +100,11 @@ export class MessageRepository {
     );
   }
 
+  /** True when the session still has a message with this id. */
+  async existsInSession(sessionId: string, id: number): Promise<boolean> {
+    return (await this.db.get<{ id: number }>('SELECT id FROM messages WHERE session_id = ? AND id = ?', [sessionId, id])) !== undefined;
+  }
+
   /** Delete a single message by id. */
   async deleteById(id: number): Promise<void> {
     await this.db.run('DELETE FROM messages WHERE id = ?', [id]);
