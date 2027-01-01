@@ -35,6 +35,7 @@ export function isSafeScopeKey(key: string): boolean {
 const GLOBAL_ONLY_FILES = ['RULES.md', 'IDENTITY.md', 'SOUL.md'];
 const GROUP_CAPABLE_CHANNELS = ['telegram', 'whatsapp', 'web'];
 const SHARED_DIR = 'shared';
+const GROUP_SCOPE_PREFIX = 'group_';
 const DOCUMENTS_DIR = 'documents';
 
 /**
@@ -82,7 +83,12 @@ export function deriveGroupScopeKey(
   // Sanitize chatId — remove the channel: prefix if present, block traversal
   const raw = chatId.replace(/^(telegram|whatsapp):/, '');
   if (!raw || /[/\\]|\.\./.test(raw)) return null;
-  return `group_${channel}_${raw.replace(/[^a-zA-Z0-9@._-]/g, '_')}`;
+  return `${GROUP_SCOPE_PREFIX}${channel}_${raw.replace(/[^a-zA-Z0-9@._-]/g, '_')}`;
+}
+
+/** True for a scope key made by deriveGroupScopeKey (a shared group chat, not one person). */
+export function isGroupScopeKey(key: string): boolean {
+  return key.startsWith(GROUP_SCOPE_PREFIX);
 }
 
 /**

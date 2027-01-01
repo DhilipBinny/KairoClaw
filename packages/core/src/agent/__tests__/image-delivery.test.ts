@@ -56,13 +56,16 @@ describe('image delivery through the agent loop', () => {
     expect(JSON.stringify(callLLM.mock.calls[0]![0].messages.at(-1))).toMatch(/Attached images saved at: scopes\/user-1\/media\/\d+-[a-z0-9]+\.png/);
   });
 
-  it('does not show a saved path the caller cannot open (group chat scope)', async () => {
+  it('saves a group chat\'s images in the group\'s folder, not the sender\'s', async () => {
     workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'loop-images-'));
     const callLLM = vi.fn(async (_args: { messages: Message[] }) => DONE);
+
     await runAgent(imageMessage(), {}, context({
-      user: { id: 'user-1', role: 'user', elevated: true } as never, scopeKey: 'group-telegram-1', callLLM,
+      user: { id: 'user-1', role: 'user', elevated: true } as never, scopeKey: 'group_telegram_-100', callLLM,
     } as unknown as Partial<AgentContext>));
-    expect(JSON.stringify(callLLM.mock.calls[0]![0].messages.at(-1))).not.toContain('Attached images saved at');
+
+    expect(JSON.stringify(callLLM.mock.calls[0]![0].messages.at(-1))).toMatch(/Attached images saved at: scopes\/group_telegram_-100\/media\/\d+-[a-f0-9]+\.png/);
+    expect(fs.existsSync(path.join(workspace, 'scopes', 'user-1'))).toBe(false);
   });
 
   it('delivers an image produced by a sub-agent with the parent\'s reply', async () => {
