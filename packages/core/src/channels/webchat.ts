@@ -7,9 +7,7 @@
  * Compatible with the original webchat.js message format.
  */
 
-import fs from 'node:fs';
 import crypto from 'node:crypto';
-import path from 'node:path';
 import type { FastifyPluginAsync, FastifyRequest } from 'fastify';
 import type { WebSocket } from '@fastify/websocket';
 import type { InboundMessage, GatewayConfig } from '@agw/types';
@@ -22,6 +20,7 @@ import { findUserByApiKey } from '../auth/keys.js';
 import { createModuleLogger, withTraceIdAsync, getTraceId } from '../observability/logger.js';
 import { sanitizeInput, detectPromptInjection, prefixInjectionWarning } from '@agw/security';
 import { getModelShortName, shouldShowModelIndicator } from './utils.js';
+import { prepareWebchatMedia } from './webchat-uploads.js';
 
 const log = createModuleLogger('channel.web');
 
@@ -321,6 +320,10 @@ export const webchatPlugin: FastifyPluginAsync<WebchatPluginOptions> = async (ap
         switch (msg.type) {
           // ── Chat message ─────────────────────
           case 'chat.send': {
+            // Capture the identity once: a re-auth on this socket while the message
+            // is being prepared must not mix two users' access in one turn.
+            const senderId = clientId;
+            const senderSignedIn = userResolved;
             // Rate limit: max 30 chat messages per minute per connection
             const now = Date.now();
             while (chatTimestamps.length > 0 && chatTimestamps[0] < now - CHAT_RATE_WINDOW) {
@@ -342,7 +345,7 @@ export const webchatPlugin: FastifyPluginAsync<WebchatPluginOptions> = async (ap
             // two users never share a conversation (#178). This scoped key also
             // drives broadcast routing so typing/stream events stay within the
             // owning client's connections.
-            const scopedKey = `${clientId}:${sessionKey}`;
+            const scopedKey = `${senderId}:${sessionKey}`;
 
             // Bind this connection to the first sessionKey it uses
             if (!boundSessionKey) {
@@ -354,7 +357,7 @@ export const webchatPlugin: FastifyPluginAsync<WebchatPluginOptions> = async (ap
             // Always refresh the broadcast-routing key from the LIVE clientId so
             // it can't go stale (e.g. after a mid-connection API-key re-auth that
             // upgrades the client identity).
-            clients.set(socket, { sessionKey: scopedKey, clientId, role: clientRole });
+            clients.set(socket, { sessionKey: scopedKey, clientId: senderId, role: clientRole });
             const rawText = typeof msg.text === 'string' ? msg.text.trim() : '';
             if (!rawText) {
               safeSend({ type: 'error', message: 'Empty message' });
@@ -377,45 +380,19 @@ export const webchatPlugin: FastifyPluginAsync<WebchatPluginOptions> = async (ap
               text = prefixInjectionWarning(text, injection.patterns);
             }
 
-            // Extract images if provided
-            const rawImages = Array.isArray(msg.images) ? msg.images as Array<{ data?: string; mimeType?: string; filename?: string }> : [];
-            const images = rawImages
-              .filter((img) => typeof img.data === 'string' && typeof img.mimeType === 'string')
-              .map((img) => ({ data: img.data!, mimeType: img.mimeType!, filename: img.filename }));
-
-            // Generate smart previews for uploaded files
-            let fullText = text;
-            const rawFiles = Array.isArray(msg.files) ? msg.files as Array<{ path?: string; name?: string }> : [];
-            if (rawFiles.length > 0) {
-              const workspace = config.agent.workspace;
-              const previews: string[] = [];
-              for (const f of rawFiles) {
-                if (typeof f.path !== 'string' || f.path.includes('..') || path.isAbsolute(f.path)) continue;
-                const resolved = path.join(workspace, f.path);
-                if (!fs.existsSync(resolved)) {
-                  previews.push(`[Document "${f.name || 'file'}" — file not found]`);
-                  continue;
-                }
-                try {
-                  const { generateFilePreview } = await import('../media/file-preview.js');
-                  previews.push(await generateFilePreview(resolved, f.name || path.basename(f.path), f.path));
-                } catch {
-                  previews.push(`[Document "${f.name || 'file'}" at ${f.path}]`);
-                }
-              }
-              if (previews.length > 0) {
-                fullText = `${previews.join('\n\n')}\n\n${text}`;
-              }
-            }
+            // Inline images and the signed-in user's own uploads. Images go to the
+            // model as images; other files become a text preview before the message.
+            const media = await prepareWebchatMedia(config.agent.workspace, senderSignedIn ? senderId : null, msg.images, msg.files);
+            const fullText = media.notes.length > 0 ? `${media.notes.join('\n\n')}\n\n${text}` : text;
 
             const inbound: InboundMessage = {
               text: fullText,
               channel: 'web',
-              chatId: webChatId(clientId, sessionKey),
+              chatId: webChatId(senderId, sessionKey),
               chatType: 'private',
-              userId: clientId,
+              userId: senderId,
               senderName: 'User',
-              ...(images.length > 0 ? { images } : {}),
+              ...(media.images.length > 0 ? { images: media.images } : {}),
             };
 
             const runId = crypto.randomUUID().slice(0, 8);
