@@ -42,6 +42,7 @@ import { IMAGE_GEN_TOOL_NAME, MAX_TOOL_RESULT_CHARS, MAX_TOTAL_TOOL_RESULTS, TOO
 import { SubAgentRegistry } from './subagent-registry.js';
 import { addHistoryMediaNotes, generatedMediaRef, mediaNote, saveUploadedImages, type MediaRef, type MediaScope } from './media-refs.js';
 import { renderReplyContext, restoreReplyBlock, withQuotedImages } from './reply-context.js';
+import { imagesToReplay, REPLAY_NOTE, withoutReplayNote } from './image-replay.js';
 import { SUBAGENT_PENDING_MARKER } from '../tools/builtin/subagent.js';
 import { getModelCapabilities } from '@agw/provider-bridge';
 import { createModuleLogger, getTraceId } from '../observability/logger.js';
@@ -809,8 +810,12 @@ export async function runAgent(
   const uploadRefs = await saveUploadedImages(inbound.images, mediaScopeOf(context));
   const imagesNote = mediaNote(uploadRefs);
   const replyBlock = renderReplyContext(inbound.replyContext);
-  const userText = replyBlock + inbound.text + imagesNote;
-  const userContent = buildUserContent(userText, withQuotedImages(inbound), caps.supportsVision, sniffBase64Mime);
+  // Ephemeral runs (cron, sub-agents) do not follow on from a user's image turn.
+  const replayed = ephemeral ? [] : await imagesToReplay(inbound, historyRows, mediaScopeOf(context), caps.supportsVision);
+  if (replayed.length > 0) reqLog.info({ count: replayed.length }, 'Showing previous turn images again');
+  const userText = replyBlock + inbound.text + imagesNote + (replayed.length > 0 ? REPLAY_NOTE : '');
+  const modelImages = withQuotedImages(inbound) ?? (replayed.length > 0 ? replayed : undefined);
+  const userContent = buildUserContent(userText, modelImages, caps.supportsVision, sniffBase64Mime);
   const messages = normalizeMessages(history, userContent);
   // The quote and saved-path note are for the model only; the stored message is what the user sent.
   const persistText = storedUserText(inbound, caps.supportsVision);
@@ -913,8 +918,9 @@ export async function runAgent(
           if (Array.isArray(m.content)) {
             const textParts = (m.content as MessageContentPart[]).filter(p => p.type !== 'image');
             if (textParts.length < (m.content as MessageContentPart[]).length) {
+              // The replay note would claim images that are no longer attached.
               m.content = textParts.length === 1 && textParts[0].type === 'text'
-                ? textParts[0].text
+                ? withoutReplayNote(textParts[0].text)
                 : textParts.length > 0 ? textParts as any : '[images removed to reduce context]';
               strippedImages = true;
             }
