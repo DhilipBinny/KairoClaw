@@ -265,17 +265,15 @@ describe('saveSessionMemoryState', () => {
     let savedMetadata = '';
     const mockSessionRepo = {
       getById: vi.fn().mockResolvedValue(makeSessionRow({ existingField: 'kept' })),
-      update: vi.fn().mockImplementation((_id: string, data: { metadata: string }) => {
-        savedMetadata = data.metadata;
+      updateMetadata: vi.fn().mockImplementation((_id: string, metadata: string) => {
+        savedMetadata = metadata;
         return Promise.resolve();
       }),
     } as any;
 
     await saveSessionMemoryState('sess-test-123', state, mockSessionRepo);
 
-    expect(mockSessionRepo.update).toHaveBeenCalledWith('sess-test-123', expect.objectContaining({
-      metadata: expect.any(String),
-    }));
+    expect(mockSessionRepo.updateMetadata).toHaveBeenCalledWith('sess-test-123', expect.any(String));
 
     const parsed = JSON.parse(savedMetadata);
     expect(parsed.sessionMemory).toEqual(state);
@@ -285,11 +283,11 @@ describe('saveSessionMemoryState', () => {
   it('handles missing session gracefully', async () => {
     const mockSessionRepo = {
       getById: vi.fn().mockResolvedValue(undefined),
-      update: vi.fn(),
+      updateMetadata: vi.fn(),
     } as any;
 
     await saveSessionMemoryState('nonexistent', createInitialState(), mockSessionRepo);
-    expect(mockSessionRepo.update).not.toHaveBeenCalled();
+    expect(mockSessionRepo.updateMetadata).not.toHaveBeenCalled();
   });
 });
 

@@ -50,7 +50,7 @@ function repoToMessageLister(db: DatabaseAdapter): MessageLister {
 function repoToSessionUpdater(repo: SessionRepository): SessionUpdater {
   return {
     getById: (id) => repo.getById(id),
-    update: (id, data) => repo.update(id, data),
+    updateMetadata: (id, metadata) => repo.updateMetadata(id, metadata),
   };
 }
 
