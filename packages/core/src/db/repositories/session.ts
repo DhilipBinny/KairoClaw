@@ -102,7 +102,7 @@ export class SessionRepository {
   async listByTenant(
     tenantId: string,
     limit = 100,
-    filter: { excludeChannels?: string[]; channel?: string; userId?: string } = {},
+    filter: { excludeChannels?: string[]; channel?: string; userId?: string; withTurnsOnly?: boolean } = {},
   ): Promise<SessionRow[]> {
     const clauses = ['tenant_id = ?'];
     const params: unknown[] = [tenantId];
@@ -112,6 +112,7 @@ export class SessionRepository {
     }
     if (filter.channel) { clauses.push('channel = ?'); params.push(filter.channel); }
     if (filter.userId) { clauses.push('user_id = ?'); params.push(filter.userId); }
+    if (filter.withTurnsOnly) clauses.push('turns > 0');
     params.push(limit);
     return await this.db.query<SessionRow>(
       `SELECT * FROM sessions WHERE ${clauses.join(' AND ')} ORDER BY updated_at DESC LIMIT ?`,
@@ -130,6 +131,21 @@ export class SessionRepository {
     return await this.listByTenant(tenantId, limit, {
       excludeChannels: [...HIDDEN_SESSION_CHANNELS],
       userId: actor.role === 'admin' ? undefined : actor.id,
+    });
+  }
+
+  /**
+   * The caller's own sessions that have at least one turn, newest first,
+   * whatever their role. Used by the `/sessions` chat command so a chat window
+   * never lists other people's conversations; the admin dashboard uses
+   * `listVisible` instead.
+   */
+  async listOwn(tenantId: string, userId: string, limit: number): Promise<SessionRow[]> {
+    if (!userId) return [];
+    return await this.listByTenant(tenantId, limit, {
+      excludeChannels: [...HIDDEN_SESSION_CHANNELS],
+      userId,
+      withTurnsOnly: true,
     });
   }
 

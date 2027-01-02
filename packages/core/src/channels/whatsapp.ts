@@ -8,14 +8,15 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
-import { PENDING_SEEN_CAP, PENDING_PENDING_CAP, WHATSAPP_JID_USER_PATTERN, WHATSAPP_VERSION_FETCH_TIMEOUT_MS } from '../constants.js';
+import {
+  PENDING_SEEN_CAP, PENDING_PENDING_CAP, WHATSAPP_JID_USER_PATTERN, WHATSAPP_VERSION_FETCH_TIMEOUT_MS,
+} from '../constants.js';
 
 /** WhatsApp image size limit — larger images sent as documents to avoid upload failures. */
 const IMAGE_SIZE_LIMIT = 10 * 1024 * 1024;
 /** Most LID → phone pairs cached before the cache is cleared. */
 const LID_CACHE_MAX = 10_000;
-import { extractMedia } from '../media/detector.js';
-import type { MediaItem } from '../media/detector.js';
+import { readReplyAttachment } from '../media/reply-attachment.js';
 import type { MediaAttachment } from '@agw/types';
 import {
   makeWASocket,
@@ -32,7 +33,7 @@ import {
   type WAMessage,
   type WAVersion,
 } from 'baileys';
-import type { GatewayConfig, InboundMessage, InboundReplyContext } from '@agw/types';
+import type { AgentResult, GatewayConfig, InboundMessage, InboundReplyContext } from '@agw/types';
 import { ALERT_TYPES } from '@agw/types';
 import type { DatabaseAdapter } from '../db/index.js';
 import { PendingSenderRepository } from '../db/repositories/pending-sender.js';
@@ -40,6 +41,7 @@ import type { Channel, AgentRunner } from './types.js';
 import { AgentQueue } from '../queue/index.js';
 import { splitMessage, appendModelIndicator, shouldShowModelIndicator } from './utils.js';
 import { markdownToWhatsAppFmt } from './markdown.js';
+import { prepareReplyMedia, sendPreparedReply, type ReplyTransport } from './reply-media.js';
 import { resolveWaWebVersion } from './whatsapp-version.js';
 import { buildWhatsAppReplyContext, isAssistantJid, lidMappingOf, quotedContextOf, unwrapMessage, type WhatsAppIdentity } from './whatsapp-reply.js';
 import { createModuleLogger, withTraceIdAsync } from '../observability/logger.js';
@@ -754,74 +756,7 @@ class WhatsAppChannel implements Channel {
         // Non-critical
       }
 
-      if (result.text) {
-        // Convert markdown formatting for WhatsApp (**bold** → *bold*, etc.)
-        result.text = markdownToWhatsAppFmt(result.text);
-
-        // Prefer structured media from tool results; fall back to text extraction
-        const stateDir = this.config._stateDir || '';
-        const workspace = this.config.agent.workspace;
-
-        let mediaItems: MediaItem[];
-        let cleanText: string;
-
-        if (result.media && result.media.length > 0) {
-          mediaItems = result.media.map((a: MediaAttachment) => ({
-            type: a.type,
-            filePath: a.filePath,
-            fileName: a.fileName,
-            mimeType: a.mimeType,
-            caption: a.caption,
-            match: '',
-          }));
-          ({ cleanText } = extractMedia(result.text, stateDir, workspace));
-        } else {
-          ({ items: mediaItems, cleanText } = extractMedia(result.text, stateDir, workspace));
-        }
-
-        if (mediaItems.length > 0) {
-          const caption = cleanText.slice(0, 1024) || undefined;
-          let mediaSent = false;
-
-          for (const item of mediaItems) {
-            try {
-              await this.sendWhatsAppMedia(jid, item, !mediaSent ? caption : undefined);
-              mediaSent = true;
-            } catch (e: unknown) {
-              const errMsg = e instanceof Error ? e.message : String(e);
-              log.debug({ err: errMsg, type: item.type, file: item.fileName }, 'Failed to send media, will fall back to text');
-            }
-          }
-
-          if (mediaSent) {
-            // Send remaining text if longer than caption
-            if (cleanText.length > 1024) {
-              const remaining = cleanText.slice(1024);
-              const chunks = splitMessage(remaining, 4000);
-              for (const chunk of chunks) {
-                await this.sock?.sendMessage(jid, { text: chunk });
-              }
-            }
-            return;
-          }
-        }
-
-        // Append model indicator if enabled (display only, not stored in DB)
-        let displayText = result.text;
-        if (shouldShowModelIndicator(this.config.agent?.showModelIndicator?.whatsapp, result.userRole) && result.model) {
-          displayText = appendModelIndicator(displayText, result.model);
-        }
-
-        const chunks = splitMessage(displayText, 4000);
-        for (const chunk of chunks) {
-          try {
-            await this.sock?.sendMessage(jid, { text: chunk });
-          } catch (e: unknown) {
-            const errMsg = e instanceof Error ? e.message : String(e);
-            log.error({ err: errMsg }, 'WhatsApp: failed to send message');
-          }
-        }
-      }
+      await this.deliverReply(jid, result);
     } catch (e: unknown) {
       const errMsg = e instanceof Error ? e.message : String(e);
       log.error({ err: errMsg }, 'WhatsApp handler error');
@@ -955,41 +890,63 @@ class WhatsAppChannel implements Channel {
 
   // ── Public API ──────────────────────────────────────────
 
-  /** Send a message to a specific WhatsApp chat. Requires an explicit JID. */
-  /** Send a media item via the appropriate WhatsApp message type. */
-  private async sendWhatsAppMedia(jid: string, item: MediaItem, caption?: string): Promise<void> {
-    if (!this.sock) throw new Error('WhatsApp not connected');
-    const data = await fs.promises.readFile(item.filePath);
+  /** Attachment reading and sending shared by live replies and scheduled delivery. */
+  private mediaTransport(jid: string): Pick<ReplyTransport, 'format' | 'read' | 'sendMedia' | 'onMediaError'> {
+    const roots = { workspace: this.config.agent.workspace, stateDir: this.config._stateDir || '' };
+    return {
+      format: markdownToWhatsAppFmt,
+      read: (item) => readReplyAttachment(item, roots),
+      sendMedia: (item, data, caption) => this.sendWhatsAppMedia(jid, item, data, caption),
+      onMediaError: (item, e) => log.warn({ err: e instanceof Error ? e.message : String(e), type: item.type, file: item.fileName }, 'Reply attachment not sent'),
+    };
+  }
 
+  /** Deliver the final reply to the chat it answers. */
+  private async deliverReply(jid: string, result: AgentResult): Promise<void> {
+    const model = shouldShowModelIndicator(this.config.agent?.showModelIndicator?.whatsapp, result.userRole) ? result.model : undefined;
+    await sendPreparedReply(prepareReplyMedia(result.text, result.media), {
+      ...this.mediaTransport(jid),
+      sendText: async (chunk) => {
+        try {
+          await this.sock?.sendMessage(jid, { text: chunk });
+        } catch (e: unknown) {
+          log.error({ err: e instanceof Error ? e.message : String(e) }, 'WhatsApp: failed to send message');
+        }
+      },
+      // Model indicator is display only (not stored in DB)
+      decorate: model ? (markdown) => appendModelIndicator(markdown, model) : undefined,
+    });
+  }
+
+  /**
+   * Send an attachment's verified bytes. An image over the size limit goes as
+   * a document. Resolves whether the caption was shown: audio and voice notes
+   * carry none, so the caption moves on to the next attachment or the text.
+   */
+  private async sendWhatsAppMedia(jid: string, item: MediaAttachment, data: Buffer, caption?: string): Promise<boolean> {
+    if (!this.sock) throw new Error('WhatsApp not connected');
     const effectiveType = item.type === 'image' && data.length > IMAGE_SIZE_LIMIT
       ? 'document' : item.type;
 
     switch (effectiveType) {
       case 'image':
         await this.sock.sendMessage(jid, { image: data, caption });
-        break;
+        return true;
       case 'audio':
       case 'voice':
-        await this.sock.sendMessage(jid, {
-          audio: data,
-          mimetype: item.mimeType,
-          ptt: item.type === 'voice',
-        });
-        break;
+        await this.sock.sendMessage(jid, { audio: data, mimetype: item.mimeType, ptt: item.type === 'voice' });
+        return false;
       case 'video':
         await this.sock.sendMessage(jid, { video: data, caption });
-        break;
+        return true;
       case 'document':
       default:
-        await this.sock.sendMessage(jid, {
-          document: data,
-          mimetype: item.mimeType,
-          fileName: item.fileName,
-        });
-        break;
+        await this.sock.sendMessage(jid, { document: data, mimetype: item.mimeType, fileName: item.fileName, caption });
+        return true;
     }
   }
 
+  /** Send a message to a specific WhatsApp chat. Requires an explicit JID. */
   async sendToChat(text: string, jid?: string): Promise<void> {
     if (!this.sock || this.connectionStatus !== 'connected') throw new Error(`WhatsApp not connected (status: ${this.connectionStatus})`);
     if (!jid) throw new Error('WhatsApp delivery requires an explicit chat JID (delivery.to). No silent fallback.');
@@ -1000,56 +957,15 @@ class WhatsAppChannel implements Channel {
     }
   }
 
-  /** Send media attachments with optional text to a WhatsApp chat. */
+  /** Send media attachments with optional text to a WhatsApp chat (scheduled delivery). */
   async sendMediaToChat(media: MediaAttachment[], text: string, jid?: string): Promise<void> {
     if (!this.sock || this.connectionStatus !== 'connected') throw new Error(`WhatsApp not connected (status: ${this.connectionStatus})`);
     if (!jid) throw new Error('WhatsApp delivery requires an explicit chat JID');
-
-    text = markdownToWhatsAppFmt(text);
-    const stateDir = this.config._stateDir || '';
-    const workspace = this.config.agent.workspace;
-
-    // Convert MediaAttachment[] → MediaItem[] and send
-    const items: MediaItem[] = [];
-    for (const a of media) {
-      if (fs.existsSync(a.filePath)) {
-        items.push({ type: a.type, filePath: a.filePath, fileName: a.fileName, mimeType: a.mimeType, caption: a.caption, match: '' });
-      } else {
-        log.warn({ filePath: a.filePath, fileName: a.fileName }, 'Media attachment file not found at delivery time — skipping');
-      }
-    }
-
-    // Also extract from text as fallback
-    if (items.length === 0) {
-      const extracted = extractMedia(text, stateDir, workspace);
-      items.push(...extracted.items);
-    }
-
-    if (items.length > 0) {
-      const { cleanText } = extractMedia(text, stateDir, workspace);
-      const caption = cleanText.slice(0, 1024) || undefined;
-      let mediaSent = false;
-      for (const item of items) {
-        try {
-          await this.sendWhatsAppMedia(jid, item, !mediaSent ? caption : undefined);
-          mediaSent = true;
-        } catch (e) {
-          log.warn({ err: (e as Error).message, type: item.type, filePath: item.filePath, jid }, 'Failed to send media in cron delivery');
-        }
-      }
-      if (mediaSent) {
-        if (cleanText.length > 1024) {
-          const chunks = splitMessage(cleanText.slice(1024), 4000);
-          for (const chunk of chunks) {
-            await this.sock.sendMessage(jid, { text: chunk });
-          }
-        }
-        return;
-      }
-    }
-
-    // Fallback to text
-    await this.sendToChat(text, jid);
+    const sock = this.sock;
+    await sendPreparedReply(prepareReplyMedia(text, media), {
+      ...this.mediaTransport(jid),
+      sendText: async (chunk) => { await sock.sendMessage(jid, { text: chunk }); },
+    });
   }
 
   /** Returns current QR code string for admin UI pairing. */
