@@ -152,6 +152,12 @@ export interface MediaAttachment {
   caption?: string;
   /** Media store URL (e.g. /api/v1/media/uuid.ext). */
   url?: string;
+  /**
+   * Conversation scope the attachment was produced in. Set by the agent loop
+   * (any tool-supplied value is replaced); channels deliver a file only when
+   * it sits in this scope's media folder or the server's own media store.
+   */
+  scopeKey?: string | null;
 }
 
 /**

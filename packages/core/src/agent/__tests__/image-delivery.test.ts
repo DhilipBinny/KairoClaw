@@ -42,9 +42,36 @@ function imageMessage(): InboundMessage {
   } as InboundMessage;
 }
 
+const extraDirs: string[] = [];
+
 afterEach(() => {
-  fs.rmSync(workspace, { recursive: true, force: true });
+  [workspace, ...extraDirs.splice(0)].map((d) => fs.rmSync(d, { recursive: true, force: true }));
 });
+
+/** Write a file at workspace/scopes/<scope>/<rel> and return its path. */
+function scopedFile(scope: string, rel: string, root = workspace): string {
+  const file = path.join(root, 'scopes', scope, rel);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, Buffer.from(PNG_BASE64, 'base64'));
+  return file;
+}
+
+function toolCallOnce(name: string): ReturnType<typeof vi.fn> {
+  const call = { text: '', usage: { inputTokens: 1, outputTokens: 1 }, toolCalls: [{ id: 't1', type: 'function', function: { name, arguments: '{}' } }] } as unknown as ProviderResponse;
+  return vi.fn().mockResolvedValueOnce(call).mockResolvedValue(DONE);
+}
+
+async function runWithTool(media: unknown, stateDir: string, sdk = false): Promise<AgentResult> {
+  const executeTool = async () => ({ success: true, _media: [media] });
+  const callLLM = sdk
+    ? vi.fn(async (args: { _executeTool: (n: string, a: Record<string, unknown>) => Promise<string> }) => { await args._executeTool('send_file', {}); return DONE; })
+    : toolCallOnce('send_file');
+  const base = context({ callLLM, scopeKey: 'user-1', executeTool } as unknown as Partial<AgentContext>);
+  return runAgent(
+    { text: 'send it', channel: 'web', chatId: 'web:test:main', chatType: 'private' } as InboundMessage, {},
+    { ...base, config: { ...base.config, _stateDir: stateDir } as GatewayConfig },
+  );
+}
 
 describe('image delivery through the agent loop', () => {
   it('tells the model where the user\'s attached images were saved', async () => {
@@ -84,15 +111,13 @@ describe('image delivery through the agent loop', () => {
         return 'spawned child-1';
       },
     } as unknown as Partial<AgentContext>));
-    expect(delivered).toEqual([attachment]);
-    expect(result.media).toEqual([attachment]);
+    expect([delivered, result.media]).toEqual([[{ ...attachment, scopeKey: null }], [{ ...attachment, scopeKey: null }]]);
   });
 
   it('applies the outbound secret check and delivers media for tools run by an SDK provider', async () => {
     workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'loop-sdk-'));
     const stateDir = workspace;
-    const imagePath = path.join(workspace, 'image.png');
-    fs.writeFileSync(imagePath, Buffer.from(PNG_BASE64, 'base64'));
+    const imagePath = scopedFile('user-1', 'image.png');
     const attachment = { type: 'image', filePath: imagePath, fileName: 'image.png', mimeType: 'image/png' };
     const executeTool = vi.fn(async () => ({ success: true, _media: [attachment] }));
     const secretPrompt = `logo ${'ghp_'}${'0123456789abcdef'.repeat(2)}0123`;
@@ -102,13 +127,53 @@ describe('image delivery through the agent loop', () => {
       sdkCalls.push(await args._executeTool('image_generate', { prompt: 'a plain logo' }));
       return DONE;
     });
-    const base = context({ executeTool, callLLM } as unknown as Partial<AgentContext>);
+    const base = context({ executeTool, callLLM, scopeKey: 'user-1' } as unknown as Partial<AgentContext>);
     const result = await runAgent(
       { text: 'logo', channel: 'web', chatId: 'web:test:main', chatType: 'private' } as InboundMessage, {},
       { ...base, config: { ...base.config, _stateDir: stateDir } as GatewayConfig },
     );
     expect(sdkCalls[0]).toContain('BLOCKED');
     expect(executeTool).toHaveBeenCalledTimes(1);
-    expect(result.media).toEqual([attachment]);
+    expect(result.media).toEqual([{ ...attachment, scopeKey: 'user-1' }]);
+  });
+
+  it('binds a tool attachment to the conversation scope, replacing any scope the tool supplied', async () => {
+    workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'loop-scope-'));
+    const imagePath = scopedFile('user-1', 'image.png');
+    const forged = { type: 'image', filePath: imagePath, fileName: 'image.png', mimeType: 'image/png', scopeKey: 'user-2', extra: 'x' };
+    const toolCall = { text: '', usage: { inputTokens: 1, outputTokens: 1 }, toolCalls: [{ id: 't1', type: 'function', function: { name: 'send_file', arguments: '{}' } }] } as unknown as ProviderResponse;
+    const callLLM = vi.fn().mockResolvedValueOnce(toolCall).mockResolvedValue(DONE);
+    const base = context({ callLLM, scopeKey: 'user-1', executeTool: async () => ({ success: true, _media: [forged] }) } as unknown as Partial<AgentContext>);
+
+    const result = await runAgent(
+      { text: 'send it', channel: 'web', chatId: 'web:test:main', chatType: 'private' } as InboundMessage, {},
+      { ...base, config: { ...base.config, _stateDir: workspace } as GatewayConfig },
+    );
+
+    expect(result.media).toEqual([{ type: 'image', filePath: imagePath, fileName: 'image.png', mimeType: 'image/png', scopeKey: 'user-1' }]);
+  });
+
+  it.each([['a tool call', false], ['an SDK provider tool call', true]])('keeps a scoped file from a workspace outside the state directory, via %s', async (_path, sdk) => {
+    workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'loop-ws-'));
+    const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'loop-state-'));
+    extraDirs.push(stateDir);
+    const doc = scopedFile('user-1', path.join('reports', 'q1.pdf'));
+
+    const result = await runWithTool({ type: 'document', filePath: doc, fileName: 'q1.pdf', mimeType: 'application/pdf' }, stateDir, sdk as boolean);
+
+    expect(result.media?.map((m) => m.filePath)).toEqual([doc]);
+  });
+
+  it.each([['a tool call', false], ['an SDK provider tool call', true]])('drops a file in a sibling folder that shares the state directory prefix, via %s', async (_path, sdk) => {
+    workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'loop-prefix-'));
+    const stateDir = path.join(workspace, 'state');
+    const sibling = path.join(workspace, 'state-evil', 'media', 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee.png');
+    fs.mkdirSync(path.join(stateDir, 'media'), { recursive: true });
+    fs.mkdirSync(path.dirname(sibling), { recursive: true });
+    fs.writeFileSync(sibling, 'x');
+
+    const result = await runWithTool({ type: 'image', filePath: sibling, fileName: 'x.png', mimeType: 'image/png' }, stateDir, sdk as boolean);
+
+    expect(result.media).toBeUndefined();
   });
 });

@@ -9,7 +9,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { Bot, InputFile } from 'grammy';
-import { PENDING_SEEN_CAP, PENDING_PENDING_CAP } from '../constants.js';
+import { PENDING_SEEN_CAP, PENDING_PENDING_CAP, REPLY_TEXT_CHUNK_MAX_CHARS } from '../constants.js';
 
 /** Telegram sendPhoto limit — images above this are sent as documents. */
 const PHOTO_SIZE_LIMIT = 10 * 1024 * 1024;
@@ -17,12 +17,12 @@ const PHOTO_SIZE_LIMIT = 10 * 1024 * 1024;
 const THINKING_DISPLAY_CHARS = 3000;
 const THINKING_LIVE_LABEL = 'Thinking...';
 const THINKING_DONE_LABEL = 'Thinking:';
-import { extractMedia } from '../media/detector.js';
-import type { MediaItem } from '../media/detector.js';
+import { readReplyAttachment } from '../media/reply-attachment.js';
 import type { Context } from 'grammy';
 import type { Message } from 'grammy/types';
+import { prepareReplyMedia, sendPreparedReply, type ReplyTransport } from './reply-media.js';
 import { buildReplyContext, extractReplySource, isAddressedToBot } from './telegram-reply.js';
-import type { GatewayConfig, InboundMessage, MediaAttachment } from '@agw/types';
+import type { AgentResult, GatewayConfig, InboundMessage, MediaAttachment } from '@agw/types';
 import type { DatabaseAdapter } from '../db/index.js';
 import { PendingSenderRepository } from '../db/repositories/pending-sender.js';
 import type { SecretsStore } from '../secrets/store.js';
@@ -75,6 +75,48 @@ async function sendWithRetry(
       throw e;
     }
   }
+}
+
+type TelegramMediaOpts = { caption?: string; parse_mode?: 'HTML' };
+type TelegramMediaKind = 'photo' | 'audio' | 'voice' | 'video' | 'document';
+/** One sender per Telegram media method, bound to a chat (and reply target). */
+type TelegramMediaApi = Record<TelegramMediaKind, (file: InputFile, opts: TelegramMediaOpts) => Promise<unknown>>;
+
+function contextMediaApi(ctx: Context, replyParams?: { message_id: number }): TelegramMediaApi {
+  const o = (opts: TelegramMediaOpts) => ({ ...opts, reply_parameters: replyParams });
+  return {
+    photo: (f, opts) => ctx.replyWithPhoto(f, o(opts)),
+    audio: (f, opts) => ctx.replyWithAudio(f, o(opts)),
+    voice: (f, opts) => ctx.replyWithVoice(f, o(opts)),
+    video: (f, opts) => ctx.replyWithVideo(f, o(opts)),
+    document: (f, opts) => ctx.replyWithDocument(f, o(opts)),
+  };
+}
+
+function chatMediaApi(bot: Bot, chatId: string): TelegramMediaApi {
+  return {
+    photo: (f, opts) => bot.api.sendPhoto(chatId, f, opts),
+    audio: (f, opts) => bot.api.sendAudio(chatId, f, opts),
+    voice: (f, opts) => bot.api.sendVoice(chatId, f, opts),
+    video: (f, opts) => bot.api.sendVideo(chatId, f, opts),
+    document: (f, opts) => bot.api.sendDocument(chatId, f, opts),
+  };
+}
+
+const TELEGRAM_MEDIA_KIND: Record<MediaAttachment['type'], TelegramMediaKind> = {
+  image: 'photo', audio: 'audio', voice: 'voice', video: 'video', document: 'document',
+};
+
+/**
+ * Send an attachment's verified bytes. An image over the photo limit goes as
+ * a document. Every Telegram media type shows the caption, so this resolves true.
+ */
+async function sendTelegramMedia(api: TelegramMediaApi, item: MediaAttachment, data: Buffer, caption?: string): Promise<boolean> {
+  const kind = item.type === 'image' && data.length > PHOTO_SIZE_LIMIT
+    ? 'document'
+    : TELEGRAM_MEDIA_KIND[item.type] ?? 'document';
+  await api[kind](new InputFile(data, item.fileName), { caption, parse_mode: caption ? 'HTML' : undefined });
+  return true;
 }
 
 // ─── TelegramChannel class ─────────────────────────────────
@@ -569,82 +611,10 @@ class TelegramChannel implements Channel {
         } catch { /* non-critical */ }
       }
 
-      if (result.text) {
-        // Prefer structured media from tool results; fall back to text extraction
-        const stateDir = this.config._stateDir || '';
-        const workspace = this.config.agent.workspace;
-
-        let mediaItems: MediaItem[];
-        let cleanText: string;
-
-        if (result.media && result.media.length > 0) {
-          // Convert MediaAttachment[] → MediaItem[] for sendTelegramMedia
-          mediaItems = result.media.map((a: MediaAttachment) => ({
-            type: a.type,
-            filePath: a.filePath,
-            fileName: a.fileName,
-            mimeType: a.mimeType,
-            caption: a.caption,
-            match: '',
-          }));
-          // Still strip markdown media refs from text for a clean caption
-          ({ cleanText } = extractMedia(result.text, stateDir, workspace));
-        } else {
-          ({ items: mediaItems, cleanText } = extractMedia(result.text, stateDir, workspace));
-        }
-
-        if (mediaItems.length > 0) {
-          const replyParams = chatType === 'group' && ctx.message
-            ? { message_id: ctx.message.message_id }
-            : undefined;
-          const formattedCaption = markdownToTelegramHtml(cleanText);
-          const caption = formattedCaption.slice(0, 1024) || undefined;
-          let mediaSent = false;
-
-          for (const item of mediaItems) {
-            try {
-              await this.sendTelegramMedia(ctx, item, caption && !mediaSent ? caption : undefined, replyParams);
-              mediaSent = true;
-            } catch (e: unknown) {
-              const errMsg = e instanceof Error ? e.message : String(e);
-              log.debug({ err: errMsg, type: item.type, file: item.fileName }, 'Failed to send media, will fall back to text');
-            }
-          }
-
-          if (mediaSent) {
-            if (formattedCaption.length > 1024) {
-              const remainingText = formattedCaption.slice(1024);
-              const chunks = splitMessage(remainingText, 4000);
-              for (const chunk of chunks) {
-                await sendWithRetry(ctx, chunk, { parse_mode: 'HTML', link_preview_options: { is_disabled: true } });
-              }
-            }
-            return;
-          }
-        }
-
-        // Append model indicator if enabled (display only, not stored in DB)
-        let displayText = result.text;
-        if (shouldShowModelIndicator(this.config.agent?.showModelIndicator?.telegram, result.userRole) && result.model) {
-          displayText = appendModelIndicator(displayText, result.model);
-        }
-
-        // Convert standard Markdown to Telegram HTML
-        displayText = markdownToTelegramHtml(displayText);
-
-        // Split long messages (Telegram limit: 4096 chars)
-        const chunks = splitMessage(displayText, 4000);
-        for (const chunk of chunks) {
-          await sendWithRetry(ctx, chunk, {
-            parse_mode: 'HTML',
-            link_preview_options: { is_disabled: true },
-            reply_parameters:
-              chatType === 'group' && ctx.message
-                ? { message_id: ctx.message.message_id }
-                : undefined,
-          });
-        }
-      }
+      const replyParams = chatType === 'group' && ctx.message
+        ? { message_id: ctx.message.message_id }
+        : undefined;
+      await this.deliverReply(ctx, result, replyParams);
     } catch (e: unknown) {
       const errMsg = e instanceof Error ? e.message : String(e);
       log.error({ err: errMsg }, 'Telegram handler error');
@@ -725,45 +695,44 @@ class TelegramChannel implements Channel {
     }
   }
 
-  /** Send a media item via the appropriate Telegram API method. */
-  private async sendTelegramMedia(
-    ctx: Context,
-    item: MediaItem,
-    caption?: string,
-    replyParams?: { message_id: number },
-  ): Promise<void> {
-    const file = new InputFile(fs.createReadStream(item.filePath), item.fileName);
-    const opts = {
-      caption,
-      parse_mode: caption ? 'HTML' as const : undefined,
-      reply_parameters: replyParams,
+  /** Attachment reading and sending shared by live replies and scheduled delivery. */
+  private mediaTransport(api: TelegramMediaApi): Pick<ReplyTransport, 'format' | 'read' | 'sendMedia' | 'onMediaError'> {
+    const roots = { workspace: this.config.agent.workspace, stateDir: this.config._stateDir || '' };
+    return {
+      format: markdownToTelegramHtml,
+      read: (item) => readReplyAttachment(item, roots),
+      sendMedia: (item, data, caption) => sendTelegramMedia(api, item, data, caption),
+      onMediaError: (item, e) => log.warn({ err: e instanceof Error ? e.message : String(e), type: item.type, file: item.fileName }, 'Reply attachment not sent'),
     };
+  }
 
-    const effectiveType = item.type === 'image' && fs.statSync(item.filePath).size > PHOTO_SIZE_LIMIT
-      ? 'document' : item.type;
-
-    switch (effectiveType) {
-      case 'image':
-        await ctx.replyWithPhoto(file, opts);
-        break;
-      case 'audio':
-        await ctx.replyWithAudio(file, opts);
-        break;
-      case 'voice':
-        await ctx.replyWithVoice(file, opts);
-        break;
-      case 'video':
-        await ctx.replyWithVideo(file, opts);
-        break;
-      case 'document':
-      default:
-        await ctx.replyWithDocument(file, opts);
-        break;
-    }
+  /**
+   * Deliver the final reply in the chat it answers (threaded to the trigger in
+   * groups). Follow-up text after a delivered attachment is not threaded.
+   */
+  private async deliverReply(ctx: Context, result: AgentResult, replyParams?: { message_id: number }): Promise<void> {
+    const model = shouldShowModelIndicator(this.config.agent?.showModelIndicator?.telegram, result.userRole) ? result.model : undefined;
+    await sendPreparedReply(prepareReplyMedia(result.text, result.media), {
+      ...this.mediaTransport(contextMediaApi(ctx, replyParams)),
+      sendText: async (chunk, followUp) => {
+        await sendWithRetry(ctx, chunk, {
+          parse_mode: 'HTML',
+          link_preview_options: { is_disabled: true },
+          ...(followUp ? {} : { reply_parameters: replyParams }),
+        });
+      },
+      // Model indicator is display only (not stored in DB)
+      decorate: model ? (markdown) => appendModelIndicator(markdown, model) : undefined,
+    });
   }
 
   /** Send a message to a specific Telegram chat. Used by send_message tool. */
   async sendToChat(text: string, chatId?: string): Promise<void> {
+    await this.sendHtmlToChat(markdownToTelegramHtml(text), chatId);
+  }
+
+  /** Send Telegram HTML to a chat, split to size, with rate-limit and parse-error fallbacks. */
+  private async sendHtmlToChat(formatted: string, chatId?: string): Promise<void> {
     if (!this.bot) throw new Error('Telegram bot not started');
     const targetChatId = chatId || this.lastActiveChatId;
     if (!targetChatId) throw new Error('No chat ID specified and no recent active chat');
@@ -798,8 +767,7 @@ class TelegramChannel implements Channel {
       }
     };
 
-    const formatted = markdownToTelegramHtml(text);
-    const MAX_LEN = 4000;
+    const MAX_LEN = REPLY_TEXT_CHUNK_MAX_CHARS;
     if (formatted.length <= MAX_LEN) {
       await sendWithBackoff(formatted, { parse_mode: 'HTML', link_preview_options: { is_disabled: true } });
     } else {
@@ -823,74 +791,16 @@ class TelegramChannel implements Channel {
     }
   }
 
-  /** Send media attachments with optional text to a Telegram chat. */
+  /** Send media attachments with optional text to a Telegram chat (scheduled delivery). */
   async sendMediaToChat(media: MediaAttachment[], text: string, chatId?: string): Promise<void> {
     if (!this.bot) throw new Error('Telegram bot not started');
-    const targetChatId = chatId || this.lastActiveChatId;
-    if (!targetChatId) throw new Error('No chat ID specified and no recent active chat');
-
-    const stateDir = this.config._stateDir || '';
-    const workspace = this.config.agent.workspace;
-
-    const items: MediaItem[] = [];
-    for (const a of media) {
-      if (fs.existsSync(a.filePath)) {
-        items.push({ type: a.type, filePath: a.filePath, fileName: a.fileName, mimeType: a.mimeType, caption: a.caption, match: '' });
-      } else {
-        log.warn({ filePath: a.filePath, fileName: a.fileName }, 'Media attachment file not found at delivery time — skipping');
-      }
-    }
-
-    if (items.length === 0) {
-      const extracted = extractMedia(text, stateDir, workspace);
-      items.push(...extracted.items);
-    }
-
-    if (items.length > 0) {
-      const { cleanText } = extractMedia(text, stateDir, workspace);
-      const formattedCaption = markdownToTelegramHtml(cleanText);
-      const caption = formattedCaption.slice(0, 1024) || undefined;
-      let mediaSent = false;
-      for (const item of items) {
-        const file = new InputFile(fs.createReadStream(item.filePath), item.fileName);
-        const opts = { caption: !mediaSent ? caption : undefined, parse_mode: (!mediaSent && caption) ? 'HTML' as const : undefined };
-        try {
-          const effectiveType = item.type === 'image' && fs.statSync(item.filePath).size > PHOTO_SIZE_LIMIT
-            ? 'document' : item.type;
-
-          switch (effectiveType) {
-            case 'image':
-              await this.bot.api.sendPhoto(targetChatId, file, opts);
-              break;
-            case 'audio':
-              await this.bot.api.sendAudio(targetChatId, file, opts);
-              break;
-            case 'voice':
-              await this.bot.api.sendVoice(targetChatId, file, opts);
-              break;
-            case 'video':
-              await this.bot.api.sendVideo(targetChatId, file, opts);
-              break;
-            case 'document':
-            default:
-              await this.bot.api.sendDocument(targetChatId, file, opts);
-              break;
-          }
-          mediaSent = true;
-        } catch (e) {
-          log.warn({ err: (e as Error).message, type: item.type, filePath: item.filePath }, 'Failed to send media in cron delivery');
-        }
-      }
-      if (mediaSent) {
-        if (cleanText.length > 1024) {
-          await this.sendToChat(cleanText.slice(1024), targetChatId);
-        }
-        return;
-      }
-    }
-
-    // Fallback to text
-    await this.sendToChat(text, chatId);
+    // Scheduled output never falls back to the last active chat.
+    const targetChatId = chatId?.trim();
+    if (!targetChatId) throw new Error('Telegram media delivery requires an explicit chat ID');
+    await sendPreparedReply(prepareReplyMedia(text, media), {
+      ...this.mediaTransport(chatMediaApi(this.bot, targetChatId)),
+      sendText: (chunk) => this.sendHtmlToChat(chunk, targetChatId),
+    });
   }
 
   private lastActiveChatId: string | null = null;
