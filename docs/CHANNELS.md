@@ -310,7 +310,7 @@ The approve endpoint automatically detects groups vs individuals:
 | `/help` | DM | List commands | Yes |
 | `/myid` | DM | Show your user ID + allowlist instructions | Yes |
 | `/groupid` | Group | Show group chat ID + allowlist instructions | Yes |
-| `/model` | DM / Group | Show or switch the current model | No (not registered) |
+| `/model` | DM / Group | Show or switch this chat's model; `/model auto` clears the choice. Changing it needs a linked account (a linked admin in groups) | No (not registered) |
 
 ### Abuse Scenario (1M bots hitting your endpoint)
 

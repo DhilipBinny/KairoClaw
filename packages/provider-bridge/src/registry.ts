@@ -146,6 +146,14 @@ export class ProviderRegistry {
     return !!this.providers[providerPrefix];
   }
 
+  /**
+   * Resolves once every credential source has been read (and again after a
+   * reinit), so synchronous checks such as `hasProviderSync` see the full set.
+   */
+  async ready(): Promise<void> {
+    await this.ensureInitialized();
+  }
+
   /** Synchronous check — only valid after ensureInitialized() has completed. */
   hasProviderSync(providerPrefix: string): boolean {
     return !!this.providers[providerPrefix];

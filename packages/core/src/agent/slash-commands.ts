@@ -18,6 +18,9 @@ import { getDailyImageUsage } from '../image-generation/daily-usage.js';
 import { createModuleLogger } from '../observability/logger.js';
 import { invalidateSessionNotes, withSessionExtraction } from './session-memory.js';
 import {
+  baseModel,
+  selectModel,
+  type ProviderAvailability,
   handleSlashCommand as _handleSlashCommand,
   type SlashCommandResult,
   type CallLLMFn,
@@ -43,6 +46,10 @@ export interface SlashCommandContext {
   scopeKey?: string | null;
   /** Verified private caller (see `derivePrivateActor`); without it `/sessions` is refused. */
   actor?: SessionActor | null;
+  /** Provider credential check, so `/model` and `/status` report unreachable choices. */
+  isProviderAvailable?: ProviderAvailability;
+  /** Whether this caller may change the conversation's model (see `mayChangeSessionModel`). */
+  canChangeModel?: boolean;
 }
 
 /**
@@ -118,7 +125,8 @@ export async function handleSlashCommand(
   text: string,
   context: SlashCommandContext,
 ): Promise<SlashCommandResult | null> {
-  const { db, config, session, tenantId, userId, callLLM, scopeKey, actor } = context;
+  const { db, config, session, tenantId, userId, callLLM, scopeKey, actor, isProviderAvailable } = context;
+  const compactModel = baseModel(selectModel(config, session.metadata, isProviderAvailable), config);
   return _handleSlashCommand(command, text, {
     messageStore: repoToMessageStore(db, config.agent?.workspace || '', scopeKey),
     sessionStore: repoToSessionLister(db),
@@ -129,6 +137,8 @@ export async function handleSlashCommand(
     callLLM,
     listVisibleSessions: boundSessionList(db, tenantId, actor),
     imageUsageToday: boundImageUsage(db, tenantId, config, actor),
-    compact: () => compactOnRequest(session.id, config.model.primary, db, config, callLLM, tenantId, scopeKey),
+    compact: () => compactOnRequest(session.id, compactModel, db, config, callLLM, tenantId, scopeKey),
+    isProviderAvailable,
+    canChangeModel: context.canChangeModel,
   });
 }

@@ -35,10 +35,23 @@ export {
   classifyByRules,
   classifyByLLM,
   stripModelOverride,
+  hasModelOverridePrefix,
   routeModel,
   setRouterLogger,
 } from './router.js';
 export type { RoutingTier, RoutingResult } from './router.js';
+
+// ── Model Selection ──────────────────────────────────────
+export {
+  selectableModels,
+  forcedModel,
+  readModelOverride,
+  isModelUsable,
+  isProviderConfigured,
+  selectModel,
+  baseModel,
+} from './model-selection.js';
+export type { ModelSelection, ProviderAvailability } from './model-selection.js';
 
 // ── Slash Commands ───────────────────────────────────────
 export { handleSlashCommand } from './slash-commands.js';

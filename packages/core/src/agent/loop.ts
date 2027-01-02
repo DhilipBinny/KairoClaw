@@ -39,10 +39,13 @@ import {
   renderToolResultForLLM,
   sanitizeMessagesForLog,
   rowToMessage,
+  selectModel,
+  forcedModel,
+  hasModelOverridePrefix,
 } from '@agw/agent-core';
 import { checkAndCompact, compactSession, type CompactionResult } from './compaction.js';
 import { handleSlashCommand } from './slash-commands.js';
-import { derivePrivateActor } from './private-actor.js';
+import { derivePrivateActor, isForeignPrivateSession, mayChangeSessionModel } from './private-actor.js';
 import { IMAGE_GEN_TOOL_NAME, MAX_TOOL_RESULT_CHARS, MAX_TOTAL_TOOL_RESULTS, TOOL_LOOP_THRESHOLD, SESSION_RESET_INCOMPLETE_TEXT } from '../constants.js';
 import { SubAgentRegistry } from './subagent-registry.js';
 import { authorizeAttachment } from '../media/reply-attachment.js';
@@ -200,6 +203,8 @@ interface ParsedToolCall {
 interface RunState {
   inbound: InboundMessage;
   model: string;
+  /** Model that produced the last successful response (differs from `model` after failover). */
+  servedModel?: string;
   messages: Message[];
   tools: ToolDefinition[];
   systemPrompt: import('@agw/types').StructuredSystemPrompt;
@@ -253,7 +258,18 @@ async function resolveModel(
   context: AgentContext,
 ): Promise<{ model: string; inbound: InboundMessage; tier?: RoutingTier }> {
   if (context.model) return { model: context.model, inbound };
-  if (context.config.agent?.routing?.enabled) {
+  const metadata = isForeignPrivateSession(context.session, context, inbound) ? null : context.session.metadata;
+  const selection = selectModel(context.config, metadata, context.isProviderAvailable);
+  if (selection.source === 'forced') return { model: selection.model, inbound, tier: 'forced' };
+  if (selection.source === 'auto' && selection.staleOverride) {
+    log.warn({ model: selection.staleOverride, category: 'routing' }, 'Chosen model unavailable; using Auto');
+  }
+  const routingOn = !!context.config.agent?.routing?.enabled;
+  // An inline tier (@opus) outranks the chat's choice for this one message.
+  if (selection.source === 'session' && !(routingOn && hasModelOverridePrefix(inbound.text))) {
+    return { model: selection.model, inbound };
+  }
+  if (routingOn) {
     const previousTier = context.ephemeral ? undefined : routingTierMemory.get(routingMemoryKey(context.tenantId, context.session.id));
     const result = await routeModel(inbound, context.callLLM, context.config, context.isProviderAvailable, previousTier);
     log.info({ tier: result.tier, reason: result.reason, stage: result.stage, model: result.model, category: 'routing' }, 'Model routed');
@@ -263,6 +279,49 @@ async function resolveModel(
     return { model: result.model, inbound, tier: result.tier };
   }
   return { model: context.config.model.primary, inbound };
+}
+
+/**
+ * The typed text a command is read from. Where routing would strip an inline
+ * tier (routing on, nothing pinned or forced), `@opus /reset` is still `/reset`.
+ */
+function commandText(text: string, context: AgentContext): string {
+  const routingOn = !!context.config.agent?.routing?.enabled;
+  if (!routingOn || context.model || forcedModel(context.config) || !hasModelOverridePrefix(text)) return text.trim();
+  return stripModelOverride(text).trim();
+}
+
+/**
+ * Run a typed slash command for this turn, or return null when the message is
+ * not one. Per-conversation routing memory is cleared when the conversation
+ * is reset or its model choice changes.
+ */
+async function runSlashCommand(
+  inbound: InboundMessage,
+  context: AgentContext,
+  sessionRepo: SessionRepository | null,
+  reqLog: RunState['reqLog'],
+): Promise<AgentResult | null> {
+  const trimmed = commandText(inbound.text, context);
+  if (context.ephemeral || !trimmed.startsWith('/')) return null;
+  const { db, config, tenantId, userId } = context;
+  // A relinked sender's old row belongs to another account: its settings neither apply nor change.
+  const foreign = isForeignPrivateSession(context.session, context, inbound);
+  const session = foreign ? { ...context.session, metadata: '{}' } : context.session;
+  const [cmd, ...rest] = trimmed.split(/\s+/);
+  const slashResult = await handleSlashCommand(cmd!, rest.join(' '), {
+    db, config, session, tenantId, userId, callLLM: context.callLLM, scopeKey: context.scopeKey,
+    actor: derivePrivateActor(context, inbound),
+    isProviderAvailable: context.isProviderAvailable,
+    canChangeModel: !foreign && mayChangeSessionModel(context, inbound),
+  });
+  if (!slashResult) return null;
+  // A cleared or re-pointed conversation must not carry the old task's tier into its first "yes".
+  if (slashResult.reset || slashResult.modelChanged) routingTierMemory.clear(routingMemoryKey(tenantId, context.session.id));
+  if (slashResult.reset && !(await discardHandoffOnReset(sessionRepo, context.session, reqLog))) {
+    return { text: SESSION_RESET_INCOMPLETE_TEXT, slashResult: true, error: true };
+  }
+  return { text: slashResult.text, slashResult: true };
 }
 
 // ─── Stage: SessionStart hooks ───────────────────────────────
@@ -921,40 +980,29 @@ export async function runAgent(
   const onThinkingDelta = rawOnThinkingDelta
     ? (d: string) => { thinkingRedactor?.push(d); }
     : undefined;
-  const { db, config, session, tenantId, userId } = context;
+  const { db, config, session, tenantId } = context;
   const ephemeral = context.ephemeral ?? false;
   const requestId = getTraceId() ?? `req-${crypto.randomUUID().slice(0, 12)}`;
   const maxToolRounds = config.agent?.maxToolRounds || 25;
 
-  // ── Model routing ───────────────────────────────────────
-  const routing = await resolveModel(inboundParam, context);
-  const model = routing.model;
-  let inbound = routing.inbound;
-
-  const reqLog = log.child({ requestId, sessionId: session.id, channel: inbound.channel, model, ephemeral });
+  const baseLog = log.child({ requestId, sessionId: session.id, channel: inboundParam.channel, ephemeral });
   const sessionRepo = !ephemeral ? new SessionRepository(db) : null;
   const messageRepo = !ephemeral ? new MessageRepository(db) : null;
   const toolCallRepo = !ephemeral ? new ToolCallRepository(db) : null;
 
   // ── Slash commands ──────────────────────────────────────
-  const trimmed = inbound.text.trim();
-  if (!ephemeral && trimmed.startsWith('/')) {
-    const [cmd, ...rest] = trimmed.split(/\s+/);
-    const slashResult = await handleSlashCommand(cmd!, rest.join(' '), {
-      db, config, session, tenantId, userId, callLLM: context.callLLM, scopeKey: context.scopeKey,
-      actor: derivePrivateActor(context, inbound),
-    });
-    if (slashResult) {
-      // A cleared conversation must not carry the old task's tier into its first "yes".
-      if (slashResult.reset) {
-        routingTierMemory.clear(routingMemoryKey(tenantId, session.id));
-        if (!(await discardHandoffOnReset(sessionRepo, session, reqLog))) return { text: SESSION_RESET_INCOMPLETE_TEXT, slashResult: true, error: true };
-      }
-      return { text: slashResult.text, slashResult: true };
-    }
-  }
+  // Handled before routing, so a command never pays for a classifier call.
+  const slash = await runSlashCommand(inboundParam, context, sessionRepo, baseLog);
+  if (slash) return slash;
+  if (!inboundParam.text.trim()) return { text: null };
 
-  if (!trimmed) return { text: null };
+  // ── Model routing ───────────────────────────────────────
+  const routing = await resolveModel(inboundParam, context);
+  const model = routing.model;
+  let inbound = routing.inbound;
+  // A bare inline tier ("@opus ") leaves nothing to answer.
+  if (!inbound.text.trim()) return { text: null };
+  const reqLog = baseLog.child({ model });
 
   // ── Load history + build prompt ─────────────────────────
   const caps = getModelCapabilities(model, config);
@@ -1185,6 +1233,7 @@ export async function runAgent(
     }
 
     // Track tokens + log
+    s.servedModel = response.servedModel || model;
     const inTok = response.usage?.inputTokens ?? 0;
     const outTok = response.usage?.outputTokens ?? 0;
     s.totalInputTokens += inTok;
@@ -1321,7 +1370,8 @@ export async function runAgent(
     usage: { inputTokens: s.totalInputTokens, outputTokens: s.totalOutputTokens },
     ...(s.collectedMedia.length > 0 ? { media: s.collectedMedia } : {}),
     ...(s.aborted ? { aborted: true } : {}),
-    model,
+    // The model indicator names what actually answered; the chat's choice is unchanged.
+    model: s.servedModel ?? model,
     userRole: context.user?.role,
   };
 }
