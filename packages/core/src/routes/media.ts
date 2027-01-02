@@ -9,7 +9,7 @@ import type { FastifyPluginAsync } from 'fastify';
 import type { MediaStore } from '../media/store.js';
 import { requireRole } from '../auth/middleware.js';
 import { resolveMediaDir, scopeMediaRelDir } from '../agent/media-refs.js';
-import { UPLOAD_NAME_RANDOM_BYTES } from '../constants.js';
+import { UPLOAD_NAME_RANDOM_BYTES, WEBCHAT_ATTACHMENT_MAX_BYTES } from '../constants.js';
 
 const MIME_TYPES: Record<string, string> = {
   png: 'image/png',
@@ -103,13 +103,13 @@ export const registerMediaRoutes: FastifyPluginAsync<{ mediaStore: MediaStore }>
       return reply.code(400).send({ error: 'No file uploaded' });
     }
 
-    const MAX_UPLOAD_SIZE = 20 * 1024 * 1024; // 20MB
+    const MAX_UPLOAD_SIZE = WEBCHAT_ATTACHMENT_MAX_BYTES;
     const chunks: Uint8Array[] = [];
     let totalSize = 0;
     for await (const chunk of data.file) {
       totalSize += chunk.length;
       if (totalSize > MAX_UPLOAD_SIZE) {
-        return reply.code(413).send({ error: 'File too large (max 20MB)' });
+        return reply.code(413).send({ error: `File too large (max ${MAX_UPLOAD_SIZE / (1024 * 1024)}MB)` });
       }
       chunks.push(chunk);
     }

@@ -47,7 +47,7 @@ describe('prepareScreenedWebTurn', () => {
   it('blocks a turn whose document preview carries a blocking pattern under benign text', async () => {
     const result = await turn([upload('1-a-report.txt', `Quarterly notes\n${BLOCKING}\n`)]);
 
-    expect(result).toEqual({ blocked: true, injection: { suspicious: true, patterns: ['instruction_override'], maxSeverity: 'block' } });
+    expect(result).toEqual({ blocked: true, injection: { suspicious: true, patterns: ['instruction_override'], maxSeverity: 'block' }, rejected: [] });
   });
 
   it('blocks when only the last attached file carries the pattern', async () => {
@@ -84,7 +84,7 @@ describe('prepareScreenedWebTurn', () => {
 
     const result = await turn([], QUESTION, USER, [image]);
 
-    expect(result).toEqual({ blocked: false, injection: { suspicious: false, patterns: [], maxSeverity: null }, text: QUESTION, images: [image] });
+    expect(result).toEqual({ blocked: false, injection: { suspicious: false, patterns: [], maxSeverity: null }, text: QUESTION, images: [image], rejected: [] });
   });
 
   it('refuses uploads without a signed-in account and does not preview them', async () => {

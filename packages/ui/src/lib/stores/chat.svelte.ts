@@ -13,6 +13,7 @@ import {
   CHAT_OPENING_MESSAGE,
   CHAT_READ_ONLY_MESSAGE,
   DEFAULT_SESSION_KEY,
+  FILE_REJECTION_MESSAGES,
   HISTORY_LOAD_FAILED_MESSAGE,
 } from '$lib/constants';
 import {
@@ -26,6 +27,7 @@ import {
   type Selection,
 } from '$lib/chat-selection';
 import { SendTracker, type SentDraft } from '$lib/chat-sends';
+import type { ComposerLimits } from '$lib/attachments';
 import { getSession } from '$lib/api';
 
 export type MediaAttachment = DisplayAttachment;
@@ -73,6 +75,7 @@ let _currentRunId: string | null = $state(null);
 let _historyFailed: boolean = $state(false);
 /** Bumped whenever the send tracker changes, so views re-read it. */
 let _sendsVersion: number = $state(0);
+let _limits: ComposerLimits | null = $state(null);
 let _msgCounter = 0;
 /** The account's saved chat is restored on the first mount after sign-in only. */
 let _restored = false;
@@ -114,6 +117,8 @@ export function getCanSend(): boolean { return canSend(_selection, _connected, _
 export function getIsBusy(): boolean { return _isStreaming || isSendingHere(); }
 /** The open chat's history could not be loaded; sending stays off until it is. */
 export function getHistoryFailed(): boolean { return _historyFailed; }
+/** Per-message limits the server announced at sign-in. */
+export function getChatLimits(): ComposerLimits | null { return _limits; }
 /** A refused or undelivered message of the open chat, once, for the composer to restore. */
 export function takeRestoredDraft(): SentDraft | null {
   if (!ownsOpenChat()) return null;
@@ -490,7 +495,7 @@ export function initChatListeners(): void {
         return;
       }
       // A refused send: take back its bubble; its draft waits for its chat.
-      const refused = _sends.refuse(msg.clientMsgId);
+      const refused = _sends.refuse(msg.clientMsgId, parseRejected(msg.rejected));
       if (refused) {
         sendsChanged();
         _messages = _messages.filter((m) => m.id !== refused.bubbleId);
@@ -528,8 +533,9 @@ function selectionListeners(): Array<() => void> {
   return [
     // Each sign-in is a new socket: the server cancelled any run of the old one
     // when it closed. Select the open conversation again on it.
-    ws.on('auth.ok', () => {
+    ws.on('auth.ok', (msg) => {
       _connected = true;
+      _limits = parseLimits(msg.limits);
       forgetRuns();
       openSelection(reselect(_selection));
     }),
@@ -583,6 +589,28 @@ function reloadIfStale(): boolean {
   _staleChats.delete(_selection.sessionKey);
   refreshOpenChat();
   return true;
+}
+
+/** The server's per-message limits, or null if it sent none (older server). */
+function parseLimits(raw: unknown): ComposerLimits | null {
+  const r = raw && typeof raw === 'object' ? raw as Record<string, unknown> : null;
+  if (!r || typeof r.textMaxChars !== 'number' || typeof r.attachmentsMax !== 'number') return null;
+  const optional = (v: unknown) => (typeof v === 'number' ? v : undefined);
+  return {
+    textMaxChars: r.textMaxChars,
+    attachmentsMax: r.attachmentsMax,
+    imagesMax: optional(r.imagesMax),
+    imageMaxBytes: optional(r.imageMaxBytes),
+    imageBytesTotalMax: optional(r.imageBytesTotalMax),
+  };
+}
+
+/** Files a refusal named as unusable, with a reason the user can act on. */
+function parseRejected(raw: unknown): Array<{ index: number; reason: string }> | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  return raw
+    .filter((r): r is { index: number; reason: string } => typeof r?.index === 'number' && typeof r?.reason === 'string')
+    .map((r) => ({ index: r.index, reason: FILE_REJECTION_MESSAGES[r.reason] ?? FILE_REJECTION_MESSAGES.unavailable! }));
 }
 
 /** Bookkeeping for a run that finished or failed, whichever chat is open. */
@@ -650,15 +678,18 @@ function sendBlockReason(): string | null {
  * caller's draft, when the view can't send yet (offline, still opening the
  * chat, read-only or a reply still running).
  */
-export function sendMessage(text: string, files?: Array<{ path: string; name: string }>): boolean {
+export function sendMessage(
+  text: string,
+  files?: Array<{ path: string; name: string }>,
+  fileMeta?: Array<{ size?: number; isImage?: boolean }>,
+): boolean {
   if (!canSend(_selection, _connected, _isStreaming || isSendingHere())) {
     _error = sendBlockReason() ?? _error;
     return false;
   }
   // Build display text with file references
-  const displayText = files?.length
-    ? `${files.map(f => `[${f.name}]`).join(' ')}\n${text}`
-    : text;
+  const fileLine = files?.length ? files.map((f) => `[${f.name}]`).join(' ') : '';
+  const displayText = [fileLine, text].filter(Boolean).join('\n');
 
   const clientMsgId = `m-${Date.now().toString(36)}-${++_clientMsgCounter}`;
   const written = ws.send({
@@ -680,7 +711,7 @@ export function sendMessage(text: string, files?: Array<{ path: string; name: st
     clientMsgId,
     sessionKey: _selection.sessionKey,
     bubbleId,
-    draft: { text, ...(files?.length ? { files } : {}) },
+    draft: { text, ...(files?.length ? { files } : {}), ...(fileMeta?.length ? { fileMeta } : {}) },
   });
   sendsChanged();
   _historyId = null; // a history snapshot requested earlier would drop this message

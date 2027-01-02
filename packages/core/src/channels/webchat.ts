@@ -16,12 +16,14 @@ import type { AgentRunner } from './types.js';
 import { AgentQueue } from '../queue/index.js';
 import { SessionRepository } from '../db/repositories/session.js';
 import { MessageRepository } from '../db/repositories/message.js';
-import { resolveWebchatKey, revalidateWebchatUser, parseFrame, type WebchatKeyResult } from './webchat-identity.js';
 import { sessionTitle } from '../agent/session-title.js';
 import { SESSION_TITLE_MAX_CHARS } from '../constants.js';
+import { resolveWebchatKey, revalidateWebchatUser, parseFrame, type WebchatKeyResult } from './webchat-identity.js';
 import { createModuleLogger, withTraceIdAsync, getTraceId } from '../observability/logger.js';
-import { sanitizeInput } from '@agw/security';
+import { sanitizeInput, INPUT_MAX_LENGTH } from '@agw/security';
 import { getModelShortName, shouldShowModelIndicator } from './utils.js';
+import { prepareScreenedWebTurn } from './webchat-screening.js';
+import { visibleHistory } from './webchat-history.js';
 import {
   WEBCHAT_ACCOUNT_CHANGED_MESSAGE,
   WEBCHAT_ACCOUNT_INVALID_MESSAGE,
@@ -30,13 +32,29 @@ import {
   WS_CLOSE_INTERNAL_ERROR,
   WS_CLOSE_POLICY_VIOLATION,
   WEB_SELECTION_MISMATCH_MESSAGE,
+  WEBCHAT_CLIENT_MSG_ID_RE,
+  WEBCHAT_INPUT_REJECTED,
+  WEBCHAT_FILE_ONLY_PROMPT,
+  WEBCHAT_FILES_REJECTED_MESSAGE,
+  WEBCHAT_ATTACHMENTS_MAX,
+  WEBCHAT_IMAGES_MAX,
+  WEBCHAT_ATTACHMENT_MAX_BYTES,
+  WEBCHAT_IMAGE_BYTES_TOTAL_MAX,
+  REPLAY_IMAGE_MAX_BYTES,
   WEB_SELECTION_READ_ONLY_MESSAGE,
 } from '../constants.js';
-import { prepareScreenedWebTurn } from './webchat-screening.js';
-import { WEBCHAT_CLIENT_MSG_ID_RE, WEBCHAT_INPUT_REJECTED } from '../constants.js';
-import { visibleHistory } from './webchat-history.js';
 
 const log = createModuleLogger('channel.web');
+
+/** Limits the browser checks before sending; the server enforces them regardless. */
+const WEBCHAT_LIMITS = {
+  textMaxChars: INPUT_MAX_LENGTH,
+  attachmentsMax: WEBCHAT_ATTACHMENTS_MAX,
+  imagesMax: WEBCHAT_IMAGES_MAX,
+  attachmentMaxBytes: WEBCHAT_ATTACHMENT_MAX_BYTES,
+  imageBytesTotalMax: WEBCHAT_IMAGE_BYTES_TOTAL_MAX,
+  imageMaxBytes: REPLAY_IMAGE_MAX_BYTES,
+};
 
 // ─── Connected client tracking ──────────────────────────────
 
@@ -46,7 +64,6 @@ const clients = new Map<WebSocket, { sessionKey: string; clientId: string; role:
 export { webChatId, sessionKeyFromWebChatId, isValidSessionKey, ownsWebSession } from './webchat-session.js';
 import { webChatId, sessionKeyFromWebChatId, isValidSessionKey, ownsWebSession, resolveWebSelection } from './webchat-session.js';
 
-
 /**
  * The client's correlation id for one send, as an object to spread into the
  * frames answering it; empty when absent or malformed.
@@ -54,6 +71,7 @@ import { webChatId, sessionKeyFromWebChatId, isValidSessionKey, ownsWebSession, 
 export function clientMsgIdField(raw: unknown): { clientMsgId?: string } {
   return typeof raw === 'string' && WEBCHAT_CLIENT_MSG_ID_RE.test(raw) ? { clientMsgId: raw } : {};
 }
+
 const MAX_WS_CONNECTIONS = 50;
 
 export interface WebClientMeta { sessionKey: string; clientId: string; role: string }
@@ -305,7 +323,7 @@ export const webchatPlugin: FastifyPluginAsync<WebchatPluginOptions> = async (ap
       const same = userResolved
         ? key.kind === 'user' && key.id === clientId && key.credentialHash === credentialHash
         : key.kind === 'unknown' && anonymousCredentialValid(token);
-      if (same) safeSend({ type: 'auth.ok' });
+      if (same) safeSend({ type: 'auth.ok', limits: WEBCHAT_LIMITS });
       else closeForAccount(WEBCHAT_ACCOUNT_CHANGED_MESSAGE);
     }
 
@@ -450,7 +468,7 @@ export const webchatPlugin: FastifyPluginAsync<WebchatPluginOptions> = async (ap
       authenticated = true;
       identityFixed = true;
       clients.set(socket, { sessionKey: 'main', clientId, role: clientRole });
-      safeSend({ type: 'auth.ok' });
+      safeSend({ type: 'auth.ok', limits: WEBCHAT_LIMITS });
       log.info({ clientId, clientRole }, 'WebChat client authenticated');
       return;
     }
@@ -521,22 +539,51 @@ export const webchatPlugin: FastifyPluginAsync<WebchatPluginOptions> = async (ap
             // upgrades the client identity).
             if (!closed) clients.set(socket, { sessionKey: scopedKey, clientId: senderId, role: clientRole });
             const rawText = typeof msg.text === 'string' ? msg.text.trim() : '';
-            if (!rawText) {
+            const hasFiles = Array.isArray(msg.files) && msg.files.length > 0;
+            if (!rawText && !hasFiles) {
               refuse('Empty message', sessionKey);
               return;
             }
-            if (rawText.length > 100_000) {
-              refuse('Message too long (max 100KB)', sessionKey);
+            // Refused rather than cut, so what runs is what the user wrote. The
+            // bound applies after cleanup (normalization can lengthen text);
+            // the raw check keeps that cleanup cheap.
+            const tooLong = `Message too long (max ${INPUT_MAX_LENGTH.toLocaleString('en-US')} characters)`;
+            if (rawText.length > INPUT_MAX_LENGTH * 2) {
+              refuse(tooLong, sessionKey);
+              return;
+            }
+            const cleanText = rawText ? sanitizeInput(rawText, Number.MAX_SAFE_INTEGER).trim() : '';
+            if (cleanText.length > INPUT_MAX_LENGTH) {
+              refuse(tooLong, sessionKey);
+              return;
+            }
+            if (!cleanText && !hasFiles) {
+              refuse('Empty message', sessionKey);
               return;
             }
 
-            // Screen the user's text together with attachment previews: both are model input.
+            // Load the sender's media and screen the user's text together with
+            // attachment previews: both are model input. A files-only message
+            // asks the model to look at them (no caption is shown).
             let turn: Awaited<ReturnType<typeof prepareScreenedWebTurn>>;
             try {
-              turn = await prepareScreenedWebTurn(config.agent.workspace, senderSignedIn ? senderId : null, sanitizeInput(rawText), msg.images, msg.files);
+              turn = await prepareScreenedWebTurn(
+                config.agent.workspace, senderSignedIn ? senderId : null,
+                cleanText || WEBCHAT_FILE_ONLY_PROMPT, msg.images, msg.files,
+              );
             } catch (err) {
               log.error({ err: err instanceof Error ? err.message : String(err), requestId }, 'WebChat attachment preparation failed');
               refuse('Could not read the attached files', sessionKey);
+              return;
+            }
+            // Browsers that name their messages get every unusable file named
+            // back and nothing runs; older callers keep the inline notices.
+            if (clientMsgId && turn.rejected.length > 0) {
+              safeSend({
+                type: 'chat.error', sessionKey, clientMsgId, requestId,
+                message: WEBCHAT_FILES_REJECTED_MESSAGE,
+                rejected: turn.rejected,
+              });
               return;
             }
             if (turn.injection.suspicious) {
@@ -791,7 +838,7 @@ export const webchatPlugin: FastifyPluginAsync<WebchatPluginOptions> = async (ap
       // Open mode: usable now, but a client holding a key should still send it
       // and wait for the reply, which carries its account.
       clients.set(socket, { sessionKey: 'main', clientId, role: clientRole });
-      safeSend({ type: 'auth.ok', greeting: true });
+      safeSend({ type: 'auth.ok', greeting: true, limits: WEBCHAT_LIMITS });
     } else {
       safeSend({ type: 'auth.required' });
     }

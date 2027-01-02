@@ -67,7 +67,7 @@ describe('prepareWebchatMedia', () => {
 
     const result = await load([{ path: rel, name: 'photo.png' }]);
 
-    expect(result).toEqual({ images: [{ data: png(40, 30).toString('base64'), mimeType: 'image/png', filename: 'photo.png' }], notes: [] });
+    expect(result).toEqual({ images: [{ data: png(40, 30).toString('base64'), mimeType: 'image/png', filename: 'photo.png' }], notes: [], rejected: [] });
   });
 
   it('refuses another user\'s upload without reading it', async () => {
@@ -75,7 +75,11 @@ describe('prepareWebchatMedia', () => {
 
     const result = await load([{ path: rel, name: 'secret.txt' }]);
 
-    expect(result).toEqual({ images: [], notes: ['[Document "secret.txt" — not available]'] });
+    expect(result).toEqual({
+      images: [],
+      notes: ['[Document "secret.txt" — not available]'],
+      rejected: [{ index: 0, name: 'secret.txt', reason: 'unavailable' }],
+    });
   });
 
   it('refuses every attachment for a connection without a signed-in user', async () => {
@@ -83,7 +87,11 @@ describe('prepareWebchatMedia', () => {
 
     const result = await load([{ path: rel, name: 'photo.png' }], null);
 
-    expect(result).toEqual({ images: [], notes: ['[1 attachment(s) not included — attachments need a signed-in account]'] });
+    expect(result).toEqual({
+      images: [],
+      notes: ['[1 attachment(s) not included — attachments need a signed-in account]'],
+      rejected: [{ index: 0, name: 'photo.png', reason: 'sign_in_required' }],
+    });
   });
 
   it('refuses an upload that is a symlink to a file outside the workspace', async () => {
@@ -201,7 +209,11 @@ describe('prepareWebchatMedia', () => {
 
     const result = await load([{ path: rel, name: 'notes.txt' }]);
 
-    expect(result).toEqual({ images: [], notes: ['[Document "notes.txt" — not available]'] });
+    expect(result).toEqual({
+      images: [],
+      notes: ['[Document "notes.txt" — not available]'],
+      rejected: [{ index: 0, name: 'notes.txt', reason: 'unavailable' }],
+    });
   });
 
   it('leaves no preview snapshot behind', async () => {
@@ -232,6 +244,61 @@ describe('prepareWebchatMedia', () => {
     const result = await load(files);
 
     expect(result.notes.at(-1)).toBe(`[1 more attachment(s) not included — at most ${WEBCHAT_ATTACHMENTS_MAX} per message]`);
+  });
+
+  it('names the extra attachments as one rejection at the first extra position', async () => {
+    const files = Array.from({ length: WEBCHAT_ATTACHMENTS_MAX + 2 }, (_, i) => ({ path: upload(USER, `${i}-n.txt`, 'x'), name: `n${i}.txt` }));
+
+    const result = await load(files);
+
+    expect(result.rejected).toEqual([{ index: WEBCHAT_ATTACHMENTS_MAX, name: '2 more', reason: 'too_many' }]);
+  });
+
+  it('names an image past the per-message image count as over the image limit', async () => {
+    const files = Array.from({ length: WEBCHAT_IMAGES_MAX + 1 }, (_, i) => ({ path: upload(USER, `${i}-p.png`, png(10, 10)), name: `p${i}.png` }));
+
+    const result = await load(files);
+
+    expect(result.rejected).toEqual([{ index: WEBCHAT_IMAGES_MAX, name: `p${WEBCHAT_IMAGES_MAX}.png`, reason: 'image_limit' }]);
+  });
+
+  it('names an image too large to send as one as over the image limit', async () => {
+    const rel = upload(USER, '1-big.png', png(10, 10, REPLAY_IMAGE_MAX_BYTES));
+
+    const result = await load([{ path: rel, name: 'big.png' }]);
+
+    expect(result.rejected).toEqual([{ index: 0, name: 'big.png', reason: 'image_limit' }]);
+  });
+
+  it('names a file whose preview could not be made as unavailable', async () => {
+    const rel = upload(USER, '1-notes.txt', 'text');
+    vi.spyOn(fs.promises, 'mkdtemp').mockRejectedValueOnce(new Error('disk full'));
+
+    const result = await load([{ path: rel, name: 'notes.txt' }]);
+
+    expect(result.rejected).toEqual([{ index: 0, name: 'notes.txt', reason: 'unavailable' }]);
+  });
+
+  it('names dropped inline images as one rejection outside the file list', async () => {
+    const inline = Array.from({ length: WEBCHAT_IMAGES_MAX + 2 }, (_, i) => inlinePng(`i${i}.png`));
+
+    const result = await load([], USER, inline);
+
+    expect(result.rejected).toEqual([{ index: -1, name: '2 inline image(s)', reason: 'image_limit' }]);
+  });
+
+  it('names malformed inline images as unusable, next to valid ones', async () => {
+    const result = await load([], USER, [inlinePng('ok.png'), {}]);
+
+    expect([result.images.length, result.rejected]).toEqual([1, [{ index: -1, name: '1 inline image(s)', reason: 'unavailable' }]]);
+  });
+
+  it('keeps the rejection list bounded for a flood of entries', async () => {
+    const files = Array.from({ length: 50_000 }, () => ({ path: 'x', name: 'x' }));
+
+    const result = await load(files);
+
+    expect(result.rejected).toHaveLength(WEBCHAT_ATTACHMENTS_MAX + 1);
   });
 
   it('answers a flood of attachment entries with one bounded notice', async () => {
