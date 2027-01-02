@@ -14,7 +14,14 @@ afterEach(async () => {
 describe('REST chat responses', () => {
   it('leave the internal conversation scope out of returned attachments', async () => {
     app = Fastify();
-    await app.register(registerChatRoutes, { runner: async () => ({ text: 'here', media: [ATTACHMENT] }) as AgentResult });
+    app.decorateRequest('user', undefined);
+    app.addHook('onRequest', async (request) => {
+      request.user = { id: 'u1', tenantId: 'test-tenant', name: 'u', role: 'user', elevated: false };
+    });
+    await app.register(registerChatRoutes, {
+      runner: async () => ({ text: 'here', media: [ATTACHMENT] }) as AgentResult,
+      tenantId: 'test-tenant',
+    });
 
     const res = await app.inject({ method: 'POST', url: '/api/v1/chat/sync', payload: { message: 'draw' } });
 

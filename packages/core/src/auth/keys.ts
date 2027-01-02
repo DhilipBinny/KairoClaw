@@ -55,7 +55,7 @@ export function hashApiKey(key: string): string {
     : legacyHashApiKey(key);
 }
 
-interface MinimalDb {
+export interface MinimalDb {
   get<T>(sql: string, params?: unknown[]): Promise<T | undefined>;
   run(sql: string, params?: unknown[]): Promise<unknown>;
 }

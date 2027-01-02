@@ -1,6 +1,6 @@
 <script lang="ts">
   import '../app.css';
-  import { checkAuth, getIsAuthenticated, getIsLoading } from '$lib/stores/auth.svelte';
+  import { checkAuth, getIsAuthenticated, getIsLoading, watchCredentialChanges } from '$lib/stores/auth.svelte';
   import { getHealth } from '$lib/api';
   import { page } from '$app/state';
   import { goto } from '$app/navigation';
@@ -15,6 +15,8 @@
   onUpdateAvailable(() => { showUpdateToast = true; });
 
   let { children } = $props();
+
+  $effect(() => watchCredentialChanges());
 
   let isAuthenticated = $derived(getIsAuthenticated());
   let isLoading = $derived(getIsLoading());

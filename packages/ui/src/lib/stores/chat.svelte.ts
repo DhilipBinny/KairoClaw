@@ -4,6 +4,8 @@
  */
 
 import * as ws from '$lib/ws';
+import { getAccountEpoch, getAccountId, onAccountReset, readSessionKey, saveSessionKey } from '$lib/account';
+import { CHAT_HISTORY_LIMIT, DEFAULT_SESSION_KEY } from '$lib/constants';
 import { acknowledgeSend, errorAfterAck, newClientMsgId, refuseSend } from '$lib/chat-send';
 import type { DisplayAttachment } from '@agw/types';
 import { toHistoryMessages } from '$lib/chat-history';
@@ -40,18 +42,14 @@ export interface ChatMessage {
   modelShortName?: string;
 }
 
-// Persist session key across page refreshes
-function getSavedSessionKey(): string {
-  if (typeof localStorage !== 'undefined') {
-    return localStorage.getItem('agw_session_key') || 'main';
-  }
-  return 'main';
+function browserStorage(): Storage | undefined {
+  return typeof localStorage !== 'undefined' ? localStorage : undefined;
 }
 
 // Module-level reactive state
 let _messages: ChatMessage[] = $state([]);
 let _isStreaming: boolean = $state(false);
-let _currentSessionKey: string = $state(getSavedSessionKey());
+let _currentSessionKey: string = $state(DEFAULT_SESSION_KEY);
 let _error: string | null = $state(null);
 /** Whether the current error is a send refusal, which outlives later acknowledgements. */
 let _errorFromRefusal = false;
@@ -71,9 +69,32 @@ export function setSessionKey(key: string): void {
   _messages = [];
   _error = null;
   _errorFromRefusal = false;
-  if (typeof localStorage !== 'undefined') {
-    localStorage.setItem('agw_session_key', key);
-  }
+  saveSessionKey(browserStorage(), getAccountId(), key);
+}
+
+function clearRunState(): void {
+  _isStreaming = false;
+  _currentRunId = null;
+  _thinkingLabel = null;
+}
+
+/** Forget everything shown for the previous account. */
+function resetChatState(): void {
+  _messages = [];
+  clearRunState();
+  _error = null;
+  _errorFromRefusal = false;
+  _currentSessionId = null;
+  _currentSessionKey = DEFAULT_SESSION_KEY;
+}
+
+onAccountReset(() => {
+  destroyChatListeners();
+  resetChatState();
+});
+
+function requestSocketHistory(): void {
+  ws.send({ type: 'chat.history', sessionKey: _currentSessionKey, limit: CHAT_HISTORY_LIMIT });
 }
 
 export function clearError(): void {
@@ -83,10 +104,27 @@ export function clearError(): void {
 
 let _unsubscribers: Array<() => void> = [];
 
+/**
+ * Subscribe the chat to the socket. Listeners stay registered while the user
+ * visits other pages, so a reply finishing meanwhile is not missed; calling
+ * this again (page remount) replaces them and reloads the open chat unless a
+ * reply is still streaming.
+ */
 export function initChatListeners(): void {
   // Clean up any existing listeners
   _unsubscribers.forEach((u) => u());
   _unsubscribers = [];
+  _currentSessionKey = readSessionKey(browserStorage(), getAccountId());
+
+  // Each sign-in is a new socket: the server cancelled any run of the old one
+  // when it closed, so clear run state and load the chat as stored.
+  _unsubscribers.push(ws.on('auth.ok', () => {
+    clearRunState();
+    requestSocketHistory();
+  }));
+  // Returning to the page on a live socket: reload unless a reply is still
+  // streaming in, which the listeners kept following while away.
+  if (ws.getConnectionState() && !_isStreaming) requestSocketHistory();
 
   _unsubscribers.push(
     ws.on('chat.ack', (_msg) => {
@@ -293,36 +331,37 @@ export function sendMessage(text: string, files?: Array<{ path: string; name: st
 
 /** Load history via REST API (called when switching sessions) */
 export async function loadHistory(sessionId?: string): Promise<void> {
+  const epoch = getAccountEpoch();
   if (sessionId) {
     _currentSessionId = sessionId;
     // Update session key to match the loaded session
     try {
       const { getSessions } = await import('$lib/stores/sessions.svelte');
+      if (epoch !== getAccountEpoch()) return;
       const session = getSessions().find((s) => s.id === sessionId);
       if (session) {
         const { sessionKeyFromChatId } = await import('$lib/session-key');
+        if (epoch !== getAccountEpoch()) return;
         _currentSessionKey = session.chatId ? sessionKeyFromChatId(session.chatId) : `session-${sessionId}`;
       } else {
         _currentSessionKey = `session-${sessionId}`;
       }
     } catch {
+      if (epoch !== getAccountEpoch()) return;
       _currentSessionKey = `session-${sessionId}`;
     }
     // Load via REST API
     try {
       const { loadSessionMessages } = await import('$lib/stores/sessions.svelte');
       const messages = await loadSessionMessages(sessionId);
+      if (epoch !== getAccountEpoch()) return;
       _messages = toHistoryMessages(messages, () => `msg-${++_msgCounter}`, { sessionId });
     } catch (e) {
-      console.error('Failed to load history:', e);
+      if (epoch === getAccountEpoch()) console.error('Failed to load history:', e);
     }
   } else {
     // Try via WebSocket as fallback
-    ws.send({
-      type: 'chat.history',
-      sessionKey: _currentSessionKey,
-      limit: 50,
-    });
+    requestSocketHistory();
   }
 }
 
@@ -336,16 +375,20 @@ export async function removeMessage(id: string): Promise<void> {
   if (idx < 0) return;
 
   const msg = _messages[idx];
+  const epoch = getAccountEpoch();
 
   // Delete from database if we have the DB ID
   if (msg.dbId && msg.sessionId) {
     try {
       const { deleteMessage } = await import('$lib/api');
+      if (epoch !== getAccountEpoch()) return;
       await deleteMessage(msg.sessionId, String(msg.dbId));
     } catch (e) {
       console.error('Failed to delete message from DB:', e);
     }
   }
+  // The list may belong to another account by now; don't cut it by our index.
+  if (epoch !== getAccountEpoch()) return;
 
   // Remove from UI (this message and everything after it)
   _messages = _messages.slice(0, idx);
