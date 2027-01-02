@@ -12,13 +12,13 @@
     stopGeneration,
     removeMessage,
     initChatListeners,
-    destroyChatListeners,
-    loadHistory,
     type ChatMessage as ChatMessageType,
   } from '$lib/stores/chat.svelte';
   import { initSessionListeners, destroySessionListeners, loadSessions } from '$lib/stores/sessions.svelte';
   import { logout, getUser } from '$lib/stores/auth.svelte';
-  import { uploadFile } from '$lib/api';
+  import { uploadFile, getApiKey } from '$lib/api';
+  import { getAccountEpoch, onAccountReset } from '$lib/account';
+  import { runUploadBatch } from '$lib/upload-batch';
   import { goto } from '$app/navigation';
   import * as ws from '$lib/ws';
 
@@ -34,24 +34,37 @@
   let sidebarOpen = $state(true);
   let pendingFiles: Array<{ file: File; path?: string; name: string; uploading: boolean; error?: string }> = $state([]);
 
+  // Uploads belong to the account that picked the files. Sign-out or leaving
+  // the page cancels them, and every request carries that account's key.
+  let uploadAbort = new AbortController();
+  function cancelUploads() {
+    uploadAbort.abort();
+    uploadAbort = new AbortController();
+    pendingFiles = [];
+  }
+
   async function handleFileSelect(e: Event) {
     const input = e.target as HTMLInputElement;
     if (!input.files?.length) return;
-    for (const file of Array.from(input.files)) {
-      const idx = pendingFiles.length;
-      pendingFiles = [...pendingFiles, { file, name: file.name, uploading: true }];
-      try {
-        const result = await uploadFile(file);
-        pendingFiles = pendingFiles.map((f, i) =>
-          i === idx ? { ...f, path: result.filePath, uploading: false } : f,
-        );
-      } catch (err) {
-        pendingFiles = pendingFiles.map((f, i) =>
-          i === idx ? { ...f, uploading: false, error: (err as Error).message } : f,
-        );
-      }
-    }
+    const files = Array.from(input.files);
     input.value = '';
+    const { signal } = uploadAbort;
+    const epoch = getAccountEpoch();
+    const apiKey = getApiKey();
+    await runUploadBatch(files, {
+      upload: (file) => uploadFile(file, { signal, apiKey }),
+      isStale: () => signal.aborted || epoch !== getAccountEpoch(),
+      onStart: (file) => {
+        pendingFiles = [...pendingFiles, { file, name: file.name, uploading: true }];
+        return pendingFiles.length - 1;
+      },
+      onSuccess: (idx, result) => {
+        pendingFiles = pendingFiles.map((f, i) => (i === idx ? { ...f, path: result.filePath, uploading: false } : f));
+      },
+      onFailure: (idx, err) => {
+        pendingFiles = pendingFiles.map((f, i) => (i === idx ? { ...f, uploading: false, error: (err as Error).message } : f));
+      },
+    });
   }
 
   function removeFile(idx: number) {
@@ -126,14 +139,16 @@
   });
 
   onMount(() => {
-    ws.connect().then(() => {
-      initChatListeners();
-      initSessionListeners();
-      loadHistory();
-    });
+    // Listeners first: the chat loads its history on the socket's sign-in reply.
+    initChatListeners();
+    initSessionListeners();
+    ws.connect().catch(() => { /* reconnects on its own; a refused key signs the user out */ });
+    const offReset = onAccountReset(cancelUploads);
 
+    // Chat listeners stay registered so a reply finishing off-page isn't missed.
     return () => {
-      destroyChatListeners();
+      offReset();
+      cancelUploads();
       destroySessionListeners();
     };
   });

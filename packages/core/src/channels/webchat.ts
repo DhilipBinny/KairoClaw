@@ -16,11 +16,18 @@ import type { AgentRunner } from './types.js';
 import { AgentQueue } from '../queue/index.js';
 import { SessionRepository } from '../db/repositories/session.js';
 import { MessageRepository } from '../db/repositories/message.js';
-import { findUserByApiKey } from '../auth/keys.js';
+import { resolveWebchatKey, revalidateWebchatUser, parseFrame, type WebchatKeyResult } from './webchat-identity.js';
 import { createModuleLogger, withTraceIdAsync, getTraceId } from '../observability/logger.js';
 import { sanitizeInput, detectPromptInjection, prefixInjectionWarning } from '@agw/security';
 import { getModelShortName, shouldShowModelIndicator } from './utils.js';
 import { prepareWebchatMedia } from './webchat-uploads.js';
+import {
+  WEBCHAT_ACCOUNT_CHANGED_MESSAGE,
+  WEBCHAT_ACCOUNT_INVALID_MESSAGE,
+  WEBCHAT_TEMPORARY_FAILURE_MESSAGE,
+  WS_CLOSE_INTERNAL_ERROR,
+  WS_CLOSE_POLICY_VIOLATION,
+} from '../constants.js';
 
 const log = createModuleLogger('channel.web');
 
@@ -174,6 +181,8 @@ export interface WebchatPluginOptions {
   config: GatewayConfig;
   runner: AgentRunner;
   secretsStore?: { get: (ns: string, key: string) => string | undefined };
+  /** Tenant the agent runner serves. Accounts of any other tenant are refused. */
+  tenantId?: string;
 }
 
 /**
@@ -181,7 +190,7 @@ export interface WebchatPluginOptions {
  */
 export const webchatPlugin: FastifyPluginAsync<WebchatPluginOptions> = async (app, opts) => {
   const { db, config, runner, secretsStore } = opts;
-  const tenantId = (config as unknown as Record<string, unknown>).tenantId as string || 'default';
+  const tenantId = opts.tenantId || (config as unknown as Record<string, unknown>).tenantId as string || 'default';
   const queue = new AgentQueue();
   const sessionRepo = new SessionRepository(db);
   const messageRepo = new MessageRepository(db);
@@ -197,6 +206,16 @@ export const webchatPlugin: FastifyPluginAsync<WebchatPluginOptions> = async (ap
     const gatewayToken = secretsStore?.get('gateway', 'token') || config.gateway.token;
     let authenticated = !gatewayToken;
     let userResolved = false; // track if we've resolved the user identity
+    // Set by the first successful auth frame. After that the socket keeps its
+    // account: switching accounts needs a new connection.
+    let identityFixed = false;
+    // Hash of the key this socket signed in with; a rotated key ends the socket.
+    let credentialHash: string | null = null;
+    // Set on close so pending handlers never restore or run work for this socket.
+    let closed = false;
+    // Auth frames settle in the order received, and every other frame waits
+    // for the auth in front of it.
+    let authChain: Promise<void> = Promise.resolve();
     if (!gatewayToken) {
       log.warn({ category: 'auth' }, 'No gateway token configured — WebChat is unauthenticated');
     }
@@ -227,16 +246,19 @@ export const webchatPlugin: FastifyPluginAsync<WebchatPluginOptions> = async (ap
       // Check idle timeout
       if (Date.now() - lastActivity > IDLE_TIMEOUT) {
         log.debug({ clientId }, 'WebSocket idle timeout — disconnecting');
-        clients.delete(socket);
+        retire();
         socket.close(1000, 'Idle timeout');
         return;
       }
       if (!isAlive) {
-        clients.delete(socket);
+        retire();
         socket.terminate();
         return;
       }
       isAlive = false;
+      // Idle sockets still receive pushes: drop them soon after their account
+      // is deactivated, moved, demoted or its key rotated.
+      void accountStillValid().catch(failClosed);
       try {
         socket.ping();
       } catch {
@@ -256,62 +278,118 @@ export const webchatPlugin: FastifyPluginAsync<WebchatPluginOptions> = async (ap
       }
     }
 
+    /** Stop serving this socket at once: no pushes, no new or running turns. */
+    function retire(): void {
+      closed = true;
+      clients.delete(socket);
+      for (const ac of activeRuns.values()) ac.abort();
+      activeRuns.clear();
+    }
+
+    /** Drop the connection: its account can no longer be used here. */
+    function closeForAccount(message: string): void {
+      safeSend({ type: 'auth.error', message });
+      retire();
+      socket.close(WS_CLOSE_POLICY_VIOLATION, message);
+    }
+
+    /**
+     * Refuse a presented key. In open mode the socket is already usable as
+     * anonymous, so close it rather than let later frames run that way.
+     */
+    function refuseKey(message: string): void {
+      if (authenticated) closeForAccount(message);
+      else safeSend({ type: 'auth.error', message });
+    }
+
+    /** An auth lookup or revalidation failed: refuse to go on without knowing who this is. */
+    function failClosed(err: unknown): void {
+      log.error({ err: err instanceof Error ? err.message : String(err), clientId }, 'WebChat account check failed');
+      safeSend({ type: 'error', message: WEBCHAT_TEMPORARY_FAILURE_MESSAGE });
+      retire();
+      socket.close(WS_CLOSE_INTERNAL_ERROR, WEBCHAT_TEMPORARY_FAILURE_MESSAGE);
+    }
+
+    /**
+     * Whether a presented credential is acceptable without a personal account:
+     * the gateway token, or no key at all when no gateway token is configured.
+     */
+    function anonymousCredentialValid(token: string | undefined): boolean {
+      return token ? safeTokenCompare(token, gatewayToken) : !gatewayToken;
+    }
+
+    /** A repeated auth frame may only confirm the account already bound. */
+    function confirmSameAccount(key: WebchatKeyResult, token: string | undefined): void {
+      const same = userResolved
+        ? key.kind === 'user' && key.id === clientId
+        : key.kind === 'unknown' && anonymousCredentialValid(token);
+      if (same) safeSend({ type: 'auth.ok' });
+      else closeForAccount(WEBCHAT_ACCOUNT_CHANGED_MESSAGE);
+    }
+
+    /** Re-check a signed-in account before account-bound work, picking up role changes. */
+    async function accountStillValid(): Promise<boolean> {
+      if (!userResolved || closed) return !closed;
+      const role = await revalidateWebchatUser(db, clientId, tenantId, credentialHash);
+      if (!role) {
+        closeForAccount(WEBCHAT_ACCOUNT_INVALID_MESSAGE);
+        return false;
+      }
+      if (role !== clientRole) {
+        clientRole = role;
+        const meta = clients.get(socket);
+        if (meta) clients.set(socket, { ...meta, role });
+      }
+      return true;
+    }
+
     // ── Message handler ──────────────────────────
-    socket.on('message', async (raw: Buffer | string) => {
-      lastActivity = Date.now();
-      let msg: Record<string, unknown>;
-      try {
-        msg = JSON.parse(typeof raw === 'string' ? raw : raw.toString()) as Record<string, unknown>;
-      } catch {
-        safeSend({ type: 'error', message: 'Invalid JSON' });
+    /** Resolve the key in an auth frame. The first success fixes the account. */
+    async function handleAuth(msg: Record<string, unknown>): Promise<void> {
+      if (closed) return;
+      authAttempts++;
+      if (authAttempts > 5) {
+        safeSend({ type: 'auth.error', message: 'Too many auth attempts' });
+        socket.close(WS_CLOSE_POLICY_VIOLATION, 'Too many auth attempts');
         return;
       }
-
-      // Auth message — resolve user identity from API key
-      if (msg.type === 'auth') {
-        if (authenticated && userResolved) {
-          safeSend({ type: 'auth.ok' });
-          return;
-        }
-        authAttempts++;
-        if (authAttempts > 5) {
-          safeSend({ type: 'auth.error', message: 'Too many auth attempts' });
-          socket.close(1008, 'Too many auth attempts');
-          return;
-        }
-        const token = msg.token as string | undefined;
-        // Check against gateway token first
-        let authValid = authenticated || safeTokenCompare(token, gatewayToken);
-        // Always try to resolve user from API key — sets stable UUID for scoping
-        if (token) {
-          const user = await findUserByApiKey<{ id: string; active: number; role: string; api_key_hash?: string | null }>(db, token);
-          if (user) {
-            if (!user.active) {
-              safeSend({ type: 'auth.error', message: 'Account deactivated' });
-              return;
-            }
-            authValid = true;
-            clientId = user.id;
-            clientRole = user.role === 'admin' ? 'admin' : 'user';
-            userResolved = true;
-          }
-        }
-        if (authValid) {
-          authenticated = true;
-          clients.set(socket, { sessionKey: 'main', clientId, role: clientRole });
-          safeSend({ type: 'auth.ok' });
-          log.info({ clientId, clientRole }, 'WebChat client authenticated');
-        } else {
-          safeSend({ type: 'auth.error', message: 'Invalid token' });
-        }
+      const token = typeof msg.token === 'string' ? msg.token : undefined;
+      const key = token ? await resolveWebchatKey(db, token, tenantId) : { kind: 'unknown' as const };
+      if (identityFixed) {
+        confirmSameAccount(key, token);
         return;
       }
+      if (key.kind === 'inactive') {
+        refuseKey('Account deactivated');
+        return;
+      }
+      if (key.kind === 'user') {
+        clientId = key.id;
+        clientRole = key.role;
+        credentialHash = key.credentialHash;
+        userResolved = true;
+      } else if (!anonymousCredentialValid(token)) {
+        refuseKey('Invalid token');
+        return;
+      }
+      if (closed) return;
+      authenticated = true;
+      identityFixed = true;
+      clients.set(socket, { sessionKey: 'main', clientId, role: clientRole });
+      safeSend({ type: 'auth.ok' });
+      log.info({ clientId, clientRole }, 'WebChat client authenticated');
+      return;
+    }
 
+    /** Any non-auth frame, once the auth frames in front of it have settled. */
+    async function handleFrame(msg: Record<string, unknown>): Promise<void> {
+      if (closed) return;
       // Not authenticated and not an auth message
       if (!authenticated) {
         safeSend({ type: 'error', message: 'Not authenticated. Send { type: "auth", token: "..." }' });
         return;
       }
+      if (msg.type !== 'ping' && !(await accountStillValid())) return;
 
       await withTraceIdAsync(async () => {
       const requestId = getTraceId()!;
@@ -357,7 +435,7 @@ export const webchatPlugin: FastifyPluginAsync<WebchatPluginOptions> = async (ap
             // Always refresh the broadcast-routing key from the LIVE clientId so
             // it can't go stale (e.g. after a mid-connection API-key re-auth that
             // upgrades the client identity).
-            clients.set(socket, { sessionKey: scopedKey, clientId: senderId, role: clientRole });
+            if (!closed) clients.set(socket, { sessionKey: scopedKey, clientId: senderId, role: clientRole });
             const rawText = typeof msg.text === 'string' ? msg.text.trim() : '';
             if (!rawText) {
               safeSend({ type: 'error', message: 'Empty message' });
@@ -395,6 +473,9 @@ export const webchatPlugin: FastifyPluginAsync<WebchatPluginOptions> = async (ap
               ...(media.images.length > 0 ? { images: media.images } : {}),
             };
 
+            // The socket may have closed while the message was prepared; its
+            // close handler has already cancelled runs, so start none.
+            if (closed) return;
             const runId = crypto.randomUUID().slice(0, 8);
             const abort = new AbortController();
             activeRuns.set(runId, abort);
@@ -408,8 +489,10 @@ export const webchatPlugin: FastifyPluginAsync<WebchatPluginOptions> = async (ap
               const showThinking = config.agent?.thinking?.showThinking?.web ?? true;
               // Serialize per SCOPED session (#178): two different users sharing
               // a sessionKey name (e.g. 'main') must not queue behind each other.
-              const result = await queue.enqueue(scopedKey, () =>
-                runner(inbound, {
+              const result = await queue.enqueue(scopedKey, async () => {
+                // Re-check at dequeue: the account may have changed while queued.
+                if (!(await accountStillValid())) throw new Error(WEBCHAT_ACCOUNT_INVALID_MESSAGE);
+                return runner(inbound, {
                   signal: abort.signal,
                   onDelta: (delta: string) => {
                     safeSend({
@@ -451,8 +534,8 @@ export const webchatPlugin: FastifyPluginAsync<WebchatPluginOptions> = async (ap
                       requestId,
                     });
                   },
-                }),
-              );
+                });
+              });
 
               safeSend({
                 type: 'chat.done',
@@ -619,10 +702,25 @@ export const webchatPlugin: FastifyPluginAsync<WebchatPluginOptions> = async (ap
         safeSend({ type: 'error', message: 'Internal server error', requestId });
       }
       }); // withTraceIdAsync
+    }
+
+    socket.on('message', (raw: Buffer | string) => {
+      lastActivity = Date.now();
+      const msg = parseFrame(raw);
+      if (!msg) {
+        safeSend({ type: 'error', message: 'Invalid JSON' });
+        return;
+      }
+      if (msg.type === 'auth') {
+        authChain = authChain.then(() => handleAuth(msg)).catch(failClosed);
+        return;
+      }
+      void authChain.then(() => handleFrame(msg)).catch(failClosed);
     });
 
     // ── Cleanup ──────────────────────────────────
     socket.on('close', () => {
+      closed = true;
       clearInterval(keepalive);
       clients.delete(socket);
       // Cancel any in-flight runs so a disconnect doesn't keep burning tokens (#181).
@@ -638,8 +736,10 @@ export const webchatPlugin: FastifyPluginAsync<WebchatPluginOptions> = async (ap
 
     // ── Initial greeting ─────────────────────────
     if (authenticated) {
+      // Open mode: usable now, but a client holding a key should still send it
+      // and wait for the reply, which carries its account.
       clients.set(socket, { sessionKey: 'main', clientId, role: clientRole });
-      safeSend({ type: 'auth.ok' });
+      safeSend({ type: 'auth.ok', greeting: true });
     } else {
       safeSend({ type: 'auth.required' });
     }

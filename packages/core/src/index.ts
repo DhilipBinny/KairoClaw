@@ -921,7 +921,7 @@ async function main(): Promise<void> {
   await server.register(registerBackgroundTaskRoutes);
   await server.register(registerAuditRoutes);
   await server.register(registerMCPRoutes, { auditService, mcpBridge });
-  await server.register(chatRoutes, { runner: createRunner });
+  await server.register(chatRoutes, { runner: createRunner, tenantId });
   await server.register(registerWorkspaceRoutes);
   await server.register(registerSystemRoutes, { providerRegistry, secretsStore });
   await server.register(registerCompatibleProviderRoutes, { providerRegistry, secretsStore, auditService });
@@ -1057,7 +1057,7 @@ async function main(): Promise<void> {
   });
 
   // 14a. Register WebSocket (webchat) plugin
-  await server.register(webchatPlugin, { db, config, runner: createRunner, secretsStore });
+  await server.register(webchatPlugin, { db, config, runner: createRunner, secretsStore, tenantId });
 
   // 14b. Register browser bridge WebSocket (for Chrome extension remote browsing)
   try {

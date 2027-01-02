@@ -78,13 +78,22 @@ const chatBodySchema = {
 
 export interface ChatApiOptions {
   runner: AgentRunner;
+  /** Tenant the agent runner serves. Accounts of any other tenant are refused. */
+  tenantId: string;
 }
 
 /**
  * Register REST chat endpoints.
  */
 export const registerChatRoutes: FastifyPluginAsync<ChatApiOptions> = async (app, opts) => {
-  const { runner } = opts;
+  const { runner, tenantId } = opts;
+
+  // The runner serves one tenant: refuse anyone it can't attribute to it
+  // before any chat work or rate-limit accounting happens.
+  app.addHook('preHandler', async (request, reply) => {
+    if (!request.user) return reply.code(401).send({ error: 'Unauthorized', statusCode: 401 });
+    if (request.user.tenantId !== tenantId) return reply.code(403).send({ error: 'Forbidden', statusCode: 403 });
+  });
 
   // ── POST /api/v1/chat — SSE streaming ──────────────────
   app.post(

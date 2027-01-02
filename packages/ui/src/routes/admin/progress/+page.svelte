@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount, onDestroy } from 'svelte';
   import { getSessions } from '$lib/api';
+  import { API_KEY_STORAGE_KEY } from '$lib/constants';
 
   interface ProgressEvent {
     sessionId: string;
@@ -100,7 +101,7 @@
     // EventSource can't send custom headers, so pass the API key as a
     // query-string token. The Fastify auth middleware already accepts
     // `?token=...` as a fallback for API-key auth.
-    const apiKey = typeof window !== 'undefined' ? localStorage.getItem('agw_api_key') : null;
+    const apiKey = typeof window !== 'undefined' ? localStorage.getItem(API_KEY_STORAGE_KEY) : null;
     if (!apiKey) {
       connError = 'No API key in localStorage — sign in again.';
       return;

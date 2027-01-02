@@ -3,22 +3,36 @@
  * Automatically attaches the API key from localStorage.
  */
 
+import { resetAccount } from '$lib/account';
+import { clearRefusal } from '$lib/ws';
+import { API_KEY_STORAGE_KEY } from '$lib/constants';
+
 const API_BASE = '/api/v1';
 
-function getApiKey(): string | null {
-  return localStorage.getItem('agw_api_key');
+export function getApiKey(): string | null {
+  return localStorage.getItem(API_KEY_STORAGE_KEY);
 }
 
 export function setApiKey(key: string): void {
-  localStorage.setItem('agw_api_key', key);
+  localStorage.setItem(API_KEY_STORAGE_KEY, key);
 }
 
 export function clearApiKey(): void {
-  localStorage.removeItem('agw_api_key');
+  localStorage.removeItem(API_KEY_STORAGE_KEY);
 }
 
 export function hasApiKey(): boolean {
-  return !!localStorage.getItem('agw_api_key');
+  return !!localStorage.getItem(API_KEY_STORAGE_KEY);
+}
+
+/**
+ * Store a key from a fresh sign-in. The previous account's socket and chats
+ * are dropped first so nothing reconnects or renders with mixed identities.
+ */
+function beginSignIn(key: string): void {
+  resetAccount();
+  setApiKey(key);
+  clearRefusal();
 }
 
 interface FetchOptions {
@@ -90,8 +104,15 @@ export async function fetchMediaBlobUrl(fileName: string): Promise<string> {
 }
 
 // ── File Upload ──────────────────────────────────
-export async function uploadFile(file: File): Promise<{ filename: string; filePath: string; originalName: string; mediaUrl: string; mimeType: string; sizeBytes: number }> {
-  const apiKey = getApiKey();
+export interface UploadOptions {
+  /** Cancels the request (sign-out, leaving the page). */
+  signal?: AbortSignal;
+  /** Key of the account the upload belongs to; defaults to the stored key. */
+  apiKey?: string | null;
+}
+
+export async function uploadFile(file: File, opts: UploadOptions = {}): Promise<{ filename: string; filePath: string; originalName: string; mediaUrl: string; mimeType: string; sizeBytes: number }> {
+  const apiKey = opts.apiKey !== undefined ? opts.apiKey : getApiKey();
   const formData = new FormData();
   formData.append('file', file);
 
@@ -99,6 +120,7 @@ export async function uploadFile(file: File): Promise<{ filename: string; filePa
     method: 'POST',
     headers: apiKey ? { Authorization: `Bearer ${apiKey}` } : {},
     body: formData,
+    signal: opts.signal,
   });
 
   if (!res.ok) {
@@ -116,7 +138,7 @@ export async function login(apiKey: string): Promise<{ user: { id: string; name:
     method: 'POST',
     body: { apiKey },
   });
-  setApiKey(apiKey);
+  beginSignIn(apiKey);
   return result;
 }
 
@@ -135,7 +157,7 @@ export async function redeemSetup(body: SetupRequest): Promise<{ user: { id: str
     method: 'POST',
     body,
   });
-  setApiKey(body.apiKey);
+  beginSignIn(body.apiKey);
   return result;
 }
 

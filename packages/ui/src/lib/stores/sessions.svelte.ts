@@ -4,6 +4,7 @@
 
 import { getSessions as fetchSessions, getSession as fetchSession } from '$lib/api';
 import { sessionKeyFromChatId } from '$lib/session-key';
+import { getAccountEpoch, onAccountReset } from '$lib/account';
 
 export interface SessionInfo {
   id: string;
@@ -21,14 +22,21 @@ export interface SessionInfo {
 let _sessions: SessionInfo[] = $state([]);
 let _isLoading: boolean = $state(false);
 
+onAccountReset(() => {
+  _sessions = [];
+  _isLoading = false;
+});
+
 export function getSessions(): SessionInfo[] { return _sessions; }
 export function getIsLoading(): boolean { return _isLoading; }
 
 /** Fetch sessions from REST API */
 export async function loadSessions(): Promise<void> {
   _isLoading = true;
+  const epoch = getAccountEpoch();
   try {
     const data = await fetchSessions(100);
+    if (epoch !== getAccountEpoch()) return;
     _sessions = (data.sessions || [])
       .filter((s) => s.turns > 0 && s.channel === 'web')
       .sort((a, b) => (b.updated_at || '').localeCompare(a.updated_at || ''))
@@ -52,7 +60,7 @@ export async function loadSessions(): Promise<void> {
   } catch (e) {
     console.error('Failed to load sessions:', e);
   } finally {
-    _isLoading = false;
+    if (epoch === getAccountEpoch()) _isLoading = false;
   }
 }
 

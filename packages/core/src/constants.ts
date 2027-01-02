@@ -206,6 +206,16 @@ export const WEBCHAT_IMAGES_MAX = 5;
 export const WEBCHAT_IMAGE_BYTES_TOTAL_MAX = 15_000_000;
 /** Largest upload read back for a text preview (same as the upload limit). */
 export const WEBCHAT_ATTACHMENT_MAX_BYTES = 20 * 1024 * 1024;
+/** Sent when a web chat socket is asked to switch to another account. */
+export const WEBCHAT_ACCOUNT_CHANGED_MESSAGE = 'Account changed. Reconnect to switch accounts.';
+/** Sent when a signed-in web chat account was deactivated or removed. */
+export const WEBCHAT_ACCOUNT_INVALID_MESSAGE = 'Account no longer active';
+/** Sent when an account check could not complete; the connection is closed rather than trusted. */
+export const WEBCHAT_TEMPORARY_FAILURE_MESSAGE = 'Temporarily unavailable. Please reconnect.';
+/** WebSocket close code for a refused or no longer valid account (RFC 6455 policy violation). */
+export const WS_CLOSE_POLICY_VIOLATION = 1008;
+/** WebSocket close code when the server cannot safely continue a connection (RFC 6455 internal error). */
+export const WS_CLOSE_INTERNAL_ERROR = 1011;
 
 /** Longest handoff from an automatically expired session shown in the next session's first prompt. */
 export const SESSION_HANDOFF_MAX_CHARS = 4_000;
