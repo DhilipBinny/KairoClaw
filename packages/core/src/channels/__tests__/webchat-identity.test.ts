@@ -152,6 +152,33 @@ describe('web chat account binding', () => {
     ws.terminate();
   });
 
+  it('skips a queued message whose connection closed before it could run', async () => {
+    let releaseFirst!: () => void;
+    runner.mockImplementationOnce(() => new Promise((resolve) => { releaseFirst = () => resolve({ text: 'ok' } as Awaited<ReturnType<AgentRunner>>); }));
+    const ws = await signIn(KEY_A);
+    const firstStarted = vi.waitFor(() => expect(runner).toHaveBeenCalledTimes(1));
+    ws.send(JSON.stringify({ type: 'chat.send', sessionKey: 'main', text: 'first' }));
+    ws.send(JSON.stringify({ type: 'chat.send', sessionKey: 'main', text: 'second' }));
+    await firstStarted;
+
+    ws.terminate();
+    await new Promise((resolve) => setTimeout(resolve, 50)); // server sees the close
+    releaseFirst();
+    await new Promise((resolve) => setTimeout(resolve, 50));
+
+    expect(runner).toHaveBeenCalledTimes(1);
+  });
+
+  it('refuses a same-account sign-in with a replaced key', async () => {
+    const ws = await signIn(KEY_A);
+    const newKey = `agw_sk_new_${crypto.randomUUID()}`;
+    await db.run('UPDATE users SET api_key_hash = ? WHERE id = ?', [hashApiKey(newKey), USER_A]);
+    const reply = nextMessage(ws, 'auth.error');
+    ws.send(JSON.stringify({ type: 'auth', token: newKey }));
+
+    expect((await reply).message).toBe(WEBCHAT_ACCOUNT_CHANGED_MESSAGE);
+  });
+
   it('stops an open connection whose account moved to another tenant', async () => {
     const ws = await signIn(KEY_A);
     await db.run(`UPDATE users SET tenant_id = 'other-tenant' WHERE id = ?`, [USER_A]);

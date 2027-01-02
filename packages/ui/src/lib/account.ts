@@ -19,6 +19,8 @@ type ResetHandler = () => void;
 
 const resetHandlers = new Set<ResetHandler>();
 let currentAccountId: string | null = null;
+/** The key this tab's view was validated with. */
+let boundKey: string | null = null;
 let epoch = 0;
 
 /** Register work to undo when the account changes. Returns an unregister function. */
@@ -30,6 +32,7 @@ export function onAccountReset(handler: ResetHandler): () => void {
 /** Drop all account-bound state. Safe to call when nobody is signed in. */
 export function resetAccount(): void {
   currentAccountId = null;
+  boundKey = null;
   epoch++;
   for (const handler of [...resetHandlers]) {
     try {
@@ -41,12 +44,28 @@ export function resetAccount(): void {
 }
 
 /**
- * Record who is signed in. A different account than before resets the old
- * one's state first.
+ * Record who is signed in and the key that proved it. A different account
+ * than before resets the old one's state first.
  */
-export function setAccount(accountId: string): void {
+export function setAccount(accountId: string, key: string | null): void {
   if (currentAccountId !== null && currentAccountId !== accountId) resetAccount();
   currentAccountId = accountId;
+  boundKey = key;
+}
+
+/** Adopt a replacement key for the same account (the user rotated their own key). */
+export function rebindAccountKey(key: string): void {
+  if (currentAccountId !== null) boundKey = key;
+}
+
+/**
+ * The stored key, but only while it is still the one this view was signed in
+ * with. Another tab may have stored a different account's key a moment before
+ * its storage event reaches us; anything sent meanwhile must not use it.
+ */
+export function getBoundApiKey(storage: Pick<Storage, 'getItem'> | undefined): string | null {
+  if (!storage || boundKey === null) return null;
+  return storage.getItem(API_KEY_STORAGE_KEY) === boundKey ? boundKey : null;
 }
 
 export function getAccountId(): string | null {

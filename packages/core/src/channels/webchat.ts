@@ -25,6 +25,7 @@ import {
   WEBCHAT_ACCOUNT_CHANGED_MESSAGE,
   WEBCHAT_ACCOUNT_INVALID_MESSAGE,
   WEBCHAT_TEMPORARY_FAILURE_MESSAGE,
+  WEBCHAT_CONNECTION_CLOSED_MESSAGE,
   WS_CLOSE_INTERNAL_ERROR,
   WS_CLOSE_POLICY_VIOLATION,
 } from '../constants.js';
@@ -320,8 +321,10 @@ export const webchatPlugin: FastifyPluginAsync<WebchatPluginOptions> = async (ap
 
     /** A repeated auth frame may only confirm the account already bound. */
     function confirmSameAccount(key: WebchatKeyResult, token: string | undefined): void {
+      // The same account with a replaced key is not "the same": this socket is
+      // bound to the old key and must reconnect with the new one.
       const same = userResolved
-        ? key.kind === 'user' && key.id === clientId
+        ? key.kind === 'user' && key.id === clientId && key.credentialHash === credentialHash
         : key.kind === 'unknown' && anonymousCredentialValid(token);
       if (same) safeSend({ type: 'auth.ok' });
       else closeForAccount(WEBCHAT_ACCOUNT_CHANGED_MESSAGE);
@@ -341,6 +344,25 @@ export const webchatPlugin: FastifyPluginAsync<WebchatPluginOptions> = async (ap
         if (meta) clients.set(socket, { ...meta, role });
       }
       return true;
+    }
+
+    /**
+     * Last check before a queued turn runs: the socket must still be open and
+     * its account valid. Throws to skip the turn; a failed lookup closes the
+     * socket without passing database details to the client.
+     */
+    async function admitQueuedTurn(signal: AbortSignal): Promise<void> {
+      let valid: boolean;
+      try {
+        valid = await accountStillValid();
+      } catch (err) {
+        failClosed(err);
+        throw new Error(WEBCHAT_TEMPORARY_FAILURE_MESSAGE);
+      }
+      // Re-read after the await: teardown may have happened meanwhile.
+      if (!valid || closed || signal.aborted || socket.readyState !== 1) {
+        throw new Error(WEBCHAT_CONNECTION_CLOSED_MESSAGE);
+      }
     }
 
     // ── Message handler ──────────────────────────
@@ -491,7 +513,7 @@ export const webchatPlugin: FastifyPluginAsync<WebchatPluginOptions> = async (ap
               // a sessionKey name (e.g. 'main') must not queue behind each other.
               const result = await queue.enqueue(scopedKey, async () => {
                 // Re-check at dequeue: the account may have changed while queued.
-                if (!(await accountStillValid())) throw new Error(WEBCHAT_ACCOUNT_INVALID_MESSAGE);
+                await admitQueuedTurn(abort.signal);
                 return runner(inbound, {
                   signal: abort.signal,
                   onDelta: (delta: string) => {

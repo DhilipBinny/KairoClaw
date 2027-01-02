@@ -16,8 +16,8 @@
   } from '$lib/stores/chat.svelte';
   import { initSessionListeners, destroySessionListeners, loadSessions } from '$lib/stores/sessions.svelte';
   import { logout, getUser } from '$lib/stores/auth.svelte';
-  import { uploadFile, getApiKey } from '$lib/api';
-  import { getAccountEpoch, onAccountReset } from '$lib/account';
+  import { uploadFile } from '$lib/api';
+  import { getAccountEpoch, getBoundApiKey, onAccountReset } from '$lib/account';
   import { runUploadBatch } from '$lib/upload-batch';
   import { goto } from '$app/navigation';
   import * as ws from '$lib/ws';
@@ -50,7 +50,8 @@
     input.value = '';
     const { signal } = uploadAbort;
     const epoch = getAccountEpoch();
-    const apiKey = getApiKey();
+    const apiKey = getBoundApiKey(localStorage);
+    if (!apiKey) return; // the stored key is no longer this view's account
     await runUploadBatch(files, {
       upload: (file) => uploadFile(file, { signal, apiKey }),
       isStale: () => signal.aborted || epoch !== getAccountEpoch(),

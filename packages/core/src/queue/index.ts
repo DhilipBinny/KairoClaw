@@ -46,12 +46,15 @@ export class AgentQueue {
     });
     this.sessionQueues.set(sessionKey, next);
 
-    // Clean up completed session chains to prevent memory leak
-    next.finally(() => {
+    // Clean up completed session chains to prevent memory leak. Cleanup runs
+    // on both outcomes without creating a second, unobserved rejection (a
+    // bare .finally() would re-reject and trip the unhandled-rejection exit).
+    const cleanup = () => {
       if (this.sessionQueues.get(sessionKey) === next) {
         this.sessionQueues.delete(sessionKey);
       }
-    });
+    };
+    next.then(cleanup, cleanup);
 
     return next as Promise<T>;
   }

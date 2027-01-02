@@ -220,4 +220,10 @@ describe('chat socket', () => {
 
     expect(FakeSocket.instances).toHaveLength(2);
   });
+
+  it('does not connect without a key for this view', async () => {
+    ws.setTokenSource(() => null);
+
+    await expect(ws.connect()).rejects.toThrow('Not signed in');
+  });
 });

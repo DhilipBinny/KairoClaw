@@ -4,12 +4,14 @@
  */
 
 import { hasApiKey, clearApiKey, getMe } from '$lib/api';
-import { isCredentialChange, onAccountReset, resetAccount, setAccount } from '$lib/account';
+import { getAccountEpoch, getBoundApiKey, isCredentialChange, onAccountReset, resetAccount, setAccount } from '$lib/account';
+import { API_KEY_STORAGE_KEY } from '$lib/constants';
 import * as ws from '$lib/ws';
 import { goto } from '$app/navigation';
 
 // The chat socket is signed in as one account; a new account needs a new socket.
 onAccountReset(() => ws.disconnect());
+ws.setTokenSource(() => getBoundApiKey(localStorage));
 
 // The chat server refused this account (deactivated, key replaced, moved):
 // end the session in every view, not only while the chat page is open.
@@ -39,6 +41,7 @@ export function getIsLoading(): boolean { return _isLoading; }
 export function getSignedOutReason(): string | null { return _signedOutReason; }
 
 function endSession(reason: string | null): void {
+  _checkAttempt++; // a check still in flight must not sign the old account back in
   resetAccount();
   _user = null;
   _isAuthenticated = false;
@@ -49,6 +52,11 @@ function endSession(reason: string | null): void {
 export async function checkAuth(): Promise<boolean> {
   _isLoading = true;
   const check = ++_checkAttempt;
+  const key = localStorage.getItem(API_KEY_STORAGE_KEY);
+  const epoch = getAccountEpoch();
+  // A newer check, sign-in or sign-out decides instead of this one.
+  const superseded = () => check !== _checkAttempt || epoch !== getAccountEpoch()
+    || localStorage.getItem(API_KEY_STORAGE_KEY) !== key;
   if (!hasApiKey()) {
     resetAccount();
     _user = null;
@@ -59,14 +67,14 @@ export async function checkAuth(): Promise<boolean> {
 
   try {
     const { user } = await getMe();
-    if (check !== _checkAttempt) return _isAuthenticated; // a newer check decides
-    setAccount(user.id);
+    if (superseded()) return _isAuthenticated;
+    setAccount(user.id, key);
     _user = user as User;
     _isAuthenticated = true;
     _isLoading = false;
     return true;
   } catch {
-    if (check !== _checkAttempt) return _isAuthenticated;
+    if (superseded()) return _isAuthenticated;
     resetAccount();
     _user = null;
     _isAuthenticated = false;
@@ -76,7 +84,8 @@ export async function checkAuth(): Promise<boolean> {
 }
 
 export function setUser(user: User): void {
-  setAccount(user.id);
+  _checkAttempt++;
+  setAccount(user.id, localStorage.getItem(API_KEY_STORAGE_KEY));
   _signedOutReason = null;
   _user = user;
   _isAuthenticated = true;

@@ -8,7 +8,7 @@
   } from '$lib/api';
   import { getUser } from '$lib/stores/auth.svelte';
   import * as ws from '$lib/ws';
-  import { getAccountEpoch } from '$lib/account';
+  import { getAccountEpoch, rebindAccountKey } from '$lib/account';
 
   let users: UserInfo[] = $state([]);
   let loading = $state(true);
@@ -191,18 +191,19 @@
     const targetId = regenUserId;
     const selfId = getUser()?.id;
     const epoch = getAccountEpoch();
+    const isSelf = !!selfId && targetId === selfId;
+    // Rotating your own key: close the chat connection first, so the server
+    // dropping the old key can't sign this tab out before the new key arrives.
+    if (isSelf) ws.disconnect();
     regenBusy = true;
     try {
       const result = await regenerateApiKey(targetId);
       if (epoch !== getAccountEpoch()) return; // signed out meanwhile: don't show or store it
       newApiKey = result.api_key;
       newApiKeyUserId = targetId;
-      // Regenerating your own key: keep this tab signed in with the new key and
-      // reopen the chat connection with it (the old key no longer works).
-      if (selfId && targetId === selfId && getUser()?.id === selfId) {
+      if (isSelf && getUser()?.id === selfId) {
         setApiKey(result.api_key);
-        ws.disconnect();
-        ws.connect().catch(() => { /* a refused key signs the user out */ });
+        rebindAccountKey(result.api_key);
       }
       if (regenUserId === targetId) {
         regenUserId = '';
@@ -212,6 +213,7 @@
       error = e.message;
     } finally {
       regenBusy = false;
+      if (isSelf) ws.connect().catch(() => { /* a refused key signs the user out */ });
     }
   }
 

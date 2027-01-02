@@ -210,6 +210,8 @@ export const WEBCHAT_ATTACHMENT_MAX_BYTES = 20 * 1024 * 1024;
 export const WEBCHAT_ACCOUNT_CHANGED_MESSAGE = 'Account changed. Reconnect to switch accounts.';
 /** Sent when a signed-in web chat account was deactivated or removed. */
 export const WEBCHAT_ACCOUNT_INVALID_MESSAGE = 'Account no longer active';
+/** Reason a queued web chat turn is skipped because its connection is gone. */
+export const WEBCHAT_CONNECTION_CLOSED_MESSAGE = 'Connection closed before the message could run';
 /** Sent when an account check could not complete; the connection is closed rather than trusted. */
 export const WEBCHAT_TEMPORARY_FAILURE_MESSAGE = 'Temporarily unavailable. Please reconnect.';
 /** WebSocket close code for a refused or no longer valid account (RFC 6455 policy violation). */

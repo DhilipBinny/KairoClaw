@@ -34,8 +34,18 @@ let isConnected = false;
 /** Key the server refused. Not retried until the stored key changes. */
 let refusedToken: string | null = null;
 
+let tokenSource: () => string | null = () => localStorage.getItem(API_KEY_STORAGE_KEY);
+
 function getToken(): string | null {
-  return localStorage.getItem(API_KEY_STORAGE_KEY);
+  return tokenSource();
+}
+
+/**
+ * Where the socket reads its key. The app supplies the key bound to the
+ * signed-in view, so a key stored by another tab is never picked up.
+ */
+export function setTokenSource(source: () => string | null): void {
+  tokenSource = source;
 }
 
 function getWsUrl(): string {
@@ -177,6 +187,7 @@ function openSocket(token: string | null): void {
  */
 export function connect(): Promise<void> {
   const token = getToken();
+  if (token === null) return Promise.reject(new Error('Not signed in'));
   if (socket && socketToken === token && isConnected) return Promise.resolve();
   if (socket && socketToken === token && pending) return pending.promise;
   if (token !== null && token === refusedToken) return Promise.reject(new Error('Authentication failed'));

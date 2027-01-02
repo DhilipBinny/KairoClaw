@@ -1,6 +1,8 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import {
   getAccountEpoch,
+  getBoundApiKey,
+  rebindAccountKey,
   getAccountId,
   isCredentialChange,
   onAccountReset,
@@ -28,9 +30,9 @@ describe('account switching', () => {
   it('resets the previous account when a different one signs in', () => {
     const handler = vi.fn();
     const off = onAccountReset(handler);
-    setAccount('user-a');
+    setAccount('user-a', 'key-a');
 
-    setAccount('user-b');
+    setAccount('user-b', 'key-b');
 
     expect([handler.mock.calls.length, getAccountId()]).toEqual([1, 'user-b']);
     off();
@@ -39,9 +41,9 @@ describe('account switching', () => {
   it('keeps state when the same account signs in again', () => {
     const handler = vi.fn();
     const off = onAccountReset(handler);
-    setAccount('user-a');
+    setAccount('user-a', 'key-a');
 
-    setAccount('user-a');
+    setAccount('user-a', 'key-a');
 
     expect(handler).not.toHaveBeenCalled();
     off();
@@ -104,5 +106,34 @@ describe('saved chat per account', () => {
 
   it('uses the default chat when nobody is signed in', () => {
     expect(readSessionKey(memoryStorage({ agw_session_key: 'legacy' }), null)).toBe('main');
+  });
+});
+
+describe('getBoundApiKey', () => {
+  it('returns the key the view signed in with', () => {
+    setAccount('user-a', 'key-a');
+
+    expect(getBoundApiKey(memoryStorage({ agw_api_key: 'key-a' }))).toBe('key-a');
+  });
+
+  it('refuses a key another tab stored before its storage event arrived', () => {
+    setAccount('user-a', 'key-a');
+
+    expect(getBoundApiKey(memoryStorage({ agw_api_key: 'key-b' }))).toBeNull();
+  });
+
+  it('returns nothing after sign-out', () => {
+    setAccount('user-a', 'key-a');
+    resetAccount();
+
+    expect(getBoundApiKey(memoryStorage({ agw_api_key: 'key-a' }))).toBeNull();
+  });
+
+  it('follows the account\'s own key rotation', () => {
+    setAccount('user-a', 'key-a');
+
+    rebindAccountKey('key-a2');
+
+    expect(getBoundApiKey(memoryStorage({ agw_api_key: 'key-a2' }))).toBe('key-a2');
   });
 });
