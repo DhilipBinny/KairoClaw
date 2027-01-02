@@ -16,15 +16,25 @@ import {
   type MessageStore,
   type CompactionResult,
 } from './compaction.js';
+import { SESSION_CHANNEL_LABELS, SESSION_LIST_FALLBACK_TIMEZONE, SESSIONS_PRIVATE_ACCOUNT_REQUIRED_TEXT } from './constants.js';
 
 // ── Session store interface (subset of SessionRepository) ────
 export interface SessionLister {
-  listByTenant(tenantId: string, limit?: number): Promise<SessionRow[]>;
   /** Read-modify-write metadata under the session's lock; `touch` marks it as chat activity. */
   mutateMetadata(id: string, mutate: (meta: Record<string, unknown>) => void, opts?: { touch?: boolean }): Promise<unknown>;
 }
 
 /** Context needed by slash command handlers. */
+/** One row of a `/sessions` reply, already limited to what the caller may see. */
+export interface SessionListEntry {
+  channel: string;
+  /** Saved title or the start of the first message; empty when there is none. */
+  title: string;
+  turns: number;
+  /** ISO timestamp of the last activity. */
+  updatedAt: string;
+}
+
 export interface SlashCommandContext {
   messageStore: MessageStore;
   sessionStore: SessionLister;
@@ -33,6 +43,11 @@ export interface SlashCommandContext {
   tenantId: string;
   userId?: string;
   callLLM?: CallLLMFn;
+  /**
+   * Sessions the verified caller may see, already bound by the host to the
+   * tenant and the caller's account. Absent means `/sessions` is refused.
+   */
+  listVisibleSessions?: () => Promise<SessionListEntry[]>;
   /**
    * Host-provided compaction for `/compact`, carrying the database, memory
    * scope and session-memory coverage. Without it `/compact` runs a bare
@@ -165,22 +180,45 @@ export async function handleSlashCommand(
         `- \`/status\` — Show session status\n` +
         `- \`/model [provider/model]\` — Switch model\n` +
         `- \`/compact\` — Force context compaction\n` +
-        `- \`/sessions\` — List active sessions\n` +
+        `- \`/sessions\` — List your sessions (private chat)\n` +
         `- \`/stop\` — Stop current generation\n` +
         `- \`/help\` — Show this help`,
     };
   }
 
   if (action === 'sessions') {
-    const sessions = await sessionStore.listByTenant(context.tenantId);
-    const lines = sessions.map((s) => {
-      const totalTokens = (s.input_tokens || 0) + (s.output_tokens || 0);
-      return `- \`${s.channel}:${s.chat_id ?? 'main'}\` — ${s.turns || 0} turns, ${totalTokens} tokens`;
-    });
-    return {
-      text: `**Active Sessions** (${sessions.length})\n${lines.join('\n') || 'None'}`,
-    };
+    if (!context.listVisibleSessions) return { text: SESSIONS_PRIVATE_ACCOUNT_REQUIRED_TEXT };
+    return { text: formatSessionList(await context.listVisibleSessions(), context.config.agent?.timezone) };
   }
 
   return null;
+}
+
+/** Render the `/sessions` reply: channel, last activity, title and turn count per session. */
+function formatSessionList(sessions: SessionListEntry[], timezone: string | undefined): string {
+  const when = sessionDateFormat(timezone);
+  const lines = sessions.map((s) => {
+    const channel = SESSION_CHANNEL_LABELS[s.channel] ?? s.channel;
+    const date = Number.isNaN(Date.parse(s.updatedAt)) ? '' : ` · ${formatSessionDate(when, new Date(s.updatedAt))}`;
+    const title = s.title ? ` — "${s.title}"` : '';
+    return `- ${channel}${date}${title} (${s.turns} ${s.turns === 1 ? 'turn' : 'turns'})`;
+  });
+  return `**Your Sessions** (${sessions.length})\n${lines.join('\n') || 'None'}`;
+}
+
+/** Join the formatter's parts as "2 Jan 09:40", independent of locale punctuation. */
+function formatSessionDate(format: Intl.DateTimeFormat, date: Date): string {
+  const parts = format.formatToParts(date);
+  const part = (type: Intl.DateTimeFormatPartTypes) => parts.find((p) => p.type === type)?.value ?? '';
+  return `${part('day')} ${part('month')} ${part('hour')}:${part('minute')}`;
+}
+
+/** "2 Jan 09:40" in the agent's timezone, falling back to UTC when it is not a valid zone. */
+function sessionDateFormat(timezone: string | undefined): Intl.DateTimeFormat {
+  const options: Intl.DateTimeFormatOptions = { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' };
+  try {
+    return new Intl.DateTimeFormat('en-GB', { ...options, timeZone: timezone || SESSION_LIST_FALLBACK_TIMEZONE });
+  } catch {
+    return new Intl.DateTimeFormat('en-GB', { ...options, timeZone: SESSION_LIST_FALLBACK_TIMEZONE });
+  }
 }
