@@ -20,6 +20,7 @@ import { invalidateSessionNotes, withSessionExtraction } from './session-memory.
 import {
   baseModel,
   selectModel,
+  type PinRule,
   type ProviderAvailability,
   handleSlashCommand as _handleSlashCommand,
   type SlashCommandResult,
@@ -53,7 +54,7 @@ export interface SlashCommandContext {
   /** Whether the model choice setting lets this caller choose (see `mayChooseModel`). */
   modelChoiceAllowed?: boolean;
   /** Whether the setting still lets this chat's stored choice count (see `sessionPinApplies`). */
-  modelPinApplies?: boolean;
+  modelPinApplies?: PinRule;
   /** The turn's cancellation; a stopped `/compact` leaves the history unchanged. */
   signal?: AbortSignal;
 }

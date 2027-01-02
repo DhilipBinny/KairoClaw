@@ -494,6 +494,20 @@ describe('a stop during summarization', () => {
       callLLM: stoppingLLM(stop) as never, signal: stop.signal,
     });
 
-    expect([result?.text, await ids('x3')]).toEqual([COMPACTION_STOPPED_TEXT, before]);
+    expect([result?.text, result?.aborted, await ids('x3')]).toEqual([COMPACTION_STOPPED_TEXT, true, before]);
+  });
+
+  it('reports a stopped /compact as stopped to the caller of the turn', async () => {
+    await createSession('x4', null);
+    await insertRows('x4', ROWS, { idBase: 6_000 });
+    const cfg = config({ [MODEL]: { contextWindow: MANUAL_COMPACT_WINDOW, maxOutputTokens: SMALL_OUTPUT_ALLOWANCE } });
+    const stop = new AbortController();
+
+    const result = await runAgent(
+      { text: '/compact', channel: 'telegram', chatId: 'telegram:1', chatType: 'private' } as InboundMessage, {},
+      { db: db as never, config: cfg, session: (await sessions.getById('x4'))!, tenantId: TENANT, scopeKey: SCOPE, tools: [], callLLM: stoppingLLM(stop) as never, signal: stop.signal } as AgentContext,
+    );
+
+    expect([result.text, result.aborted]).toEqual([COMPACTION_STOPPED_TEXT, true]);
   });
 });

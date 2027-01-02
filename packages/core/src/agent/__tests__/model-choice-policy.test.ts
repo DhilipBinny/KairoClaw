@@ -52,6 +52,16 @@ async function setOverride(model: string): Promise<void> {
   await db.run('UPDATE sessions SET metadata = ? WHERE id = ?', [JSON.stringify({ model_override: model }), sessionId]);
 }
 
+/** A choice saved under the current rules (by /model or the web picker), as opposed to an older unmarked one. */
+async function setConfirmedOverride(model: string): Promise<void> {
+  await db.run('UPDATE sessions SET metadata = ? WHERE id = ?', [JSON.stringify({ model_override: model, model_override_confirmed: model }), sessionId]);
+}
+
+async function storedMetadata(): Promise<Record<string, unknown>> {
+  const row = await db.get<{ metadata: string | null }>('SELECT metadata FROM sessions WHERE id = ?', [sessionId]);
+  return JSON.parse(row?.metadata || '{}') as Record<string, unknown>;
+}
+
 async function storedChoice(): Promise<unknown> {
   const row = await db.get<{ metadata: string | null }>('SELECT metadata FROM sessions WHERE id = ?', [sessionId]);
   return (JSON.parse(row?.metadata || '{}') as Record<string, unknown>).model_override;
@@ -132,7 +142,7 @@ describe('a stored choice', () => {
   });
 
   it('set for a group applies to every member while choice is on', async () => {
-    await setOverride(FALLBACK);
+    await setConfirmedOverride(FALLBACK);
     const callLLM = vi.fn(async () => DONE);
 
     await turn('summarize the quarterly report please', config('admin_only'), callLLM, { chat: GROUP });
@@ -141,7 +151,7 @@ describe('a stored choice', () => {
   });
 
   it('set for a group is paused when choice is off', async () => {
-    await setOverride(FALLBACK);
+    await setConfirmedOverride(FALLBACK);
     const callLLM = vi.fn(async () => DONE);
 
     await turn('summarize the quarterly report please', config('off'), callLLM, { chat: GROUP, user: ADMIN });
@@ -343,6 +353,104 @@ describe('explicitModelChoiceRefusal', () => {
 
   it('ignores text that carries no choice', () => {
     expect(explicitModelChoiceRefusal(routed, { userId: USER.id, user: USER }, { ...internal, channel: 'telegram', chatId: 'telegram:1', text: 'hello' })).toBeNull();
+  });
+});
+
+describe('a group choice saved before the model choice setting existed', () => {
+  const WHATSAPP_GROUP = { channel: 'whatsapp', chatId: 'whatsapp:120363@g.us', chatType: 'group' as const };
+
+  it('is ignored under the default setting', async () => {
+    await setOverride(FALLBACK);
+    const callLLM = vi.fn(async () => DONE);
+
+    await turn('summarize the quarterly report please', config(undefined), callLLM, { chat: GROUP });
+
+    expect(modelOf(callLLM)).toBe(PRIMARY);
+  });
+
+  it('is ignored even when users may choose', async () => {
+    await setOverride(FALLBACK);
+    const callLLM = vi.fn(async () => DONE);
+
+    await turn('summarize the quarterly report please', config('all'), callLLM, { chat: GROUP });
+
+    expect(modelOf(callLLM)).toBe(PRIMARY);
+  });
+
+  it('is ignored in a WhatsApp group too', async () => {
+    await setOverride(FALLBACK);
+    const callLLM = vi.fn(async () => DONE);
+
+    await turn('summarize the quarterly report please', config('all'), callLLM, { chat: WHATSAPP_GROUP });
+
+    expect(modelOf(callLLM)).toBe(PRIMARY);
+  });
+
+  it('is not reported by /status', async () => {
+    await setOverride(FALLBACK);
+    const callLLM = vi.fn(async () => DONE);
+
+    const result = await turn('/status', config('admin_only'), callLLM, { chat: GROUP, user: ADMIN });
+
+    expect(result.text).not.toContain(FALLBACK);
+  });
+
+  it('cannot be confirmed by a member who is not an admin', async () => {
+    await setOverride(FALLBACK);
+    const callLLM = vi.fn(async () => DONE);
+
+    await turn(`/model ${FALLBACK}`, config('all'), callLLM, { chat: GROUP });
+
+    expect((await storedMetadata()).model_override_confirmed).toBeUndefined();
+  });
+
+  it('applies to every member once a linked admin saves it again', async () => {
+    await setOverride(FALLBACK);
+    const callLLM = vi.fn(async () => DONE);
+    const saved = await turn(`/model ${FALLBACK}`, config('admin_only'), callLLM, { chat: GROUP, user: ADMIN });
+
+    await turn('summarize the quarterly report please', config('admin_only'), callLLM, { chat: GROUP });
+
+    expect([saved.text, modelOf(callLLM)]).toEqual([`Model switched for this chat: \`${FALLBACK}\``, FALLBACK]);
+  });
+
+  it('once confirmed, survives the setting being switched off and back on', async () => {
+    await setConfirmedOverride(FALLBACK);
+    const callLLM = vi.fn(async () => DONE);
+    await turn('summarize the quarterly report please', config('off'), callLLM, { chat: GROUP });
+
+    await turn('summarize the quarterly report please', config('admin_only'), callLLM, { chat: GROUP });
+
+    expect([modelOf2(callLLM, 0), modelOf2(callLLM, 1)]).toEqual([PRIMARY, FALLBACK]);
+  });
+
+  it('keeps other metadata when an admin confirms it', async () => {
+    await db.run('UPDATE sessions SET metadata = ? WHERE id = ?', [JSON.stringify({ model_override: FALLBACK, title: 'Ops' }), sessionId]);
+    const callLLM = vi.fn(async () => DONE);
+
+    await turn(`/model ${FALLBACK}`, config('admin_only'), callLLM, { chat: GROUP, user: ADMIN });
+
+    expect(await storedMetadata()).toEqual({ model_override: FALLBACK, model_override_confirmed: FALLBACK, title: 'Ops' });
+  });
+});
+
+describe('clearing a chat\'s choice', () => {
+  it('also clears an unconfirmed group choice', async () => {
+    await setOverride(FALLBACK);
+    const callLLM = vi.fn(async () => DONE);
+
+    await turn('/model auto', config('admin_only'), callLLM, { chat: GROUP, user: ADMIN });
+
+    expect(await storedMetadata()).toEqual({});
+  });
+
+  it('removes the confirmation with the choice', async () => {
+    await setConfirmedOverride(FALLBACK);
+    const callLLM = vi.fn(async () => DONE);
+
+    await turn('/model auto', config('admin_only'), callLLM, { chat: GROUP, user: ADMIN });
+
+    expect(await storedMetadata()).toEqual({});
   });
 });
 

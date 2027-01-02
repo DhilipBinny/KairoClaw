@@ -13,14 +13,16 @@ import {
   MODEL_CHANGE_FAILED_TEXT,
   MODEL_CHOICE_MANAGED_TEXT,
   MODEL_CHANGE_NOT_ALLOWED_TEXT,
-  SESSION_MODEL_OVERRIDE_KEY,
 } from './constants.js';
 import {
+  clearModelChoice,
   isProviderConfigured,
   readModelOverride,
   selectableModels,
   selectModel,
+  storeModelChoice,
   type ModelSelection,
+  type PinRule,
   type ProviderAvailability,
 } from './model-selection.js';
 
@@ -36,7 +38,7 @@ export interface ModelCommandContext {
   /** The model choice setting lets this caller choose. Default false. */
   choiceAllowed?: boolean;
   /** The setting still lets this chat's stored choice count. Default true. */
-  pinApplies?: boolean;
+  pinApplies?: PinRule;
 }
 
 export interface ModelCommandResult {
@@ -109,10 +111,11 @@ export async function runModelCommand(arg: string, context: ModelCommandContext)
   if (!context.canChangeModel) return { text: MODEL_CHANGE_NOT_ALLOWED_TEXT, refused: true };
 
   if (requested.toLowerCase() === MODEL_AUTO_ARGUMENT) {
+    // Anything stored, dormant included, is cleared.
     if (!readModelOverride(context.sessionMetadata)) {
       return { text: `This chat is already on ${describeSelection({ source: 'auto' }, config)}.` };
     }
-    if (!(await writeChoice(context, (meta) => { delete meta[SESSION_MODEL_OVERRIDE_KEY]; }))) return { text: MODEL_CHANGE_FAILED_TEXT, refused: true };
+    if (!(await writeChoice(context, clearModelChoice))) return { text: MODEL_CHANGE_FAILED_TEXT, refused: true };
     return { text: `Model set to ${describeSelection({ source: 'auto' }, config)} for this chat.`, modelChanged: true };
   }
 
@@ -121,6 +124,6 @@ export async function runModelCommand(arg: string, context: ModelCommandContext)
   if (selection.source === 'session' && selection.model === requested) {
     return { text: `This chat already uses ${code(requested)}.` };
   }
-  if (!(await writeChoice(context, (meta) => { meta[SESSION_MODEL_OVERRIDE_KEY] = requested; }))) return { text: MODEL_CHANGE_FAILED_TEXT, refused: true };
+  if (!(await writeChoice(context, (meta) => storeModelChoice(meta, requested)))) return { text: MODEL_CHANGE_FAILED_TEXT, refused: true };
   return { text: `Model switched for this chat: ${code(requested)}`, modelChanged: true };
 }

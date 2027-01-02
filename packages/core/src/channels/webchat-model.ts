@@ -21,13 +21,13 @@
 
 import type { GatewayConfig, SessionConfig } from '@agw/types';
 import {
-  SESSION_MODEL_OVERRIDE_KEY,
   forcedModel,
   isModelUsable,
   roleMayChooseModel,
   runModelCommand,
   selectableModels,
   selectModel,
+  storeModelChoice,
   type ProviderAvailability,
 } from '@agw/agent-core';
 import type { SessionRepository, SessionRow } from '../db/repositories/session.js';
@@ -233,5 +233,8 @@ export function checkExpectedModel(
 
 /** New-session metadata with the choice `checkExpectedModel` asked to store. */
 export function withModelChoice(meta: Record<string, unknown>, store: string | undefined): Record<string, unknown> {
-  return store ? { ...meta, [SESSION_MODEL_OVERRIDE_KEY]: store } : meta;
+  if (!store) return meta;
+  const next = { ...meta };
+  storeModelChoice(next, store);
+  return next;
 }

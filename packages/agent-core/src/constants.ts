@@ -20,6 +20,14 @@ export const SESSION_LIST_FALLBACK_TIMEZONE = 'UTC';
 /** Session metadata field holding the model a conversation chose with `/model`. */
 export const SESSION_MODEL_OVERRIDE_KEY = 'model_override';
 
+/**
+ * Session metadata field recording the model a permitted person saved with
+ * `/model` or the web picker. A group's choice counts only when this matches
+ * it: groups could save one before choosing a model had any rules, and such
+ * an unconfirmed choice stays dormant until a linked admin saves it again.
+ */
+export const SESSION_MODEL_CONFIRMED_KEY = 'model_override_confirmed';
+
 /** `/model` argument that clears a conversation's choice and returns it to routing or the primary. */
 export const MODEL_AUTO_ARGUMENT = 'auto';
 

@@ -1,5 +1,5 @@
 import type { GatewayConfig, InboundMessage } from '@agw/types';
-import { forcedModel, hasModelOverridePrefix, MODEL_CHOICE_MANAGED_TEXT, modelChoiceMode, roleMayChooseModel } from '@agw/agent-core';
+import { forcedModel, hasModelOverridePrefix, MODEL_CHOICE_MANAGED_TEXT, modelChoiceMode, roleMayChooseModel, type PinRule } from '@agw/agent-core';
 import type { SessionActor } from '../db/repositories/session.js';
 import { INTERACTIVE_CHANNELS, REQUESTED_MODEL_FIXED_TEXT, SYSTEM_PRINCIPAL_ID } from '../constants.js';
 import { isGroupChatId } from './session-lifecycle.js';
@@ -82,15 +82,16 @@ export function explicitModelChoiceRefusal(
 /**
  * Whether the chat's stored model choice counts for this turn under the model
  * choice setting. A private chat's choice counts while its verified owner may
- * choose; a group's (only a linked admin could set it) while choice is not off.
- * An unlinked or anonymous private sender's chat never uses one.
+ * choose. A group's counts while choice is not off, and only if it was saved
+ * under the current rules (by a linked admin): a group choice saved before that
+ * stays dormant. An unlinked or anonymous private sender's chat never uses one.
  */
 export function sessionPinApplies(
   config: GatewayConfig,
   identity: TurnIdentity,
   inbound: Pick<InboundMessage, 'channel' | 'chatId' | 'chatType'>,
-): boolean {
-  if (inbound.chatType === 'group' || isGroupChatId(String(inbound.chatId))) return modelChoiceMode(config) !== 'off';
+): PinRule {
+  if (inbound.chatType === 'group' || isGroupChatId(String(inbound.chatId))) return modelChoiceMode(config) === 'off' ? false : 'if-confirmed';
   const actor = derivePrivateActor(identity, inbound);
   return !!actor && roleMayChooseModel(config, actor.role);
 }
