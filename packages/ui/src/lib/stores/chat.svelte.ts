@@ -4,31 +4,16 @@
  */
 
 import * as ws from '$lib/ws';
+import type { DisplayAttachment } from '@agw/types';
+import { toHistoryMessages } from '$lib/chat-history';
 
-/** Parse media attachments from message metadata JSON (for history reload). */
-function parseMediaFromMetadata(metadata?: string): { media?: MediaAttachment[] } {
-  if (!metadata) return {};
-  try {
-    const parsed = JSON.parse(metadata);
-    if (Array.isArray(parsed.media) && parsed.media.length > 0) {
-      return { media: parsed.media as MediaAttachment[] };
-    }
-  } catch { /* ignore */ }
-  return {};
-}
+export type MediaAttachment = DisplayAttachment;
 
 export interface ToolCall {
   name: string;
   status: 'running' | 'done';
   args?: string[];
   preview?: string;
-}
-
-export interface MediaAttachment {
-  type: 'image' | 'audio' | 'video' | 'document';
-  fileName: string;
-  mimeType: string;
-  caption?: string;
 }
 
 export interface ChatMessage {
@@ -238,13 +223,7 @@ export function initChatListeners(): void {
   _unsubscribers.push(
     ws.on('chat.history.result', (msg) => {
       const messages = msg.messages as Array<{ role: string; content: string; metadata?: string }>;
-      _messages = messages.map((m, i) => ({
-        id: `msg-${++_msgCounter}`,
-        role: m.role as 'user' | 'assistant',
-        content: m.content || '',
-        timestamp: Date.now() - (messages.length - i) * 1000,
-        ...parseMediaFromMetadata(m.metadata),
-      }));
+      _messages = toHistoryMessages(messages, () => `msg-${++_msgCounter}`);
     })
   );
 }
@@ -306,15 +285,7 @@ export async function loadHistory(sessionId?: string): Promise<void> {
     try {
       const { loadSessionMessages } = await import('$lib/stores/sessions.svelte');
       const messages = await loadSessionMessages(sessionId);
-      _messages = messages.map((m, i) => ({
-        id: `msg-${++_msgCounter}`,
-        dbId: (m as any).id as number | undefined,
-        sessionId,
-        role: m.role as 'user' | 'assistant',
-        content: m.content || '',
-        timestamp: Date.now() - (messages.length - i) * 1000,
-        ...parseMediaFromMetadata((m as any).metadata),
-      }));
+      _messages = toHistoryMessages(messages, () => `msg-${++_msgCounter}`, { sessionId });
     } catch (e) {
       console.error('Failed to load history:', e);
     }

@@ -8,7 +8,7 @@
  */
 
 import type { FastifyPluginAsync, FastifyRequest, FastifyReply } from 'fastify';
-import type { InboundMessage, ChatRequest, ChatResponse } from '@agw/types';
+import type { InboundMessage, ChatRequest, ChatResponse, MediaAttachment } from '@agw/types';
 import type { AgentRunner } from './types.js';
 import { createModuleLogger, withTraceIdAsync, getTraceId } from '../observability/logger.js';
 import { sanitizeInput, detectPromptInjection, prefixInjectionWarning } from '@agw/security';
@@ -73,6 +73,14 @@ const chatBodySchema = {
     model: { type: 'string' as const },
   },
 };
+
+/**
+ * Attachments as returned to API clients. The conversation scope an attachment
+ * was bound to is internal (it authorizes channel delivery) and is left out.
+ */
+export function apiMedia(media: MediaAttachment[]): MediaAttachment[] {
+  return media.map(({ scopeKey: _scope, ...rest }) => rest);
+}
 
 // ─── Plugin ─────────────────────────────────────────────────
 
@@ -177,7 +185,7 @@ export const registerChatRoutes: FastifyPluginAsync<ChatApiOptions> = async (app
           sendSSE('done', {
             text: result.text || '',
             usage: result.usage,
-            ...(result.media && result.media.length > 0 ? { media: result.media } : {}),
+            ...(result.media && result.media.length > 0 ? { media: apiMedia(result.media) } : {}),
             requestId,
           });
         }
@@ -252,7 +260,7 @@ export const registerChatRoutes: FastifyPluginAsync<ChatApiOptions> = async (app
           text: result.text || null,
           sessionId: `api:${userId}`,
           usage: result.usage || { inputTokens: 0, outputTokens: 0 },
-          ...(result.media && result.media.length > 0 ? { media: result.media } : {}),
+          ...(result.media && result.media.length > 0 ? { media: apiMedia(result.media) } : {}),
         };
 
         return reply.send(response);
