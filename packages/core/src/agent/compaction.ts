@@ -158,9 +158,11 @@ export async function compactOnRequest(
   callLLM: CallLLMFn | undefined,
   tenantId: string,
   scopeKey?: string | null,
+  signal?: AbortSignal,
 ): Promise<CompactionResult> {
+  const call: CallLLMFn | undefined = callLLM && signal ? (a) => callLLM({ ...a, signal }) : callLLM;
   const { stage } = await _assessCompaction(sessionId, modelId, repoToMessageStore(db), config);
-  if (stage === 'hard') return compactSession(sessionId, tenantId, modelId, db, config, callLLM, scopeKey);
+  if (stage === 'hard') return compactSession(sessionId, tenantId, modelId, db, config, call, scopeKey, { signal });
   // History can grow into the hard stage before the guarded re-check; it must still skip the memo.
-  return checkAndCompact(sessionId, modelId, db, config, callLLM, tenantId, scopeKey, { manual: true });
+  return checkAndCompact(sessionId, modelId, db, config, call, tenantId, scopeKey, { manual: true, signal });
 }

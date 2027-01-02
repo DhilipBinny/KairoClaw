@@ -14,6 +14,8 @@ import type { InboundMessage, GatewayConfig } from '@agw/types';
 import type { DatabaseAdapter } from '../db/index.js';
 import type { AgentRunner } from './types.js';
 import { AgentQueue } from '../queue/index.js';
+import { ActiveTurns, TurnCancellation } from './active-turns.js';
+import { isStopCommand, NOTHING_TO_STOP_TEXT, STOP_REQUESTED_TEXT } from '@agw/agent-core';
 import { SessionRepository } from '../db/repositories/session.js';
 import { MessageRepository } from '../db/repositories/message.js';
 import { sessionTitle } from '../agent/session-title.js';
@@ -179,6 +181,8 @@ export interface WebchatPluginOptions {
   isProviderAvailable?: (prefix: string) => boolean;
   /** Resolves once the provider list is loaded, so the picker sees every configured key. */
   providersReady?: () => Promise<void>;
+  /** Running replies shared with other channels, so a typed /stop reaches them. */
+  activeTurns?: ActiveTurns;
 }
 
 /**
@@ -186,6 +190,7 @@ export interface WebchatPluginOptions {
  */
 export const webchatPlugin: FastifyPluginAsync<WebchatPluginOptions> = async (app, opts) => {
   const { db, config, runner, secretsStore } = opts;
+  const activeTurns = opts.activeTurns ?? new ActiveTurns();
   const tenantId = opts.tenantId || (config as unknown as Record<string, unknown>).tenantId as string || 'default';
   const queue = new AgentQueue();
   const sessionRepo = new SessionRepository(db);
@@ -237,7 +242,7 @@ export const webchatPlugin: FastifyPluginAsync<WebchatPluginOptions> = async (ap
     let selectsConversations = false;
     // In-flight agent runs for THIS connection, keyed by runId, so a chat.stop
     // (or disconnect) can cancel them (#181).
-    const activeRuns = new Map<string, AbortController>();
+    const activeRuns = new Map<string, TurnCancellation>();
 
     // Per-connection chat rate limit (30 messages/minute)
     const CHAT_RATE_LIMIT = 30;
@@ -291,7 +296,7 @@ export const webchatPlugin: FastifyPluginAsync<WebchatPluginOptions> = async (ap
       closed = true;
       boundSelectionId = null;
       clients.delete(socket);
-      for (const ac of activeRuns.values()) ac.abort();
+      for (const run of activeRuns.values()) run.stop();
       activeRuns.clear();
     }
 
@@ -359,7 +364,7 @@ export const webchatPlugin: FastifyPluginAsync<WebchatPluginOptions> = async (ap
      * its account valid. Throws to skip the turn; a failed lookup closes the
      * socket without passing database details to the client.
      */
-    async function admitQueuedTurn(signal: AbortSignal): Promise<void> {
+    async function admitQueuedTurn(): Promise<void> {
       let valid: boolean;
       try {
         valid = await accountStillValid();
@@ -368,7 +373,7 @@ export const webchatPlugin: FastifyPluginAsync<WebchatPluginOptions> = async (ap
         throw new Error(WEBCHAT_TEMPORARY_FAILURE_MESSAGE);
       }
       // Re-read after the await: teardown may have happened meanwhile.
-      if (!valid || closed || signal.aborted || socket.readyState !== 1) {
+      if (!valid || closed || socket.readyState !== 1) {
         throw new Error(WEBCHAT_CONNECTION_CLOSED_MESSAGE);
       }
     }
@@ -617,6 +622,19 @@ export const webchatPlugin: FastifyPluginAsync<WebchatPluginOptions> = async (ap
               return;
             }
 
+            // A typed /stop (text alone: no files or inline images) cancels this
+            // sender's running reply in the conversation now, instead of queueing behind it. Answered with a
+            // control frame: it starts no run and finishes no reply bubble.
+            const hasImages = Array.isArray(msg.images) && msg.images.length > 0;
+            if (!hasFiles && !hasImages && isStopCommand(cleanText)) {
+              const outcome = activeTurns.stop('web', webChatId(senderId, sessionKey), senderId);
+              safeSend({
+                type: 'chat.control', sessionKey, clientMsgId, requestId,
+                text: outcome === 'stopping' ? STOP_REQUESTED_TEXT : NOTHING_TO_STOP_TEXT,
+              });
+              return;
+            }
+
             // Load the sender's media and screen the user's text together with
             // attachment previews: both are model input. A files-only message
             // asks the model to look at them (no caption is shown).
@@ -673,8 +691,8 @@ export const webchatPlugin: FastifyPluginAsync<WebchatPluginOptions> = async (ap
             // close handler has already cancelled runs, so start none.
             if (closed) return;
             const runId = crypto.randomUUID().slice(0, 8);
-            const abort = new AbortController();
-            activeRuns.set(runId, abort);
+            const cancel = new TurnCancellation();
+            activeRuns.set(runId, cancel);
             safeSend({ type: 'chat.ack', runId, sessionKey, clientMsgId, requestId });
 
             // Broadcast typing only to THIS client's connections on the
@@ -686,51 +704,60 @@ export const webchatPlugin: FastifyPluginAsync<WebchatPluginOptions> = async (ap
               // Serialize per SCOPED session (#178): two different users sharing
               // a sessionKey name (e.g. 'main') must not queue behind each other.
               const result = await queue.enqueue(scopedKey, async () => {
+                // Stopped while it waited: it never runs.
+                if (cancel.signal.aborted) return { text: null, aborted: true };
                 // Re-check at dequeue: the account may have changed while queued.
-                await admitQueuedTurn(abort.signal);
-                return runner(inbound, {
-                  signal: abort.signal,
-                  onDelta: (delta: string) => {
-                    safeSend({
-                      type: 'chat.delta',
-                      runId,
-                      sessionKey,
-                      text: delta,
-                      requestId,
-                    });
-                  },
-                  onThinkingDelta: (config.agent?.thinking?.enabled && showThinking) ? (delta: string) => {
-                    safeSend({
-                      type: 'chat.thinking',
-                      runId,
-                      sessionKey,
-                      text: delta,
-                      requestId,
-                    });
-                  } : undefined,
-                  onToolStart: (name: string, args: Record<string, unknown>) => {
-                    safeSend({
-                      type: 'chat.tool',
-                      runId,
-                      sessionKey,
-                      status: 'start',
-                      name,
-                      args: Object.keys(args || {}),
-                      requestId,
-                    });
-                  },
-                  onToolEnd: (name: string, resultPreview: string) => {
-                    safeSend({
-                      type: 'chat.tool',
-                      runId,
-                      sessionKey,
-                      status: 'end',
-                      name,
-                      preview: (resultPreview || '').slice(0, 200),
-                      requestId,
-                    });
-                  },
-                });
+                await admitQueuedTurn();
+                if (cancel.signal.aborted) return { text: null, aborted: true };
+                const active = activeTurns.start({ channel: 'web', chatId: String(inbound.chatId), actorId: senderId }, cancel);
+                try {
+                  return await runner(inbound, {
+                    signal: cancel.signal,
+                    closeCancellation: () => cancel.close(),
+                    onDelta: (delta: string) => {
+                      safeSend({
+                        type: 'chat.delta',
+                        runId,
+                        sessionKey,
+                        text: delta,
+                        requestId,
+                      });
+                    },
+                    onThinkingDelta: (config.agent?.thinking?.enabled && showThinking) ? (delta: string) => {
+                      safeSend({
+                        type: 'chat.thinking',
+                        runId,
+                        sessionKey,
+                        text: delta,
+                        requestId,
+                      });
+                    } : undefined,
+                    onToolStart: (name: string, args: Record<string, unknown>) => {
+                      safeSend({
+                        type: 'chat.tool',
+                        runId,
+                        sessionKey,
+                        status: 'start',
+                        name,
+                        args: Object.keys(args || {}),
+                        requestId,
+                      });
+                    },
+                    onToolEnd: (name: string, resultPreview: string) => {
+                      safeSend({
+                        type: 'chat.tool',
+                        runId,
+                        sessionKey,
+                        status: 'end',
+                        name,
+                        preview: (resultPreview || '').slice(0, 200),
+                        requestId,
+                      });
+                    },
+                  });
+                } finally {
+                  active.release();
+                }
               });
 
               // Refused before any model call (the chat's model changed after acknowledgement).
@@ -785,12 +812,12 @@ export const webchatPlugin: FastifyPluginAsync<WebchatPluginOptions> = async (ap
           case 'chat.stop': {
             const stopId = typeof msg.runId === 'string' ? msg.runId : undefined;
             let stopped = 0;
+            // Counts only replies newly stopped (not already stopping or finishing).
             if (stopId) {
-              const ac = activeRuns.get(stopId);
-              if (ac) { ac.abort(); stopped = 1; }
+              if (activeRuns.get(stopId)?.stop()) stopped = 1;
             } else {
               // No runId → stop everything in flight on this connection.
-              for (const ac of activeRuns.values()) { ac.abort(); stopped++; }
+              for (const run of activeRuns.values()) { if (run.stop()) stopped++; }
             }
             safeSend({ type: 'chat.stopped', runId: stopId, stopped, requestId });
             break;
@@ -901,7 +928,7 @@ export const webchatPlugin: FastifyPluginAsync<WebchatPluginOptions> = async (ap
       clearInterval(keepalive);
       clients.delete(socket);
       // Cancel any in-flight runs so a disconnect doesn't keep burning tokens (#181).
-      for (const ac of activeRuns.values()) ac.abort();
+      for (const run of activeRuns.values()) run.stop();
       activeRuns.clear();
       log.debug({ clientId }, 'WebChat client disconnected');
     });

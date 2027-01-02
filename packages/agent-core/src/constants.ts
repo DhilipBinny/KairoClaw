@@ -29,3 +29,10 @@ export const MODEL_CHANGE_NOT_ALLOWED_TEXT =
 
 /** Reply when a `/model` change could not be stored because the chat changed meanwhile. */
 export const MODEL_CHANGE_FAILED_TEXT = 'This chat changed while the model was being switched. Nothing was changed; try again.';
+
+/** Reply to a typed `/stop` that signalled the conversation's running reply. */
+export const STOP_REQUESTED_TEXT = 'Stopping…';
+/** Reply to a typed `/stop` when no reply is running in the conversation (or it was already stopping). */
+export const NOTHING_TO_STOP_TEXT = 'No active generation.';
+/** Reply to a `/compact` stopped before it changed anything. */
+export const COMPACTION_STOPPED_TEXT = 'Compaction stopped; the conversation was not changed.';

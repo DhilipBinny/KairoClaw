@@ -17,6 +17,7 @@ KairoClaw supports four messaging channels: **Web Chat**, **Telegram**, **WhatsA
 - Image support (paste/upload)
 - File upload (PDF, documents, audio, video — via attach button)
 - Multi-session support
+- Stopping: the Stop button cancels the reply it belongs to, including one still waiting its turn (it then never runs). Typing `/stop` (text alone, no attachments) stops the reply running in that chat from any other tab or device signed in to the same account, without waiting behind it; the answer (`Stopping…` or `No active generation.`) is shown but not stored. The tab running the reply keeps its composer locked until it ends, so use the Stop button there. A stop that arrives once the reply is being saved finds nothing to stop, and the reply completes normally. Files a stopped reply produced are not delivered.
 - Model picker in the chat header: Auto (routing or the primary model) or one of the configured chat models, per chat. It stores the same choice as `/model`, so either can change it and both show the result. A new chat keeps the pick until its first message, which stores it. Every message carries the model the picker showed; if the chat's model changed meanwhile (another tab, an expired session), the message is refused before anything is sent to a model, so a reply never runs on a model you did not see. The picker is disabled while a reply runs, and sending waits while a change is saved. Models whose provider has no credentials are shown as unavailable; models two providers serve under the same name show their provider. The picker is locked when the administrator fixed the model, for the shared gateway token, and on chats the account does not own; read-only views show no picker.
 
 ### Constraints
@@ -213,11 +214,15 @@ Requests on the same conversation run one at a time, in the order they arrived. 
 
 Slash commands such as `/status` or `/compact` ignore `model`. `/compact` summarizes with the conversation's own model.
 
+### Stopping a reply
+
+Send `/stop` as the message, to either endpoint, with the same `sessionId` as the running request. It does not queue: it stops that conversation's running reply at once and answers `Stopping…`, or `No active generation.` when nothing is running there (or the reply is already stopping). It stops only replies started by the same account, and the API key is checked again before it acts (401 if it is no longer valid). Closing the connection also stops the request: a running reply is cancelled, and a request still waiting in the queue never runs. A stopped reply's response (if the client is still connected) carries `aborted: true` and the text written before it stopped, without files. A stop during a history summary leaves the history as it was. Work a tool already finished is not undone.
+
 Named conversations keep separate histories, but they share the account's memory, files and spending limits. Conversations run in parallel, and a spending limit is checked against spend already recorded, so parallel turns close to a limit can go slightly over it.
 
 ### Response
 
-The sync response and the stream's final `done` event include `sessionId` (send it back to continue). When a model produced the reply they also include `model`: the model that answered, after any failover. Replies that need no model, such as `/status`, leave `model` out. Server errors return a generic message.
+The sync response and the stream's final `done` event include `sessionId` (send it back to continue), and `aborted: true` when the reply was stopped. When a model produced the reply they also include `model`: the model that answered, after any failover. Replies that need no model, such as `/status`, leave `model` out. Server errors return a generic message.
 
 ### Features
 - Streaming responses (SSE) and synchronous responses (blocking JSON)

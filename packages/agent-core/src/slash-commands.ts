@@ -18,7 +18,7 @@ import {
 } from './compaction.js';
 import { baseModel, selectModel, type ProviderAvailability } from './model-selection.js';
 import { describeSelection, runModelCommand } from './model-command.js';
-import { SESSION_CHANNEL_LABELS, SESSION_LIST_FALLBACK_TIMEZONE, SESSIONS_PRIVATE_ACCOUNT_REQUIRED_TEXT } from './constants.js';
+import { COMPACTION_STOPPED_TEXT, NOTHING_TO_STOP_TEXT, SESSION_CHANNEL_LABELS, SESSION_LIST_FALLBACK_TIMEZONE, SESSIONS_PRIVATE_ACCOUNT_REQUIRED_TEXT } from './constants.js';
 
 // ── Session store interface (subset of SessionRepository) ────
 export interface SessionLister {
@@ -44,6 +44,8 @@ export interface SessionListEntry {
 }
 
 export interface SlashCommandContext {
+  /** The turn's cancellation; a stopped `/compact` says it changed nothing. */
+  signal?: AbortSignal;
   messageStore: MessageStore;
   sessionStore: SessionLister;
   config: GatewayConfig;
@@ -97,6 +99,20 @@ const SLASH_COMMANDS: Record<string, string> = {
   '/sessions': 'sessions',
 };
 
+const STOP_COMMAND_PATTERN = /^\/stop(?:@([A-Za-z0-9_]{1,64}))?$/i;
+
+/**
+ * Whether a message is a standalone typed `/stop`. `/stop@name` counts only
+ * when `botName` is given and matches (case-insensitive), as Telegram
+ * addresses commands to one bot in a group.
+ */
+export function isStopCommand(text: string, botName?: string): boolean {
+  const match = STOP_COMMAND_PATTERN.exec(text.trim());
+  if (!match) return false;
+  const addressed = match[1];
+  return !addressed || (!!botName && addressed.toLowerCase() === botName.toLowerCase());
+}
+
 /**
  * Parse and execute a slash command.
  *
@@ -126,7 +142,9 @@ export async function handleSlashCommand(
   }
 
   if (action === 'stop') {
-    return { text: 'Stopped.' };
+    // Channels stop a running reply before queueing; a /stop that reaches the
+    // turn queue ran after the previous reply had finished.
+    return { text: NOTHING_TO_STOP_TEXT };
   }
 
   if (action === 'compact') {
@@ -144,6 +162,7 @@ export async function handleSlashCommand(
         text: `No compaction needed (${(result.tokens ?? 0).toLocaleString()} tokens, threshold: ${(result.threshold ?? 0).toLocaleString()})`,
       };
     } catch (e: unknown) {
+      if (context.signal?.aborted) return { text: COMPACTION_STOPPED_TEXT };
       const msg = e instanceof Error ? e.message : String(e);
       return { text: `Compaction error: ${msg}` };
     }

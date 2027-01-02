@@ -101,6 +101,7 @@ import { registerWhatsAppRoutes } from './routes/whatsapp.js';
 import { registerChannelRoutes } from './routes/channels.js';
 import { registerUserRoutes } from './routes/users.js';
 import { webchatPlugin } from './channels/webchat.js';
+import { ActiveTurns } from './channels/active-turns.js';
 import { checkExpectedModel, withModelChoice } from './channels/webchat-model.js';
 import { AuditService } from './security/audit.js';
 import { API_ACCOUNT_UNAVAILABLE_TEXT, WEBCHAT_MODEL_CHANGED_MESSAGE, CRON_CHAT_PREFIX, DAILY_INTERVAL_MS, IMAGE_GEN_TOOL_NAME, SQLITE_BACKUP_RETENTION, SQLITE_BACKUP_STARTUP_DELAY_MS } from './constants.js';
@@ -466,6 +467,8 @@ async function main(): Promise<void> {
     // providers synchronously; wait for a complete list (first use, or a
     // reinit after a settings change).
     await providerRegistry.ready();
+    // Stopped while it waited: nothing is created, stored or spent.
+    if (callbacks?.signal?.aborted) return { text: null, aborted: true };
 
     // Resolve or create a session for this chat
     const chatIdStr = String(inbound.chatId);
@@ -531,6 +534,11 @@ async function main(): Promise<void> {
       _agentLog.info({ channel: inbound.channel, category: 'routing' }, 'Refusing a turn whose shown model no longer matches the chat');
       return { text: WEBCHAT_MODEL_CHANGED_MESSAGE, error: true, modelMismatch: true };
     }
+
+    // Stopped while the session was looked up: create nothing. Past this point
+    // a replaced session's memory extraction still runs, as no later message
+    // would trigger it again.
+    if (callbacks?.signal?.aborted) return { text: null, aborted: true };
 
     if (!sessionRow) {
       const sessionId = crypto.randomUUID();
@@ -707,6 +715,7 @@ async function main(): Promise<void> {
       // Cancellation: a channel (e.g. webchat chat.stop) passes an AbortSignal
       // via callbacks; thread it so kill/stop actually halts the loop (#181).
       signal: callbacks?.signal,
+      closeCancellation: callbacks?.closeCancellation,
       callLLM: turnCallLLM,
       isProviderAvailable: (prefix) => providerRegistry.hasProviderSync(prefix),
       tools: initialTools,
@@ -937,9 +946,12 @@ async function main(): Promise<void> {
   await server.register(registerBackgroundTaskRoutes);
   await server.register(registerAuditRoutes);
   await server.register(registerMCPRoutes, { auditService, mcpBridge });
+  // Replies running now, per conversation, so a typed /stop reaches them without queueing.
+  const activeTurns = new ActiveTurns();
   await server.register(chatRoutes, {
     runner: createRunner,
     tenantId,
+    activeTurns,
     isCredentialCurrent: (user) => isCredentialCurrent(db, user),
     isModelAvailable: async (model) => {
       await providerRegistry.ready();
@@ -1048,7 +1060,7 @@ async function main(): Promise<void> {
 
   // 14a. Register WebSocket (webchat) plugin
   await server.register(webchatPlugin, {
-    db, config, runner: createRunner, secretsStore, tenantId,
+    db, config, runner: createRunner, secretsStore, tenantId, activeTurns,
     isProviderAvailable: (prefix) => providerRegistry.hasProviderSync(prefix),
     providersReady: () => providerRegistry.ready(),
   });
