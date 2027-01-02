@@ -42,8 +42,10 @@ import {
 } from '@agw/agent-core';
 import { checkAndCompact, compactSession, type CompactionResult } from './compaction.js';
 import { handleSlashCommand } from './slash-commands.js';
+import { derivePrivateActor } from './private-actor.js';
 import { IMAGE_GEN_TOOL_NAME, MAX_TOOL_RESULT_CHARS, MAX_TOTAL_TOOL_RESULTS, TOOL_LOOP_THRESHOLD, SESSION_RESET_INCOMPLETE_TEXT } from '../constants.js';
 import { SubAgentRegistry } from './subagent-registry.js';
+import { authorizeAttachment } from '../media/reply-attachment.js';
 import { addHistoryMediaNotes, generatedMediaRef, mediaNote, saveUploadedImages, type MediaRef, type MediaScope } from './media-refs.js';
 import { renderReplyContext, restoreReplyBlock, withoutQuotedImageNote, withQuotedImages } from './reply-context.js';
 import { imagesToReplay, REPLAY_NOTE, withoutReplayNote } from './image-replay.js';
@@ -293,6 +295,20 @@ async function runSessionStartHooksStage(
 }
 
 
+/**
+ * A copy of an attachment bound to this conversation's scope. Only the known
+ * fields are kept and any scope a tool supplied is replaced, so channels can
+ * check the file against the scope the turn actually ran in.
+ */
+function inConversationScope(a: MediaAttachment, context: AgentContext): MediaAttachment {
+  return {
+    type: a.type, filePath: a.filePath, fileName: a.fileName, mimeType: a.mimeType,
+    ...(typeof a.caption === 'string' ? { caption: a.caption } : {}),
+    ...(typeof a.url === 'string' ? { url: a.url } : {}),
+    scopeKey: context.scopeKey ?? null,
+  };
+}
+
 /** Where this conversation's images are saved: the group's scope in a group chat, else the user's. */
 function mediaScopeOf(context: AgentContext): MediaScope {
   return { workspace: context.config.agent.workspace, scopeKey: context.scopeKey };
@@ -302,43 +318,37 @@ function mediaScopeOf(context: AgentContext): MediaScope {
 
 /**
  * Move a tool result's `_media` attachments into the run (for delivery with
- * the reply) after checking each file exists inside the state directory.
+ * the reply), bound to this conversation's scope. Each file must pass the same
+ * check channels apply before sending (media/reply-attachment.ts), so a file
+ * the reply could never deliver is dropped here rather than announced.
  * Removes `_media` from the result so paths are not shown to the model.
  */
-function collectToolMedia(result: unknown, toolName: string, s: RunState, context: AgentContext, callbacks: AgentRoundCallbacks): void {
-  if (result && typeof result === 'object' && !Array.isArray(result)) {
-    const resultObj = result as Record<string, unknown>;
-    const mediaArr = resultObj._media;
-    if (Array.isArray(mediaArr)) {
-      for (const item of mediaArr) {
-        if (!item || typeof item !== 'object') continue;
-        const m = item as Record<string, unknown>;
-        if (typeof m.filePath !== 'string' || typeof m.fileName !== 'string' ||
-            typeof m.mimeType !== 'string' || typeof m.type !== 'string') continue;
-        if (!fs.existsSync(m.filePath)) {
-          s.reqLog.warn({ filePath: m.filePath, tool: toolName }, 'Media attachment file not found — skipping');
-          continue;
-        }
-        const stateDir = context.config._stateDir || process.env.AGW_STATE_DIR || '';
-        const resolvedMedia = path.resolve(m.filePath);
-        if (stateDir && !resolvedMedia.startsWith(path.resolve(stateDir))) {
-          s.reqLog.warn({ filePath: m.filePath, stateDir, tool: toolName }, 'Media attachment outside stateDir — skipping');
-          continue;
-        }
-        const attachment = item as MediaAttachment;
-        s.collectedMedia.push(attachment);
-        if (toolName === IMAGE_GEN_TOOL_NAME) {
-          const ref = generatedMediaRef(attachment, mediaScopeOf(context));
-          if (ref) s.generatedMediaRefs.push(ref);
-        }
-        if (callbacks.onMedia) {
-          try { callbacks.onMedia(attachment); } catch { /* ignore */ }
-        }
-      }
-      delete resultObj._media;
+async function collectToolMedia(result: unknown, toolName: string, s: RunState, context: AgentContext, callbacks: AgentRoundCallbacks): Promise<void> {
+  if (!result || typeof result !== 'object' || Array.isArray(result)) return;
+  const resultObj = result as Record<string, unknown>;
+  const mediaArr = resultObj._media;
+  if (!Array.isArray(mediaArr)) return;
+  delete resultObj._media;
+  const roots = { workspace: context.config.agent.workspace, stateDir: context.config._stateDir || process.env.AGW_STATE_DIR || '' };
+  for (const item of mediaArr) {
+    if (!item || typeof item !== 'object') continue;
+    const m = item as Record<string, unknown>;
+    if (typeof m.filePath !== 'string' || typeof m.fileName !== 'string' ||
+        typeof m.mimeType !== 'string' || typeof m.type !== 'string') continue;
+    const attachment = inConversationScope(item as MediaAttachment, context);
+    if (!await authorizeAttachment(attachment, roots)) {
+      s.reqLog.warn({ filePath: m.filePath, tool: toolName }, 'Media attachment is not deliverable from this conversation — skipping');
+      continue;
+    }
+    s.collectedMedia.push(attachment);
+    if (toolName === IMAGE_GEN_TOOL_NAME) {
+      const ref = generatedMediaRef(attachment, mediaScopeOf(context));
+      if (ref) s.generatedMediaRefs.push(ref);
+    }
+    if (callbacks.onMedia) {
+      try { callbacks.onMedia(attachment); } catch { /* ignore */ }
     }
   }
-
 }
 
 /** Why an outbound tool call must not run, or null. Shared by the agent loop and the SDK bridge. */
@@ -362,7 +372,7 @@ function createSdkToolExecutor(s: RunState, context: AgentContext, callbacks: Ag
     }
     try {
       const result = await execute(name, args, { session: context.session, user: context.user, scopeKey: context.scopeKey } as any);
-      collectToolMedia(result, name, s, context, callbacks);
+      await collectToolMedia(result, name, s, context, callbacks);
       return typeof result === 'string' ? result : JSON.stringify(result);
     } catch (e) {
       return JSON.stringify({ error: `Tool execution failed: ${e instanceof Error ? e.message : String(e)}` });
@@ -434,7 +444,7 @@ async function executeSingleTool(
     }
   }
 
-  collectToolMedia(result, p.toolName, s, context, callbacks);
+  await collectToolMedia(result, p.toolName, s, context, callbacks);
 
   const resultStr = renderToolResultForLLM(result);
   const safePreview = filterOutput(resultStr.slice(0, 500));
@@ -572,9 +582,10 @@ async function executeToolCalls(
  * Pass images and files a sub-agent produced on to this run, so they are
  * delivered with the reply. The child's loop already checked each one.
  */
-function forwardSubAgentMedia(s: RunState, childIds: string[], callbacks: AgentRoundCallbacks): void {
+function forwardSubAgentMedia(s: RunState, context: AgentContext, childIds: string[], callbacks: AgentRoundCallbacks): void {
   for (const childId of childIds) {
-    for (const attachment of s.subagentRegistry.get(childId)?.result?.media ?? []) {
+    for (const child of s.subagentRegistry.get(childId)?.result?.media ?? []) {
+      const attachment = inConversationScope(child, context);
       s.collectedMedia.push(attachment);
       if (callbacks.onMedia) {
         try { callbacks.onMedia(attachment); } catch { /* ignore */ }
@@ -583,13 +594,13 @@ function forwardSubAgentMedia(s: RunState, childIds: string[], callbacks: AgentR
   }
 }
 
-async function drainSubAgents(s: RunState, callbacks: AgentRoundCallbacks): Promise<void> {
+async function drainSubAgents(s: RunState, context: AgentContext, callbacks: AgentRoundCallbacks): Promise<void> {
   // A child can finish while other tools in the batch are still running; it still needs delivering.
   if (!s.subagentRegistry.hasUndelivered()) return;
   s.reqLog.info({ pending: s.subagentRegistry.size }, 'Waiting for sub-agents to complete');
   await s.subagentRegistry.waitForAll();
   const summaries = s.subagentRegistry.buildResultSummaries();
-  forwardSubAgentMedia(s, summaries.map(summary => summary.childId), callbacks);
+  forwardSubAgentMedia(s, context, summaries.map(summary => summary.childId), callbacks);
   for (const summary of summaries) {
     const spawnMsg = s.messages.find(
       m => m.role === 'tool' && typeof m.content === 'string' &&
@@ -931,6 +942,7 @@ export async function runAgent(
     const [cmd, ...rest] = trimmed.split(/\s+/);
     const slashResult = await handleSlashCommand(cmd!, rest.join(' '), {
       db, config, session, tenantId, userId, callLLM: context.callLLM, scopeKey: context.scopeKey,
+      actor: derivePrivateActor(context, inbound),
     });
     if (slashResult) {
       // A cleared conversation must not carry the old task's tier into its first "yes".
@@ -1221,7 +1233,7 @@ export async function runAgent(
     // would be an orphaned tool_use with no results on the next reload.
     if (context.signal?.aborted) { s.aborted = true; if (onRoundEnd) onRoundEnd(s.round, maxToolRounds); break; }
     await executeToolCalls(response.toolCalls, s, context, callbacks);
-    await drainSubAgents(s, callbacks);
+    await drainSubAgents(s, context, callbacks);
 
     // Persist the completed round (assistant tool_use + tool results) so it
     // survives reload/compaction (#184). Skip if cancelled mid-execution: the

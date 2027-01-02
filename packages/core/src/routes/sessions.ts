@@ -29,9 +29,8 @@ export const registerSessionRoutes: FastifyPluginAsync<SessionRoutesOptions> = a
     const repo = new SessionRepository(db);
     const requested = Number.parseInt(String((request.query as Record<string, unknown> | undefined)?.limit ?? ''), 10);
     const limit = requested >= 1 ? Math.min(requested, SESSION_LIST_MAX) : SESSION_LIST_DEFAULT;
-    // Internal/cron sessions (sub-agents, scheduled tasks) are hidden; non-admins see only their own.
-    const ownerOnly = request.user?.id && request.user.role !== 'admin' ? request.user.id : undefined;
-    const sessions = await repo.listByTenant(tenantId, limit, { excludeChannels: ['internal', 'cron'], userId: ownerOnly });
+    // Internal/cron sessions are hidden; non-admins see only their own; no user sees nothing.
+    const sessions = await repo.listVisible(tenantId, request.user, limit);
 
     // Batch-fetch first user message for all sessions (avoids N+1 query)
     const sessionIds = sessions.filter(s => s.turns > 0).map(s => s.id);

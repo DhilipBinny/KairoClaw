@@ -3,6 +3,8 @@
  * Automatically attaches the API key from localStorage.
  */
 
+import type { UsageSummary } from './components/usage/usage';
+
 const API_BASE = '/api/v1';
 
 function getApiKey(): string | null {
@@ -800,7 +802,7 @@ export async function getMyDashboard(): Promise<{
   return request('/my/dashboard');
 }
 
-export async function getMyUsage(days = 30): Promise<Record<string, unknown>> {
+export async function getMyUsage(days = 30): Promise<UsageSummary> {
   return request(`/my/usage?days=${days}`);
 }
 

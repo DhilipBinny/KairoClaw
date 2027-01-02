@@ -25,6 +25,7 @@ kairo
 # ── Local reference (untracked, kept on disk) ──
 _local/
 docs/_local_reference/
+docs.local/
 
 # ── Runtime data (app-managed) ──
 agw-data/

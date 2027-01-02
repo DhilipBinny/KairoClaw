@@ -17,6 +17,7 @@ import { hashApiKey } from '../../auth/keys.js';
 import { registerMediaRoutes } from '../../routes/media.js';
 import { MediaStore } from '../store.js';
 import { createMediaUrlSigner } from '../signing.js';
+import { saveInboundMedia } from '../scoped-dir.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -113,5 +114,28 @@ describe('media route auth (#104)', () => {
     const { expires, sig } = signer.sign(missing);
     const res = await get(`/api/v1/media/${missing}?expires=${expires}&sig=${sig}`);
     expect(res.statusCode).toBe(404);
+  });
+});
+
+describe('inbound channel files', () => {
+  it.each([
+    ['an unlinked sender', 'telegram:999'],
+    ['a group', 'group_telegram_-1001'],
+    ['another account', 'acct-other'],
+  ])('are not served to an ordinary account from the scope of %s', async (_label, scope) => {
+    const saved = await saveInboundMedia(stateDir, scope, new Uint8Array([1, 2]), '.txt');
+
+    const res = await get(`/api/v1/media/${path.basename(saved!)}`, { authorization: `Bearer ${userKey}` });
+
+    expect(res.statusCode).toBe(404);
+  });
+
+  it('still serves a file deliberately placed in shared media', async () => {
+    fs.mkdirSync(path.join(stateDir, 'shared', 'media'), { recursive: true });
+    fs.writeFileSync(path.join(stateDir, 'shared', 'media', 'notice.txt'), 'hi');
+
+    const res = await get('/api/v1/media/notice.txt', { authorization: `Bearer ${userKey}` });
+
+    expect(res.statusCode).toBe(200);
   });
 });

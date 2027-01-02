@@ -8,6 +8,7 @@
  * element. The LLM uses ref numbers to click/type/select — no ambiguity.
  */
 
+import crypto from 'node:crypto';
 import path from 'node:path';
 import fs from 'node:fs';
 import type { Page, Locator } from 'playwright-core';
@@ -15,6 +16,7 @@ import type { ToolRegistration } from '@agw/tool-platform';
 import type { BrowserSessionManager } from '../../browser/session-manager.js';
 import { validateFetchUrl, validateResolvedIP, getWorkspace } from '@agw/tools-common';
 import { hasRemoteBrowser, sendBrowserCommand } from '../../browser/bridge.js';
+import { resolveMediaDir, scopeMediaRelDir } from '../../agent/media-refs.js';
 
 const MAX_SNAPSHOT_CHARS = 60_000;
 const MAX_SCREENSHOT_SIZE = 5 * 1024 * 1024; // 5MB
@@ -244,6 +246,25 @@ async function resolveWithRetry(
 
 // ── Tool definition ─────────────────────────────────────────
 
+/**
+ * Save a screenshot in the conversation's own media folder (the group's folder
+ * in a group chat), the only place reply attachments are delivered from.
+ * Throws when the turn has no conversation scope; never falls back to shared/.
+ */
+export async function saveScreenshot(
+  workspace: string,
+  scopeKey: unknown,
+  ext: 'png' | 'jpg',
+  data: Buffer,
+): Promise<{ filePath: string; fileName: string }> {
+  if (typeof scopeKey !== 'string' || !scopeKey) throw new Error('this conversation has no folder to save it in');
+  const dir = await resolveMediaDir(workspace, scopeMediaRelDir(scopeKey));
+  const fileName = `screenshot-${Date.now()}-${crypto.randomBytes(4).toString('hex')}.${ext}`;
+  const filePath = path.join(dir, fileName);
+  await fs.promises.writeFile(filePath, new Uint8Array(data), { mode: 0o600, flag: 'wx' });
+  return { filePath, fileName };
+}
+
 export const browseTools: ToolRegistration[] = [
   {
     definition: {
@@ -337,12 +358,8 @@ ACTIONS:
             if (match) {
               const ext = match[1] === 'png' ? 'png' : 'jpg';
               const buffer = Buffer.from(match[2], 'base64');
-              const mediaDir = path.join(workspace, 'scopes', userId, 'media');
-              const filename = `screenshot-${Date.now()}.${ext}`;
-              const filePath = path.join(mediaDir, filename);
               try {
-                fs.mkdirSync(mediaDir, { recursive: true });
-                fs.writeFileSync(filePath, new Uint8Array(buffer), { mode: 0o600 });
+                const { filePath, fileName: filename } = await saveScreenshot(workspace, ctx.scopeKey, ext, buffer);
                 return {
                   success: true,
                   url: result.url || '',
@@ -514,15 +531,10 @@ ACTIONS:
             if (buffer.length > MAX_SCREENSHOT_SIZE) {
               return { error: 'Screenshot too large (max 5MB). Try fullPage: false.' };
             }
-            const user = (ctx.user as { id?: string } | undefined);
-            const mediaDir = user?.id
-              ? path.join(workspace, 'scopes', user.id, 'media')
-              : path.join(workspace, 'shared', 'media');
-            const filename = `screenshot-${Date.now()}.jpg`;
-            const filePath = path.join(mediaDir, filename);
+            let filePath: string;
+            let filename: string;
             try {
-              fs.mkdirSync(mediaDir, { recursive: true });
-              fs.writeFileSync(filePath, new Uint8Array(buffer), { mode: 0o600 });
+              ({ filePath, fileName: filename } = await saveScreenshot(workspace, ctx.scopeKey, 'jpg', buffer));
             } catch (e: unknown) {
               return { error: `Failed to save screenshot: ${e instanceof Error ? e.message : 'disk error'}` };
             }

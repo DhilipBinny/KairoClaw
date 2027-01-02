@@ -101,6 +101,119 @@ describe('ImageSpendGuard', () => {
   });
 });
 
+type Reservation = Parameters<ImageSpendGuard['release']>[0];
+
+/** Ledger of recorded images per user for one day, so settled calls show up in the database count. */
+function ledger(): UsageTotalsReader & { add(userId: string): void; calls: number } {
+  const counts = new Map<string, number>();
+  return {
+    calls: 0,
+    add(userId) { counts.set(userId, (counts.get(userId) ?? 0) + 1); },
+    async totalsByProviderSuffixSince(_t, _s, _since, userId) {
+      this.calls += 1;
+      return { cost: 0, count: userId ? counts.get(userId) ?? 0 : 0 };
+    },
+  };
+}
+
+describe('ImageSpendGuard.dailyUsage', () => {
+  it('counts recorded images for the user today', async () => {
+    const guard = new ImageSpendGuard(() => NOW);
+
+    const count = await guard.dailyUsage(usage(0, 3), 't1', 'u1');
+
+    expect(count).toBe(3);
+  });
+
+  it('counts a call still in flight', async () => {
+    const guard = new ImageSpendGuard(() => NOW);
+    await guard.reserve(usage(0, 0), 't1', 'u1', 0.01, LIMITS);
+
+    const count = await guard.dailyUsage(usage(0, 0), 't1', 'u1');
+
+    expect(count).toBe(1);
+  });
+
+  it('does not double count a call once its cost is recorded', async () => {
+    const guard = new ImageSpendGuard(() => NOW);
+    const records = ledger();
+    const first = await guard.reserve(records, 't1', 'u1', 0.01, LIMITS);
+    await guard.settle((first as { reservation: Reservation }).reservation, async () => { records.add('u1'); });
+
+    const count = await guard.dailyUsage(records, 't1', 'u1');
+
+    expect(count).toBe(1);
+  });
+
+  it('stops counting a released call', async () => {
+    const guard = new ImageSpendGuard(() => NOW);
+    const first = await guard.reserve(usage(0, 0), 't1', 'u1', 0.01, LIMITS);
+    guard.release((first as { reservation: Reservation }).reservation);
+
+    const count = await guard.dailyUsage(usage(0, 0), 't1', 'u1');
+
+    expect(count).toBe(0);
+  });
+
+  it('keeps counting a call whose cost could not be written', async () => {
+    const guard = new ImageSpendGuard(() => NOW);
+    const first = await guard.reserve(usage(0, 0), 't1', 'u1', 0.01, LIMITS);
+    await guard.settle((first as { reservation: Reservation }).reservation, async () => { throw new Error('database unavailable'); });
+
+    const count = await guard.dailyUsage(usage(0, 0), 't1', 'u1');
+
+    expect(count).toBe(1);
+  });
+
+  it('starts a new count at midnight UTC', async () => {
+    let now = new Date('2026-12-30T23:59:00Z');
+    const guard = new ImageSpendGuard(() => now);
+    await guard.reserve(usage(0, 0), 't1', 'u1', 0.01, LIMITS);
+    now = new Date('2026-12-31T00:01:00Z');
+
+    const count = await guard.dailyUsage(usage(0, 0), 't1', 'u1');
+
+    expect(count).toBe(0);
+  });
+
+  it('reads the day that starts at midnight UTC', async () => {
+    const since: string[] = [];
+    const guard = new ImageSpendGuard(() => NOW);
+    const spy: UsageTotalsReader = { async totalsByProviderSuffixSince(_t, _s, sinceIso) { since.push(sinceIso); return { cost: 0, count: 0 }; } };
+
+    await guard.dailyUsage(spy, 't1', 'u1');
+
+    expect(since).toEqual(['2026-12-30T00:00:00.000Z']);
+  });
+
+  it('does not count another user\'s call in flight', async () => {
+    const guard = new ImageSpendGuard(() => NOW);
+    await guard.reserve(usage(0, 0), 't1', 'u2', 0.01, LIMITS);
+
+    const count = await guard.dailyUsage(usage(0, 0), 't1', 'u1');
+
+    expect(count).toBe(0);
+  });
+
+  it('reserves nothing when read', async () => {
+    const guard = new ImageSpendGuard(() => NOW);
+    await guard.dailyUsage(usage(0, 1), 't1', 'u1');
+
+    const result = await guard.reserve(usage(0, 1), 't1', 'u1', 0.01, LIMITS);
+
+    expect(result.ok).toBe(true);
+  });
+
+  it('never queries a tenant-wide count without a user', async () => {
+    const guard = new ImageSpendGuard(() => NOW);
+    const records = ledger();
+
+    const count = await guard.dailyUsage(records, 't1', '');
+
+    expect([count, records.calls]).toEqual([0, 0]);
+  });
+});
+
 describe('UTC period starts', () => {
   it('returns the first instant of the month and day in UTC', () => {
     expect([startOfUtcMonth(NOW), startOfUtcDay(NOW)]).toEqual(['2026-12-01T00:00:00.000Z', '2026-12-30T00:00:00.000Z']);

@@ -136,12 +136,25 @@ When a user asks the agent to create a file:
 
 ### Media uploads
 
-When a user sends a file (PDF, image, voice note) via any channel:
-- **Linked user**: saved to `scopes/{uuid}/media/` (personal, only they can access)
-- **Unlinked sender**: saved to `shared/media/` (team-accessible)
-- **Web upload**: saved to `scopes/{uuid}/media/` (authenticated by API key)
+A file that arrives with a message is saved in the scope of the conversation it arrived in, the same scope the agent uses for that conversation:
+- **Linked user, private chat**: `scopes/{uuid}/media/` (personal, only they can access)
+- **Unlinked sender, private chat**: `scopes/{channel}:{senderId}/media/` (that sender's own scope, not team-accessible)
+- **Group chat**: `scopes/group_{channel}_{chatId}/media/`, whoever sent the file. Group members do not get that folder through their personal media
+- **Web upload**: `scopes/{uuid}/media/` (authenticated by API key)
 
-This applies to Telegram photos/documents/voice, WhatsApp media, and web chat file uploads.
+This applies to Telegram photos, documents and voice notes, WhatsApp images, documents, voice notes and video, and web chat file uploads. Telegram attachments, including photos read inline and album images, are downloaded only after the sender, group and mention checks pass. An album is checked through its captioned item, separately for each sender in each chat. Files get server-generated names, and the agent is told each file's saved path alongside the name the sender gave it. A sender whose first message is a file still gets their initial `USER.md`; group scopes never get one. When the conversation's scope cannot be determined (for example, the account lookup fails), the file is not saved and the agent is told the download failed. Nothing is written to `shared/media/`.
+
+Linking a sender later does not move files already saved in their `{channel}:{senderId}` scope, either when they are linked or when the startup scope migration runs. That migration moves the sender's memory to the account but leaves the `media/` folder in place. It skips a scope entirely, changing nothing, if the old or new scope folder or anything inside the old scope (other than `media/`) is a symlink or not a regular file or folder, or if a destination file is. It follows only links to active accounts in this workspace's tenant. If a sender is linked, unlinked or deactivated while their file message waits to be processed, the turn is refused and the sender is asked to send the file again. This keeps one account's file content out of another account's conversation.
+
+### Files saved to `shared/media/` by earlier versions
+
+Earlier versions saved files from unlinked Telegram and WhatsApp senders, in private chats and in groups, to `shared/media/`. Every user's agent, and the media endpoint, can still read the files in `shared/media/`. Files a linked user sent, including in a group, went to that user's personal scope instead, so only that user and admins could read them. Upgrading does not move or delete them, because the server cannot reliably tell who sent each one.
+
+If you have run Telegram or WhatsApp with unlinked senders:
+1. Back up the workspace.
+2. List `shared/media/` and identify inbound files. They were saved with timestamp names such as `1718000000000.pdf` or `1718000000000-name.bin`. Compare modification times with the sender's chat history if needed.
+3. Move each confirmed inbound file out of `shared/` to a quarantine folder outside the workspace. Only move a file into a specific scope when you are certain who it belongs to.
+4. Leave files that were deliberately shared in `shared/media/`.
 
 ---
 
@@ -368,6 +381,6 @@ If upgrading from a single-user deployment:
 1. **Database**: Migrations run automatically on startup (SQLite 008-010, Postgres 002-004)
 2. **Documents**: `documents/` and `media/` auto-migrate to `shared/` on first startup
 3. **Cron jobs**: `cron-jobs.json` auto-migrates to database, file renamed to `.migrated`
-4. **Scopes**: Old `channel:senderId` scopes auto-migrate to user UUID scopes when senders are linked
+4. **Scopes**: Old `channel:senderId` scopes auto-migrate to user UUID scopes when senders are linked to an active account in the same tenant. Inbound files in the old scope's `media/` folder stay where they are
 5. **Existing admin**: Keeps working — `active=1`, `elevated=0` defaults are safe
 6. **No downtime**: All migrations are non-destructive and run on startup
