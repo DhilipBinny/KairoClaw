@@ -164,15 +164,15 @@ describe('web chat socket screening', () => {
   });
 
   it('rejects a turn whose attachment preview blocks, without reaching the runner', async () => {
-    const reply = await send({ files: [upload('1-a-report.txt', BLOCKING)] }, 'error');
+    const reply = await send({ files: [upload('1-a-report.txt', BLOCKING)] }, 'chat.error');
 
-    expect([reply.error, runner.mock.calls.length]).toEqual([WEBCHAT_INPUT_REJECTED, 0]);
+    expect([reply.message, runner.mock.calls.length]).toEqual([WEBCHAT_INPUT_REJECTED, 0]);
   });
 
-  it('echoes the client correlation id on a refusal while keeping the error field', async () => {
-    const reply = await send({ clientMsgId: 'c-123', files: [upload('1-a-report.txt', BLOCKING)] }, 'error');
+  it('echoes the client correlation id on a screening refusal', async () => {
+    const reply = await send({ clientMsgId: 'c-123', files: [upload('1-a-report.txt', BLOCKING)] }, 'chat.error');
 
-    expect([reply.error, reply.clientMsgId]).toEqual([WEBCHAT_INPUT_REJECTED, 'c-123']);
+    expect([reply.message, reply.clientMsgId]).toEqual([WEBCHAT_INPUT_REJECTED, 'c-123']);
   });
 
   it('echoes the client correlation id on the acknowledgement, separate from the trace id', async () => {
@@ -182,7 +182,7 @@ describe('web chat socket screening', () => {
   });
 
   it('echoes the client correlation id on an earlier refusal such as an empty message', async () => {
-    const reply = await send({ clientMsgId: 'c-789', text: '   ' }, 'error');
+    const reply = await send({ clientMsgId: 'c-789', text: '   ' }, 'chat.error');
 
     expect([reply.message, reply.clientMsgId]).toEqual(['Empty message', 'c-789']);
   });

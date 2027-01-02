@@ -666,7 +666,7 @@ async function main(): Promise<void> {
     const subagentCallLLM = createRecordingCaller(usageRecording, { ...turnUsage, defaultPurpose: 'subagent' });
 
     try {
-    return await runAgent(inbound, callbacks || {}, {
+    const result = await runAgent(inbound, callbacks || {}, {
       db,
       config,
       session: sessionRow,
@@ -746,6 +746,7 @@ async function main(): Promise<void> {
       },
       isToolConcurrencySafe: (name) => toolRegistry.isConcurrencySafe(name),
     });
+    return { ...result, sessionId };
     } finally {
       toolRegistry.cleanupSession(sessionId);
     }

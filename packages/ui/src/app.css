@@ -448,7 +448,10 @@ select.input {
   color: var(--accent);
 }
 .markdown-content table {
-  width: 100%;
+  /* Wide tables scroll inside the message instead of stretching the page. */
+  display: block;
+  max-width: 100%;
+  overflow-x: auto;
   border-collapse: collapse;
   margin-bottom: 0.75em;
 }
