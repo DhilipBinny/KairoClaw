@@ -33,6 +33,7 @@ beforeEach(async () => {
   await sessions.create({ id: 'owner-dm', tenantId: TENANT, userId: OWNER.id, channel: 'telegram', chatId: 'telegram:111' });
   await sessions.create({ id: 'admin-web', tenantId: TENANT, userId: ADMIN.id, channel: 'web', chatId: 'web:admin-secret' });
   await sessions.create({ id: 'group', tenantId: TENANT, channel: 'telegram', chatId: 'telegram:-100222' });
+  await db.run('UPDATE sessions SET turns = 1', []);
 });
 
 afterEach(() => db.close());
@@ -45,6 +46,35 @@ describe('/sessions caller verification', () => {
 
     expect(text).toContain('**Active Sessions** (1)');
     expect(text).not.toContain('admin-secret');
+  });
+
+  it('lists only an admin\'s own sessions in a private chat', async () => {
+    const session = (await sessions.getById('admin-web'))!;
+
+    const text = await runSessions({ userId: ADMIN.id, user: ADMIN }, inbound('web', 'web:admin-secret', ADMIN.id), session);
+
+    expect(text).toContain('**Active Sessions** (1)');
+    expect(text).not.toContain('telegram:111');
+  });
+
+  it('leaves out sessions with no turns', async () => {
+    await sessions.create({ id: 'owner-empty', tenantId: TENANT, userId: OWNER.id, channel: 'web', chatId: 'web:owner-empty' });
+    const session = (await sessions.getById('owner-dm'))!;
+
+    const text = await runSessions({ userId: OWNER.id, user: OWNER }, inbound('telegram', 'telegram:111', '111'), session);
+
+    expect(text).not.toContain('owner-empty');
+  });
+
+  it('lists at most twenty sessions', async () => {
+    const ids = Array.from({ length: 25 }, (_, n) => `owner-extra-${n}`);
+    await Promise.all(ids.map((id) => sessions.create({ id, tenantId: TENANT, userId: OWNER.id, channel: 'web', chatId: `web:${id}` })));
+    await db.run('UPDATE sessions SET turns = 1', []);
+    const session = (await sessions.getById('owner-dm'))!;
+
+    const text = await runSessions({ userId: OWNER.id, user: OWNER }, inbound('telegram', 'telegram:111', '111'), session);
+
+    expect(text).toContain('**Active Sessions** (20)');
   });
 
   it('does not resolve a messaging sender id that happens to equal an account id', async () => {

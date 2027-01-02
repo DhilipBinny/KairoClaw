@@ -189,6 +189,8 @@ export const USAGE_DAYS_MAX = 366;
 /** Session list page size: default and upper bound for the `limit` query value. */
 export const SESSION_LIST_DEFAULT = 50;
 export const SESSION_LIST_MAX = 200;
+/** Most sessions the `/sessions` chat command lists. */
+export const SESSION_COMMAND_LIST_MAX = 20;
 /** Channels of sub-agent and scheduled sessions, never shown in a session list. */
 export const HIDDEN_SESSION_CHANNELS: readonly string[] = ['internal', 'cron'];
 /** Channels where a person chats directly; only these can carry a private session-list caller. */
