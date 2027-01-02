@@ -198,13 +198,33 @@ All requests require a Bearer token (API key) in the `Authorization` header:
 Authorization: Bearer <your-api-key>
 ```
 
+### Request body
+
+| Field | Required | Description |
+|-------|----------|-------------|
+| `message` | yes | The message text, up to 50,000 characters after cleanup. Longer messages are refused, not cut. |
+| `sessionId` | no | Conversation to continue. Omit it for the account's default conversation (`api:<accountId>`). Send your own key (letters, digits, `_`, `-`, `.`; up to 64 characters) to keep a separate conversation; it becomes `api:<accountId>:<key>`. An id returned earlier is also accepted. Ids of other accounts and anything else are refused with 400. |
+| `model` | no | Model for this one message. It must be one of the configured models (primary, fallbacks, routing models) with a reachable provider, or the request is refused with 400. It outranks the conversation's `/model` choice and inline tiers such as `@opus`, but not an administrator's force model. It does not change the conversation's stored choice. |
+
+All three fields must be JSON strings; numbers and arrays are refused rather than converted. Refusals happen before any stream event is sent.
+
+Requests on the same conversation run one at a time, in the order they arrived. When a request reaches the front of that queue, its API key and model are checked again: a request whose key was revoked or replaced, or whose account was deactivated, while it waited is refused (401). So is one whose model stopped being available (400). A request is never moved to a different model because its own became unavailable.
+
+Slash commands such as `/status` or `/compact` ignore `model`. `/compact` summarizes with the conversation's own model.
+
+Named conversations keep separate histories, but they share the account's memory, files and spending limits. Conversations run in parallel, and a spending limit is checked against spend already recorded, so parallel turns close to a limit can go slightly over it.
+
+### Response
+
+The sync response and the stream's final `done` event include `sessionId` (send it back to continue). When a model produced the reply they also include `model`: the model that answered, after any failover. Replies that need no model, such as `/status`, leave `model` out. Server errors return a generic message.
+
 ### Features
 - Streaming responses (SSE) and synchronous responses (blocking JSON)
 - Tool calls (agent tools are available through the API)
-- File attachments (base64-encoded in request body)
+- Several conversations per account through `sessionId` keys
 
 ### Constraints
-- No group chat concept — each API key maps to a single user/session context
+- No group chat concept — every conversation belongs to the calling account
 - No push notifications — client must poll or hold an SSE connection open
 
 ---

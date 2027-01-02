@@ -285,3 +285,55 @@ describe('the returned model', () => {
     expect(result.model).toBe(FALLBACK);
   });
 });
+
+describe('a model named by the API request', () => {
+  it('outranks the chat\'s stored choice', async () => {
+    await setOverride(PRIMARY);
+    const callLLM = vi.fn(async () => DONE);
+
+    await turn('summarize the quarterly report please', callLLM, { config: FIXED, chat: { requestedModel: FALLBACK } });
+
+    expect(modelOf(callLLM)).toBe(FALLBACK);
+  });
+
+  it('outranks an inline tier, whose prefix is removed from the text', async () => {
+    const callLLM = vi.fn(async () => DONE);
+
+    await turn('@opus summarize the quarterly report please', callLLM, { chat: { requestedModel: FALLBACK } });
+
+    expect([modelOf(callLLM), textOf(callLLM).includes('@opus')]).toEqual([FALLBACK, false]);
+  });
+
+  it('gives way to the administrator\'s force model', async () => {
+    const callLLM = vi.fn(async () => DONE);
+
+    await turn('summarize the quarterly report please', callLLM, { config: makeConfig({ forceModel: POWERFUL }), chat: { requestedModel: FALLBACK } });
+
+    expect(modelOf(callLLM)).toBe(POWERFUL);
+  });
+
+  it('refuses the turn, with no model call, when its provider became unavailable after the request was accepted', async () => {
+    const callLLM = vi.fn(async () => DONE);
+
+    const result = await turn('@opus hello there friend', callLLM, { chat: { requestedModel: FALLBACK }, available: (p) => p === 'anthropic' });
+
+    expect([result.error, callLLM.mock.calls.length]).toEqual([true, 0]);
+  });
+
+  it('refuses rather than falling back to the chat\'s stored choice', async () => {
+    await setOverride(PRIMARY);
+    const callLLM = vi.fn(async () => DONE);
+
+    const result = await turn('summarize the quarterly report please', callLLM, { config: FIXED, chat: { requestedModel: FALLBACK }, available: (p) => p === 'anthropic' });
+
+    expect([result.error, callLLM.mock.calls.length]).toEqual([true, 0]);
+  });
+
+  it('does not change the chat\'s stored choice', async () => {
+    await setOverride(PRIMARY);
+
+    await turn('summarize the quarterly report please', vi.fn(async () => DONE), { config: FIXED, chat: { requestedModel: FALLBACK } });
+
+    expect((await metadata()).model_override).toBe(PRIMARY);
+  });
+});

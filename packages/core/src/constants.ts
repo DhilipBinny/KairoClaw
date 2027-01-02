@@ -316,3 +316,9 @@ export const SCHEDULED_CHANNEL_NOT_CONNECTED = {
   telegram: 'Telegram channel is not connected',
   whatsapp: 'WhatsApp not connected (status: disconnected)',
 } as const;
+
+/** Reply to an API turn whose account stopped being active while the request waited. */
+export const API_ACCOUNT_UNAVAILABLE_TEXT = 'This account is no longer active.';
+
+/** Reply when a model the request named is no longer available when the turn runs. */
+export const REQUESTED_MODEL_UNAVAILABLE_TEXT = 'The requested model is not available. Nothing was sent to a model.';

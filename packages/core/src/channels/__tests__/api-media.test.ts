@@ -21,6 +21,7 @@ describe('REST chat responses', () => {
     await app.register(registerChatRoutes, {
       runner: async () => ({ text: 'here', media: [ATTACHMENT] }) as AgentResult,
       tenantId: 'test-tenant',
+      isCredentialCurrent: async () => true,
     });
 
     const res = await app.inject({ method: 'POST', url: '/api/v1/chat/sync', payload: { message: 'draw' } });

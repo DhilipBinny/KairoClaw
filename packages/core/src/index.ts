@@ -31,7 +31,7 @@ import { MCPBridge } from './mcp/bridge.js';
 import { registerAllPlugins, reloadPlugins, loadPlugins } from './plugins/index.js';
 import { MediaStore } from './media/store.js';
 import { createMediaUrlSigner, deriveMediaSigningKey } from './media/signing.js';
-import { setApiKeyPepper, deriveApiKeyPepper } from './auth/keys.js';
+import { setApiKeyPepper, deriveApiKeyPepper, isCredentialCurrent } from './auth/keys.js';
 import { SecretsStore } from './secrets/store.js';
 import { migrateToSecretsStore } from './secrets/migrate.js';
 import { resolveMasterKey } from './secrets/crypto.js';
@@ -42,7 +42,7 @@ import { ProgressBus, ResultBudget, LoopDetector, ResultStorage } from '@agw/too
 import { backgroundTaskRegistry } from './agent/background-task-registry.js';
 import { SessionRepository } from './db/repositories/session.js';
 import { ensureScopeDir, migrateScopesToUserUUID, migrateToSharedDir, setTokenEstimatorLogger } from '@agw/memory-engine';
-import { setMessagesLogger, setPromptLogger } from '@agw/agent-core';
+import { setMessagesLogger, setPromptLogger, isModelUsable } from '@agw/agent-core';
 import { CronScheduler } from './cron/scheduler.js';
 import { loadCronOutputHistory, saveCronOutput, createRecordThemeTool } from './cron/output-history.js';
 import { ALERT_TYPES } from '@agw/types';
@@ -102,7 +102,7 @@ import { registerChannelRoutes } from './routes/channels.js';
 import { registerUserRoutes } from './routes/users.js';
 import { webchatPlugin } from './channels/webchat.js';
 import { AuditService } from './security/audit.js';
-import { CRON_CHAT_PREFIX, DAILY_INTERVAL_MS, IMAGE_GEN_TOOL_NAME, SQLITE_BACKUP_RETENTION, SQLITE_BACKUP_STARTUP_DELAY_MS } from './constants.js';
+import { API_ACCOUNT_UNAVAILABLE_TEXT, CRON_CHAT_PREFIX, DAILY_INTERVAL_MS, IMAGE_GEN_TOOL_NAME, SQLITE_BACKUP_RETENTION, SQLITE_BACKUP_STARTUP_DELAY_MS } from './constants.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const monorepoRoot = path.resolve(__dirname, '..', '..', '..');
@@ -475,6 +475,13 @@ async function main(): Promise<void> {
     // sender in a group chat, so personal limits cannot be bypassed in groups.
     // System jobs and unlinked senders bill to the workspace only.
     const billingUserId = resolvedUser?.id;
+
+    // API turns always belong to an account; one that is gone (deactivated, or
+    // moved while the request waited) must not fall through to an anonymous turn.
+    if (inbound.channel === 'api' && !resolvedUser) {
+      _agentLog.warn({ category: 'security' }, 'Refusing an API turn whose account is no longer active');
+      return { text: API_ACCOUNT_UNAVAILABLE_TEXT, error: true };
+    }
 
     // Derive scope key for memory isolation:
     // - Group chats → group scope (shared group memory)
@@ -917,7 +924,15 @@ async function main(): Promise<void> {
   await server.register(registerBackgroundTaskRoutes);
   await server.register(registerAuditRoutes);
   await server.register(registerMCPRoutes, { auditService, mcpBridge });
-  await server.register(chatRoutes, { runner: createRunner, tenantId });
+  await server.register(chatRoutes, {
+    runner: createRunner,
+    tenantId,
+    isCredentialCurrent: (user) => isCredentialCurrent(db, user),
+    isModelAvailable: async (model) => {
+      await providerRegistry.ready();
+      return isModelUsable(model, config, (prefix) => providerRegistry.hasProviderSync(prefix));
+    },
+  });
   await server.register(registerWorkspaceRoutes);
   await server.register(registerSystemRoutes, { providerRegistry, secretsStore });
   await server.register(registerCompatibleProviderRoutes, { providerRegistry, secretsStore, auditService });

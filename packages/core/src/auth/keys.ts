@@ -85,3 +85,20 @@ export async function findUserByApiKey<T extends { id: string; api_key_hash?: st
   }
   return null;
 }
+
+/**
+ * Whether an authenticated request's credential still holds: the account is
+ * active, in the same tenant, and the key has not been replaced. Used when a
+ * queued request runs later than it was authenticated.
+ */
+export async function isCredentialCurrent(
+  db: MinimalDb,
+  user: { id: string; tenantId: string; credentialHash?: string },
+): Promise<boolean> {
+  if (!user.credentialHash) return false;
+  const row = await db.get<{ id: string }>(
+    'SELECT id FROM users WHERE id = ? AND tenant_id = ? AND api_key_hash = ? AND active = 1',
+    [user.id, user.tenantId, user.credentialHash],
+  );
+  return !!row;
+}
