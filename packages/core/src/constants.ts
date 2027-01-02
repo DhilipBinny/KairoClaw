@@ -204,8 +204,12 @@ export const WEBCHAT_ATTACHMENTS_MAX = 10;
 export const WEBCHAT_IMAGES_MAX = 5;
 /** Raw bytes of all images one web chat message sends to the model (inline images included). */
 export const WEBCHAT_IMAGE_BYTES_TOTAL_MAX = 15_000_000;
-/** Largest upload read back for a text preview (same as the upload limit). */
+/** Largest file a user may upload for web chat, and the most read back for a preview. */
 export const WEBCHAT_ATTACHMENT_MAX_BYTES = 20 * 1024 * 1024;
+/** What the model is asked when a web chat message carries files but no text. */
+export const WEBCHAT_FILE_ONLY_PROMPT = 'Please analyze the attached file(s).';
+/** Refusal when some files of a web chat message can't be used (each is named in `rejected`). */
+export const WEBCHAT_FILES_REJECTED_MESSAGE = 'Some attached files could not be used. Remove or replace them and send again.';
 /** Sent when a web chat socket is asked to switch to another account. */
 export const WEBCHAT_ACCOUNT_CHANGED_MESSAGE = 'Account changed. Reconnect to switch accounts.';
 /** Sent when a signed-in web chat account was deactivated or removed. */

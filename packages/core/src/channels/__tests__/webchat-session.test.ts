@@ -8,14 +8,18 @@ import Fastify, { type FastifyInstance } from 'fastify';
 import websocket from '@fastify/websocket';
 import type { WebSocket } from '@fastify/websocket';
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import type { GatewayConfig } from '@agw/types';
+import { INPUT_MAX_LENGTH } from '@agw/security';
 import { webchatPlugin, stopWebchatCleanup } from '../webchat.js';
 import { resolveWebSelection, webChatId } from '../webchat-session.js';
 import { hashApiKey } from '../../auth/keys.js';
 import { createTestDb, type TestDb } from '../../db/__tests__/test-db.js';
 import { SessionRepository } from '../../db/repositories/session.js';
 import type { AgentRunner } from '../types.js';
-import { WEB_SELECTION_NOT_FOUND_MESSAGE, WEB_SELECTION_READ_ONLY_MESSAGE } from '../../constants.js';
+import { WEB_SELECTION_NOT_FOUND_MESSAGE, WEB_SELECTION_READ_ONLY_MESSAGE, WEBCHAT_FILE_ONLY_PROMPT, WEBCHAT_IMAGES_MAX } from '../../constants.js';
 
 const USER_KEY = `agw_sk_u_${crypto.randomUUID()}`;
 const ADMIN_KEY = `agw_sk_a_${crypto.randomUUID()}`;
@@ -27,6 +31,25 @@ let app: FastifyInstance;
 let db: TestDb;
 let sessions: SessionRepository;
 let runner: ReturnType<typeof vi.fn<AgentRunner>>;
+let workspace: string;
+
+/** Smallest PNG the image checks accept (10x10 header). */
+function tinyPng(): Buffer {
+  const ihdr = Buffer.alloc(25);
+  ihdr.writeUInt32BE(13, 0);
+  ihdr.write('IHDR', 4, 'ascii');
+  ihdr.writeUInt32BE(10, 8);
+  ihdr.writeUInt32BE(10, 12);
+  return Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), ihdr]);
+}
+
+/** A file the test user uploaded, as the upload route would store it. */
+function ownUpload(name: string, content: string | Buffer): string {
+  const dir = path.join(workspace, 'scopes', USER, 'media');
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, name), content);
+  return `scopes/${USER}/media/${name}`;
+}
 
 async function addUser(id: string, key: string, role: string): Promise<void> {
   await db.run(
@@ -82,7 +105,8 @@ beforeEach(async () => {
   await addUser(ADMIN, ADMIN_KEY, 'admin');
   await addUser(OTHER, `agw_sk_o_${crypto.randomUUID()}`, 'user');
   runner = vi.fn<AgentRunner>(async () => ({ text: 'ok' }) as Awaited<ReturnType<AgentRunner>>);
-  const config = { gateway: { token: 'gw' }, agent: { workspace: '/nonexistent' } } as unknown as GatewayConfig;
+  workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'webchat-session-'));
+  const config = { gateway: { token: 'gw' }, agent: { workspace } } as unknown as GatewayConfig;
   app = Fastify();
   await app.register(websocket);
   await app.register(webchatPlugin, { db: db as never, config, runner, tenantId: 'test-tenant' });
@@ -93,6 +117,7 @@ afterEach(async () => {
   await app.close();
   stopWebchatCleanup();
   db.close();
+  fs.rmSync(workspace, { recursive: true, force: true });
 });
 
 describe('resolveWebSelection', () => {
@@ -232,6 +257,98 @@ describe('chat.select over the socket', () => {
     ws.send(JSON.stringify({ type: 'chat.history', sessionKey: 'alpha', sessionId: 'gone', historyId: 'h2' }));
 
     expect([(await history).found, (await history).historyId]).toEqual([false, 'h2']);
+    ws.terminate();
+  });
+
+  it('names each unusable file and starts no run when a named message attaches one', async () => {
+    const ws = await signIn(USER_KEY);
+    await select(ws, { sessionKey: 'alpha' });
+    const refused = nextMessage(ws, 'chat.error');
+
+    ws.send(JSON.stringify({
+      type: 'chat.send', sessionKey: 'alpha', clientMsgId: 'm-3', text: 'look',
+      files: [{ path: 'scopes/someone-else/media/x.txt', name: 'x.txt' }],
+    }));
+
+    const reply = await refused;
+    expect([reply.rejected, runner.mock.calls.length]).toEqual([[{ index: 0, name: 'x.txt', reason: 'unavailable' }], 0]);
+    ws.terminate();
+  });
+
+  it('sends files without text as a request to look at them', async () => {
+    const rel = ownUpload('1-notes.txt', 'meeting notes');
+    const ws = await signIn(USER_KEY);
+    await select(ws, { sessionKey: 'alpha' });
+    const done = nextMessage(ws, 'chat.done');
+
+    ws.send(JSON.stringify({ type: 'chat.send', sessionKey: 'alpha', clientMsgId: 'm-4', text: '', files: [{ path: rel, name: 'notes.txt' }] }));
+    await done;
+
+    const text = runner.mock.calls[0]![0].text;
+    expect([text.includes('meeting notes'), text.endsWith(WEBCHAT_FILE_ONLY_PROMPT)]).toEqual([true, true]);
+    ws.terminate();
+  });
+
+  it('refuses a message with more images than one message may send', async () => {
+    const files = Array.from({ length: WEBCHAT_IMAGES_MAX + 1 }, (_, i) => ({ path: ownUpload(`${i}-p.png`, tinyPng()), name: `p${i}.png` }));
+    const ws = await signIn(USER_KEY);
+    await select(ws, { sessionKey: 'alpha' });
+    const refused = nextMessage(ws, 'chat.error');
+
+    ws.send(JSON.stringify({ type: 'chat.send', sessionKey: 'alpha', clientMsgId: 'm-8', text: 'see', files }));
+
+    const reply = await refused;
+    expect([reply.rejected, runner.mock.calls.length]).toEqual([[{ index: WEBCHAT_IMAGES_MAX, name: `p${WEBCHAT_IMAGES_MAX}.png`, reason: 'image_limit' }], 0]);
+    ws.terminate();
+  });
+
+  it('refuses the whole message when its last file can\'t be read', async () => {
+    const rel = ownUpload('1-ok.txt', 'fine');
+    const ws = await signIn(USER_KEY);
+    await select(ws, { sessionKey: 'alpha' });
+    const refused = nextMessage(ws, 'chat.error');
+
+    ws.send(JSON.stringify({
+      type: 'chat.send', sessionKey: 'alpha', clientMsgId: 'm-6', text: 'both please',
+      files: [{ path: rel, name: 'ok.txt' }, { path: `scopes/${USER}/media/missing.txt`, name: 'missing.txt' }],
+    }));
+
+    const reply = await refused;
+    expect([reply.clientMsgId, reply.rejected, runner.mock.calls.length]).toEqual(['m-6', [{ index: 1, name: 'missing.txt', reason: 'unavailable' }], 0]);
+    ws.terminate();
+  });
+
+  it('refuses text that cleanup lengthens past the limit instead of cutting its end', async () => {
+    const ws = await signIn(USER_KEY);
+    await select(ws, { sessionKey: 'alpha' });
+    const refused = nextMessage(ws, 'chat.error');
+    // U+0344 normalizes to two characters, pushing the text one past the limit.
+    const text = `${'a'.repeat(INPUT_MAX_LENGTH - 3)} \u0344x`;
+
+    ws.send(JSON.stringify({ type: 'chat.send', sessionKey: 'alpha', clientMsgId: 'm-7', text }));
+
+    expect([(await refused).clientMsgId, runner.mock.calls.length]).toEqual(['m-7', 0]);
+    ws.terminate();
+  });
+
+  it('refuses text longer than the sanitizer keeps instead of cutting it', async () => {
+    const ws = await signIn(USER_KEY);
+    await select(ws, { sessionKey: 'alpha' });
+    const refused = nextMessage(ws, 'chat.error');
+
+    ws.send(JSON.stringify({ type: 'chat.send', sessionKey: 'alpha', clientMsgId: 'm-5', text: 'x'.repeat(INPUT_MAX_LENGTH + 1) }));
+
+    expect([(await refused).clientMsgId, runner.mock.calls.length]).toEqual(['m-5', 0]);
+    ws.terminate();
+  });
+
+  it('tells the browser the message limits when it signs in', async () => {
+    const ws = await app.injectWS('/ws');
+    const ok = nextMessage(ws, 'auth.ok');
+
+    ws.send(JSON.stringify({ type: 'auth', token: USER_KEY }));
+
+    expect((await ok).limits).toMatchObject({ textMaxChars: INPUT_MAX_LENGTH });
     ws.terminate();
   });
 

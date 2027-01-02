@@ -18,7 +18,7 @@ import { SessionRepository } from '../db/repositories/session.js';
 import { MessageRepository } from '../db/repositories/message.js';
 import { resolveWebchatKey, revalidateWebchatUser, parseFrame, type WebchatKeyResult } from './webchat-identity.js';
 import { createModuleLogger, withTraceIdAsync, getTraceId } from '../observability/logger.js';
-import { sanitizeInput, detectPromptInjection, prefixInjectionWarning } from '@agw/security';
+import { sanitizeInput, INPUT_MAX_LENGTH, detectPromptInjection, prefixInjectionWarning } from '@agw/security';
 import { getModelShortName, shouldShowModelIndicator } from './utils.js';
 import { prepareWebchatMedia } from './webchat-uploads.js';
 import {
@@ -30,10 +30,27 @@ import {
   WS_CLOSE_POLICY_VIOLATION,
   WEB_SELECTION_MISMATCH_MESSAGE,
   CLIENT_MSG_ID_MAX_CHARS,
+  WEBCHAT_FILE_ONLY_PROMPT,
+  WEBCHAT_FILES_REJECTED_MESSAGE,
+  WEBCHAT_ATTACHMENTS_MAX,
+  WEBCHAT_IMAGES_MAX,
+  WEBCHAT_ATTACHMENT_MAX_BYTES,
+  WEBCHAT_IMAGE_BYTES_TOTAL_MAX,
+  REPLAY_IMAGE_MAX_BYTES,
   WEB_SELECTION_READ_ONLY_MESSAGE,
 } from '../constants.js';
 
 const log = createModuleLogger('channel.web');
+
+/** Limits the browser checks before sending; the server enforces them regardless. */
+const WEBCHAT_LIMITS = {
+  textMaxChars: INPUT_MAX_LENGTH,
+  attachmentsMax: WEBCHAT_ATTACHMENTS_MAX,
+  imagesMax: WEBCHAT_IMAGES_MAX,
+  attachmentMaxBytes: WEBCHAT_ATTACHMENT_MAX_BYTES,
+  imageBytesTotalMax: WEBCHAT_IMAGE_BYTES_TOTAL_MAX,
+  imageMaxBytes: REPLAY_IMAGE_MAX_BYTES,
+};
 
 // ─── Connected client tracking ──────────────────────────────
 
@@ -294,7 +311,7 @@ export const webchatPlugin: FastifyPluginAsync<WebchatPluginOptions> = async (ap
       const same = userResolved
         ? key.kind === 'user' && key.id === clientId && key.credentialHash === credentialHash
         : key.kind === 'unknown' && anonymousCredentialValid(token);
-      if (same) safeSend({ type: 'auth.ok' });
+      if (same) safeSend({ type: 'auth.ok', limits: WEBCHAT_LIMITS });
       else closeForAccount(WEBCHAT_ACCOUNT_CHANGED_MESSAGE);
     }
 
@@ -445,7 +462,7 @@ export const webchatPlugin: FastifyPluginAsync<WebchatPluginOptions> = async (ap
       authenticated = true;
       identityFixed = true;
       clients.set(socket, { sessionKey: 'main', clientId, role: clientRole });
-      safeSend({ type: 'auth.ok' });
+      safeSend({ type: 'auth.ok', limits: WEBCHAT_LIMITS });
       log.info({ clientId, clientRole }, 'WebChat client authenticated');
       return;
     }
@@ -518,17 +535,32 @@ export const webchatPlugin: FastifyPluginAsync<WebchatPluginOptions> = async (ap
             // upgrades the client identity).
             if (!closed) clients.set(socket, { sessionKey: scopedKey, clientId: senderId, role: clientRole });
             const rawText = typeof msg.text === 'string' ? msg.text.trim() : '';
-            if (!rawText) {
+            const hasFiles = Array.isArray(msg.files) && msg.files.length > 0;
+            if (!rawText && !hasFiles) {
               refuse('Empty message', sessionKey);
               return;
             }
-            if (rawText.length > 100_000) {
-              refuse('Message too long (max 100KB)', sessionKey);
+            // Refused rather than cut, so what runs is what the user wrote. The
+            // bound applies after cleanup (normalization can lengthen text);
+            // the raw check keeps that cleanup cheap.
+            const tooLong = `Message too long (max ${INPUT_MAX_LENGTH.toLocaleString('en-US')} characters)`;
+            if (rawText.length > INPUT_MAX_LENGTH * 2) {
+              refuse(tooLong, sessionKey);
+              return;
+            }
+            const cleanText = rawText ? sanitizeInput(rawText, Number.MAX_SAFE_INTEGER).trim() : '';
+            if (cleanText.length > INPUT_MAX_LENGTH) {
+              refuse(tooLong, sessionKey);
+              return;
+            }
+            if (!cleanText && !hasFiles) {
+              refuse('Empty message', sessionKey);
               return;
             }
 
-            // Input sanitization & prompt injection detection
-            let text = sanitizeInput(rawText);
+            // Prompt injection detection. A files-only message asks the model
+            // to look at them (no caption is shown).
+            let text = cleanText || WEBCHAT_FILE_ONLY_PROMPT;
             const injection = detectPromptInjection(text);
             if (injection.suspicious) {
               log.warn({ patterns: injection.patterns, severity: injection.maxSeverity, requestId }, 'Prompt injection patterns detected (webchat)');
@@ -547,6 +579,16 @@ export const webchatPlugin: FastifyPluginAsync<WebchatPluginOptions> = async (ap
             } catch (err) {
               log.error({ err: err instanceof Error ? err.message : String(err), requestId }, 'WebChat attachment preparation failed');
               refuse('Could not read the attached files', sessionKey);
+              return;
+            }
+            // Browsers that name their messages get every unusable file named
+            // back and nothing runs; older callers keep the inline notices.
+            if (clientMsgId && media.rejected.length > 0) {
+              safeSend({
+                type: 'chat.error', sessionKey, clientMsgId, requestId,
+                message: WEBCHAT_FILES_REJECTED_MESSAGE,
+                rejected: media.rejected,
+              });
               return;
             }
             const fullText = media.notes.length > 0 ? `${media.notes.join('\n\n')}\n\n${text}` : text;
@@ -805,7 +847,7 @@ export const webchatPlugin: FastifyPluginAsync<WebchatPluginOptions> = async (ap
       // Open mode: usable now, but a client holding a key should still send it
       // and wait for the reply, which carries its account.
       clients.set(socket, { sessionKey: 'main', clientId, role: clientRole });
-      safeSend({ type: 'auth.ok', greeting: true });
+      safeSend({ type: 'auth.ok', greeting: true, limits: WEBCHAT_LIMITS });
     } else {
       safeSend({ type: 'auth.required' });
     }

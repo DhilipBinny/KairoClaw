@@ -17,6 +17,7 @@ import {
 } from '../constants.js';
 import { readOwnFile, toChatImage, type ChatImage } from '../media/own-file.js';
 import { generateFilePreview } from '../media/file-preview.js';
+import { imageDimensions } from '../media/image-dimensions.js';
 
 const SCOPES_DIR = 'scopes';
 const MEDIA_DIR = 'media';
@@ -25,10 +26,20 @@ const DISPLAY_NAME_MAX = 120;
 
 export type WebchatImage = ChatImage & { filename?: string };
 
+/** Why one attached file could not be used. */
+export type WebchatFileRejection = 'unavailable' | 'too_many' | 'sign_in_required' | 'image_limit';
+
 export interface WebchatMedia {
   images: WebchatImage[];
   /** Text placed before the message: file previews and notices. */
   notes: string[];
+  /**
+   * Attached files that could not be used, by position in the message's file
+   * list. Files past the per-message limit are one `too_many` entry at the
+   * first extra position, so a flood of entries gives a bounded reply.
+   * Dropped inline images are one entry at index -1.
+   */
+  rejected: Array<{ index: number; name: string; reason: WebchatFileRejection }>;
 }
 
 interface Budget { count: number; bytes: number }
@@ -84,7 +95,9 @@ async function previewFromBytes(buf: Buffer, name: string, relPath: string): Pro
   }
 }
 
-async function loadUpload(workspace: string, userId: string, entry: unknown, budget: Budget, out: WebchatMedia): Promise<void> {
+async function loadUpload(
+  workspace: string, userId: string, entry: unknown, index: number, budget: Budget, out: WebchatMedia,
+): Promise<void> {
   const file = asRecord(entry);
   const name = displayName(file.name);
   const unavailable = `[Document "${name}" — not available]`;
@@ -92,6 +105,7 @@ async function loadUpload(workspace: string, userId: string, entry: unknown, bud
   const buf = realPath ? await readOwnFile(realPath, WEBCHAT_ATTACHMENT_MAX_BYTES).catch(() => null) : null;
   if (!buf) {
     out.notes.push(unavailable);
+    out.rejected.push({ index, name, reason: 'unavailable' });
     return;
   }
   const image = buf.length <= REPLAY_IMAGE_MAX_BYTES ? toChatImage(buf) : null;
@@ -99,22 +113,42 @@ async function loadUpload(workspace: string, userId: string, entry: unknown, bud
     out.images.push({ ...image, filename: name });
     return;
   }
-  out.notes.push(await previewFromBytes(buf, name, file.path as string).catch(() => unavailable));
+  // A real image the model would not see as one (too large, or past the
+  // per-message image count or bytes). Named sends are refused; older callers
+  // get a preview as before.
+  const overLimitImage = image !== null || imageDimensions(buf) !== null;
+  if (overLimitImage) out.rejected.push({ index, name, reason: 'image_limit' });
+  try {
+    out.notes.push(await previewFromBytes(buf, name, file.path as string));
+  } catch {
+    out.notes.push(unavailable);
+    if (!overLimitImage) out.rejected.push({ index, name, reason: 'unavailable' });
+  }
 }
 
 /** Inline base64 images from the client, within the shared budget; malformed entries are skipped. */
 function inlineImages(raw: unknown, budget: Budget, out: WebchatMedia): void {
   let dropped = 0;
+  let malformed = 0;
   for (const entry of asList(raw)) {
     const img = asRecord(entry);
-    if (typeof img.data !== 'string' || typeof img.mimeType !== 'string') continue;
+    if (typeof img.data !== 'string' || typeof img.mimeType !== 'string') {
+      malformed += 1;
+      continue;
+    }
     if (!take(budget, base64Bytes(img.data))) {
       dropped += 1;
       continue;
     }
     out.images.push({ data: img.data, mimeType: img.mimeType, ...(typeof img.filename === 'string' ? { filename: img.filename } : {}) });
   }
-  if (dropped > 0) out.notes.push(`[${dropped} image(s) not included — at most ${WEBCHAT_IMAGES_MAX} images per message]`);
+  if (dropped > 0) {
+    out.notes.push(`[${dropped} image(s) not included — at most ${WEBCHAT_IMAGES_MAX} images per message]`);
+    // Inline images are not in the file list: index -1 marks them.
+    out.rejected.push({ index: -1, name: `${dropped} inline image(s)`, reason: 'image_limit' });
+  }
+  // Skipped silently for older callers; a named send is refused instead.
+  if (malformed > 0) out.rejected.push({ index: -1, name: `${malformed} inline image(s)`, reason: 'unavailable' });
 }
 
 /**
@@ -128,7 +162,7 @@ export async function prepareWebchatMedia(
   rawImages: unknown,
   rawFiles: unknown,
 ): Promise<WebchatMedia> {
-  const out: WebchatMedia = { images: [], notes: [] };
+  const out: WebchatMedia = { images: [], notes: [], rejected: [] };
   const budget: Budget = { count: 0, bytes: 0 };
   inlineImages(rawImages, budget, out);
 
@@ -136,10 +170,18 @@ export async function prepareWebchatMedia(
   if (files.length === 0) return out;
   if (!userId) {
     out.notes.push(`[${files.length} attachment(s) not included — attachments need a signed-in account]`);
+    files.slice(0, WEBCHAT_ATTACHMENTS_MAX).forEach((f, index) => {
+      out.rejected.push({ index, name: displayName(asRecord(f).name), reason: 'sign_in_required' });
+    });
     return out;
   }
-  for (const entry of files.slice(0, WEBCHAT_ATTACHMENTS_MAX)) await loadUpload(workspace, userId, entry, budget, out);
+  for (const [index, entry] of files.slice(0, WEBCHAT_ATTACHMENTS_MAX).entries()) {
+    await loadUpload(workspace, userId, entry, index, budget, out);
+  }
   const extra = files.length - WEBCHAT_ATTACHMENTS_MAX;
-  if (extra > 0) out.notes.push(`[${extra} more attachment(s) not included — at most ${WEBCHAT_ATTACHMENTS_MAX} per message]`);
+  if (extra > 0) {
+    out.notes.push(`[${extra} more attachment(s) not included — at most ${WEBCHAT_ATTACHMENTS_MAX} per message]`);
+    out.rejected.push({ index: WEBCHAT_ATTACHMENTS_MAX, name: `${extra} more`, reason: 'too_many' });
+  }
   return out;
 }

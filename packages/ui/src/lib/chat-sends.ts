@@ -9,10 +9,22 @@
  * to the conversation it came from.
  */
 
+import type { Attachment } from './attachments';
+
 /** What the user sent, as needed to put it back in the composer. */
 export interface SentDraft {
   text: string;
   files?: Array<{ path: string; name: string }>;
+  /** Picked size and kind per file (same order), kept locally for limit hints. */
+  fileMeta?: Array<{ size?: number; isImage?: boolean }>;
+  /** Files the server could not use, by position in `files`, with its reason. */
+  rejected?: Array<{ index: number; reason: string }>;
+  /**
+   * The composer's settled chips, exactly as left when switching chats
+   * (failed ones included, with their bytes for retry). Memory only; cleared
+   * with the account.
+   */
+  parked?: Attachment[];
 }
 
 export interface PendingSend {
@@ -55,12 +67,12 @@ export class SendTracker {
     return send;
   }
 
-  /** The server refused the message: keep its draft for its conversation. */
-  refuse(clientMsgId: unknown): PendingSend | null {
+  /** The server refused the message: keep its draft (and which files it rejected) for its conversation. */
+  refuse(clientMsgId: unknown, rejected?: Array<{ index: number; reason: string }>): PendingSend | null {
     const send = typeof clientMsgId === 'string' ? this.pending.get(clientMsgId) : undefined;
     if (!send) return null;
     this.pending.delete(send.clientMsgId);
-    this.drafts.set(send.sessionKey, send.draft);
+    this.drafts.set(send.sessionKey, rejected?.length ? { ...send.draft, rejected } : send.draft);
     return send;
   }
 

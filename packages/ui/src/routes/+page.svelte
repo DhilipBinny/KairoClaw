@@ -6,6 +6,7 @@
     getMessages,
     getIsStreaming,
     getIsBusy,
+    getChatLimits,
     getError,
     getThinkingLabel,
     clearError,
@@ -28,10 +29,30 @@
   import { logout, getUser } from '$lib/stores/auth.svelte';
   import { uploadFile } from '$lib/api';
   import { getAccountEpoch, getBoundApiKey, onAccountReset } from '$lib/account';
-  import { runUploadBatch } from '$lib/upload-batch';
+  import { UploadQueue } from '$lib/upload-batch';
+  import {
+    addFiles, completeUpload, failUpload, removeAttachment, retryAttachment, readyFiles, readyFileMeta, fromDraft, composerBlock,
+    type Attachment, type UploadJob,
+  } from '$lib/attachments';
   import { goto } from '$app/navigation';
   import * as ws from '$lib/ws';
-  import { NARROW_SCREEN_QUERY } from '$lib/constants';
+  import {
+    NARROW_SCREEN_QUERY,
+    UPLOAD_CONCURRENCY,
+    COMPOSER_UPLOADING_MESSAGE,
+    COMPOSER_FAILED_FILE_MESSAGE,
+    COMPOSER_IMAGES_MESSAGE,
+    composerTooManyMessage,
+    composerTooLongMessage,
+  } from '$lib/constants';
+
+  const COMPOSER_MESSAGES = {
+    uploading: COMPOSER_UPLOADING_MESSAGE,
+    failed: COMPOSER_FAILED_FILE_MESSAGE,
+    tooMany: composerTooManyMessage,
+    tooLong: composerTooLongMessage,
+    images: COMPOSER_IMAGES_MESSAGE,
+  };
 
   let messages = $derived(getMessages());
   let isStreaming = $derived(getIsStreaming());
@@ -50,16 +71,17 @@
   let editable = $derived(selection.status === 'ready' && selection.writable && selection.historyLoaded && !isBusy);
 
   // Switching chats takes the composer's contents along to the chat left
-  // behind. Uploads still running are cancelled: they belong to that chat,
-  // and the batch addresses chips by position, so the list must not shift.
+  // behind. Uploads still running are cancelled: they belong to that chat.
   $effect(() => {
     setComposerSource(() => {
-      const files = pendingFiles.filter((f) => f.path && !f.error).map((f) => ({ path: f.path!, name: f.name }));
+      // Settled chips go with the draft as they are, failed ones included, so
+      // returning shows the same blocked state; uploads still running are dropped.
+      const parked = attachments.filter((a) => a.status !== 'uploading');
       const text = inputText;
       inputText = '';
       cancelUploads();
-      if (!text.trim() && files.length === 0) return null;
-      return { text, ...(files.length ? { files } : {}) };
+      if (!text.trim() && parked.length === 0) return null;
+      return { text, files: readyFiles(parked), ...(parked.length ? { parked } : {}) };
     });
     return () => setComposerSource(null);
   });
@@ -67,11 +89,11 @@
   // A message the server refused comes back into the composer of its own
   // chat. While the user is typing something new it stays saved for later.
   $effect(() => {
-    if (!getHasRestoredDraft() || inputText.trim() || pendingFiles.length > 0) return;
+    if (!getHasRestoredDraft() || inputText.trim() || attachments.length > 0) return;
     const draft = takeRestoredDraft();
     if (!draft) return;
     inputText = draft.text;
-    pendingFiles = (draft.files ?? []).map((f) => ({ name: f.name, path: f.path, uploading: false }));
+    attachments = draft.parked ?? fromDraft(draft.files ?? [], draft.rejected, draft.fileMeta);
   });
 
   let inputText = $state('');
@@ -104,56 +126,68 @@
   function handleWindowKeydown(e: KeyboardEvent) {
     if (e.key === 'Escape') closeDrawerIfNarrow();
   }
-  let pendingFiles: Array<{ file?: File; path?: string; name: string; uploading: boolean; error?: string }> = $state([]);
+  let attachments: Attachment[] = $state([]);
+  let limits = $derived(getChatLimits());
+  // Why the composer's contents can't be sent yet ('' when there is nothing to send).
+  let composerBlockReason = $derived(composerBlock(inputText, attachments, limits, COMPOSER_MESSAGES));
 
-  // Uploads belong to the account that picked the files. Sign-out or leaving
-  // the page cancels them, and every request carries that account's key.
-  let uploadAbort = new AbortController();
+  // Uploads belong to the account that picked the files and to this chat.
+  // Sign-out, leaving the page or switching chats cancels them; removing a
+  // file cancels only its own. Every request carries that account's key.
+  let uploadEpoch = getAccountEpoch();
+  let uploadKey: string | null = null;
+  const uploads = new UploadQueue<{ filePath: string }>(UPLOAD_CONCURRENCY, {
+    upload: (job, signal) => uploadFile(job.file, { signal, apiKey: uploadKey! }),
+    // Still attached, same attempt, still uploading, same account.
+    isCurrent: (job) =>
+      uploadEpoch === getAccountEpoch() &&
+      attachments.some((a) => a.id === job.id && a.attempt === job.attempt && a.status === 'uploading'),
+    onSuccess: (job, result) => { attachments = completeUpload(attachments, job, result.filePath); },
+    onFailure: (job, err) => { attachments = failUpload(attachments, job, (err as Error).message); },
+  });
+
   function cancelUploads() {
-    uploadAbort.abort();
-    uploadAbort = new AbortController();
-    pendingFiles = [];
+    uploads.cancelAll();
+    attachments = [];
   }
 
-  async function handleFileSelect(e: Event) {
-    const input = e.target as HTMLInputElement;
-    if (!input.files?.length) return;
-    const files = Array.from(input.files);
-    input.value = '';
-    const { signal } = uploadAbort;
-    const epoch = getAccountEpoch();
+  function startUploads(jobs: UploadJob[]) {
     const apiKey = getBoundApiKey(localStorage);
     if (!apiKey) return; // the stored key is no longer this view's account
-    await runUploadBatch(files, {
-      upload: (file) => uploadFile(file, { signal, apiKey }),
-      isStale: () => signal.aborted || epoch !== getAccountEpoch(),
-      onStart: (file) => {
-        pendingFiles = [...pendingFiles, { file, name: file.name, uploading: true }];
-        return pendingFiles.length - 1;
-      },
-      onSuccess: (idx, result) => {
-        pendingFiles = pendingFiles.map((f, i) => (i === idx ? { ...f, path: result.filePath, uploading: false } : f));
-      },
-      onFailure: (idx, err) => {
-        pendingFiles = pendingFiles.map((f, i) => (i === idx ? { ...f, uploading: false, error: (err as Error).message } : f));
-      },
-    });
+    uploadKey = apiKey;
+    uploadEpoch = getAccountEpoch();
+    uploads.add(jobs);
   }
 
-  function removeFile(idx: number) {
-    pendingFiles = pendingFiles.filter((_, i) => i !== idx);
+  function handleFileSelect(e: Event) {
+    const input = e.target as HTMLInputElement;
+    if (!input.files?.length) return;
+    const added = addFiles(attachments, Array.from(input.files));
+    input.value = '';
+    attachments = added.list;
+    startUploads(added.jobs);
+  }
+
+  function removeFile(id: string) {
+    attachments = removeAttachment(attachments, id);
+    uploads.cancel(id);
+  }
+
+  function retryFile(id: string) {
+    const retried = retryAttachment(attachments, id);
+    if (!retried) return;
+    attachments = retried.list;
+    startUploads([retried.job]);
   }
 
   function handleSend() {
-    const text = inputText.trim();
-    if ((!text && pendingFiles.length === 0) || isBusy) return;
-    const uploadedFiles = pendingFiles
-      .filter(f => f.path && !f.uploading && !f.error)
-      .map(f => ({ path: f.path!, name: f.name }));
-    const sent = sendMessage(text || (uploadedFiles.length > 0 ? 'Please analyze the attached file(s).' : ''), uploadedFiles.length > 0 ? uploadedFiles : undefined);
+    // One rule for click and Enter: nothing half-uploaded, failed or over a limit.
+    if (composerBlockReason !== null || isBusy) return;
+    const files = readyFiles(attachments);
+    const sent = sendMessage(inputText.trim(), files.length > 0 ? files : undefined, readyFileMeta(attachments));
     if (!sent) return; // keep the draft; the reason is shown above the composer
     inputText = '';
-    pendingFiles = [];
+    attachments = [];
     if (inputRef) {
       inputRef.style.height = 'auto';
     }
@@ -193,6 +227,8 @@
   }
 
   function handleKeydown(e: KeyboardEvent) {
+    // Enter that confirms an input-method composition (e.g. Japanese, Chinese) is not a send.
+    if (e.isComposing || e.keyCode === 229) return;
     if (e.key === 'Enter' && !e.shiftKey) {
       e.preventDefault();
       handleSend();
@@ -361,22 +397,28 @@
           <button class="btn btn-sm" onclick={() => { newChat(); inputRef?.focus(); }}>Start new chat</button>
         </div>
       {/if}
-      {#if pendingFiles.length > 0}
+      {#if attachments.length > 0}
         <div class="file-preview-bar">
-          {#each pendingFiles as pf, idx}
-            <div class="file-chip" class:uploading={pf.uploading} class:error={!!pf.error}>
+          {#each attachments as pf (pf.id)}
+            <div class="file-chip" class:uploading={pf.status === 'uploading'} class:error={pf.status === 'failed'}>
               <span class="file-chip-name">{pf.name}</span>
-              {#if pf.uploading}
+              {#if pf.status === 'uploading'}
                 <span class="file-chip-status"><span class="spinner-sm"></span></span>
-              {:else if pf.error}
-                <span class="file-chip-status" title={pf.error}>!</span>
+              {:else if pf.status === 'failed'}
+                <span class="file-chip-status file-chip-error" title={pf.error}>{pf.error || 'Upload failed'}</span>
+                {#if pf.file}
+                  <button class="file-chip-remove" onclick={() => retryFile(pf.id)} aria-label={`Retry ${pf.name}`} title="Retry">&#8635;</button>
+                {/if}
               {:else}
                 <span class="file-chip-status">OK</span>
               {/if}
-              <button class="file-chip-remove" onclick={() => removeFile(idx)} aria-label="Remove file">&times;</button>
+              <button class="file-chip-remove" onclick={() => removeFile(pf.id)} aria-label={`Remove ${pf.name}`}>&times;</button>
             </div>
           {/each}
         </div>
+      {/if}
+      {#if composerBlockReason}
+        <div class="composer-hint" role="status">{composerBlockReason}</div>
       {/if}
       <div class="chat-input-wrapper">
         <input
@@ -423,7 +465,7 @@
           <button
             class="chat-send-btn"
             onclick={handleSend}
-            disabled={!canSend || (!inputText.trim() && pendingFiles.filter(f => f.path).length === 0)}
+            disabled={!canSend || composerBlockReason !== null}
             aria-label="Send message"
           >
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -882,5 +924,16 @@
       border: none;
       cursor: pointer;
     }
+  }
+  .composer-hint {
+    font-size: 0.8rem;
+    color: var(--text-muted, #888);
+    padding: 0 0.75rem 0.25rem;
+  }
+  .file-chip-error {
+    max-width: 16rem;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
 </style>

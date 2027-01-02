@@ -27,3 +27,19 @@ export const HISTORY_LOAD_FAILED_MESSAGE = 'Could not load this chat. Try again.
 
 /** Matches the layout breakpoint below which the chat list becomes an overlay drawer. */
 export const NARROW_SCREEN_QUERY = '(max-width: 768px)';
+
+/** Why the server could not use an attached file, as shown on its chip. */
+export const FILE_REJECTION_MESSAGES: Record<string, string> = {
+  unavailable: 'This file is no longer available. Remove it or attach it again.',
+  too_many: 'Too many files for one message.',
+  sign_in_required: 'Sign in to attach files.',
+  image_limit: 'Too many or too large images for one message. Remove this image or send it separately.',
+};
+/** Most uploads running at once from one file selection. */
+export const UPLOAD_CONCURRENCY = 3;
+/** Why the composer can't send yet. */
+export const COMPOSER_UPLOADING_MESSAGE = 'Waiting for files to finish uploading.';
+export const COMPOSER_FAILED_FILE_MESSAGE = 'Retry or remove the files that failed to upload.';
+export const composerTooManyMessage = (max: number): string => `At most ${max} files per message.`;
+export const COMPOSER_IMAGES_MESSAGE = 'Too many or too large images for one message. Remove some or send them separately.';
+export const composerTooLongMessage = (max: number): string => `Message is too long (max ${max.toLocaleString('en-US')} characters).`;
