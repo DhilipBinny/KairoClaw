@@ -1,7 +1,7 @@
 import { describe, it, expect, vi } from 'vitest';
 import type { GatewayConfig } from '@agw/types';
 import type { SessionRow } from '@agw/memory-engine';
-import { handleSlashCommand, type SlashCommandContext } from '../slash-commands.js';
+import { handleSlashCommand, type SessionListEntry, type SlashCommandContext } from '../slash-commands.js';
 import { SESSIONS_PRIVATE_ACCOUNT_REQUIRED_TEXT } from '../constants.js';
 
 const row = (id: string, chatId: string, input: number, output: number): SessionRow => ({
@@ -26,13 +26,30 @@ describe('/sessions', () => {
     expect(result?.text).toBe(SESSIONS_PRIVATE_ACCOUNT_REQUIRED_TEXT);
   });
 
-  it('renders only the sessions the host-bound capability returns', async () => {
-    const own = row('own', 'telegram:111', 10, 5);
-    const listVisibleSessions = vi.fn().mockResolvedValue([own]);
+  it('renders channel, date in the agent timezone, title and turns for each session', async () => {
+    const entry: SessionListEntry = { channel: 'telegram', title: 'generate a fox image', turns: 5, updatedAt: '2027-01-02T01:40:00.000Z' };
+    const config = { model: { primary: 'test/model' }, agent: { timezone: 'Asia/Singapore' } } as GatewayConfig;
 
-    const result = await handleSlashCommand('/sessions', '', baseContext({ listVisibleSessions }));
+    const result = await handleSlashCommand('/sessions', '', baseContext({ config, listVisibleSessions: vi.fn().mockResolvedValue([entry]) }));
 
-    expect(result?.text).toBe('**Active Sessions** (1)\n- `telegram:telegram:111` — 2 turns, 15 tokens');
+    expect(result?.text).toBe('**Your Sessions** (1)\n- Telegram · 2 Jan 09:40 — "generate a fox image" (5 turns)');
+  });
+
+  it('shows dates in UTC when the configured timezone is invalid', async () => {
+    const entry: SessionListEntry = { channel: 'whatsapp', title: '', turns: 1, updatedAt: '2027-01-02T01:40:00.000Z' };
+    const config = { model: { primary: 'test/model' }, agent: { timezone: 'Not/AZone' } } as GatewayConfig;
+
+    const result = await handleSlashCommand('/sessions', '', baseContext({ config, listVisibleSessions: vi.fn().mockResolvedValue([entry]) }));
+
+    expect(result?.text).toBe('**Your Sessions** (1)\n- WhatsApp · 2 Jan 01:40 (1 turn)');
+  });
+
+  it('shows an unknown channel as stored and leaves out an unreadable date', async () => {
+    const entry: SessionListEntry = { channel: 'slack', title: 'hi', turns: 2, updatedAt: 'not-a-date' };
+
+    const result = await handleSlashCommand('/sessions', '', baseContext({ listVisibleSessions: vi.fn().mockResolvedValue([entry]) }));
+
+    expect(result?.text).toBe('**Your Sessions** (1)\n- slack — "hi" (2 turns)');
   });
 
   it('reports no sessions when the caller has none', async () => {
@@ -40,6 +57,6 @@ describe('/sessions', () => {
 
     const result = await handleSlashCommand('/sessions', '', baseContext({ listVisibleSessions }));
 
-    expect(result?.text).toBe('**Active Sessions** (0)\nNone');
+    expect(result?.text).toBe('**Your Sessions** (0)\nNone');
   });
 });
