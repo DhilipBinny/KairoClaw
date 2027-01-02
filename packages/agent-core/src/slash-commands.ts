@@ -16,15 +16,31 @@ import {
   type MessageStore,
   type CompactionResult,
 } from './compaction.js';
+import { SESSION_CHANNEL_LABELS, SESSION_LIST_FALLBACK_TIMEZONE, SESSIONS_PRIVATE_ACCOUNT_REQUIRED_TEXT } from './constants.js';
 
 // ── Session store interface (subset of SessionRepository) ────
 export interface SessionLister {
-  listByTenant(tenantId: string, limit?: number): Promise<SessionRow[]>;
   /** Read-modify-write metadata under the session's lock; `touch` marks it as chat activity. */
   mutateMetadata(id: string, mutate: (meta: Record<string, unknown>) => void, opts?: { touch?: boolean }): Promise<unknown>;
 }
 
+/** Images charged to an account today (UTC), including calls in flight, and its daily limit. */
+export interface DailyImageCount {
+  count: number;
+  limit: number;
+}
+
 /** Context needed by slash command handlers. */
+/** One row of a `/sessions` reply, already limited to what the caller may see. */
+export interface SessionListEntry {
+  channel: string;
+  /** Saved title or the start of the first message; empty when there is none. */
+  title: string;
+  turns: number;
+  /** ISO timestamp of the last activity. */
+  updatedAt: string;
+}
+
 export interface SlashCommandContext {
   messageStore: MessageStore;
   sessionStore: SessionLister;
@@ -33,6 +49,17 @@ export interface SlashCommandContext {
   tenantId: string;
   userId?: string;
   callLLM?: CallLLMFn;
+  /**
+   * Sessions the verified caller may see, already bound by the host to the
+   * tenant and the caller's account. Absent means `/sessions` is refused.
+   */
+  listVisibleSessions?: () => Promise<SessionListEntry[]>;
+  /**
+   * The verified private caller's image count today (UTC) against their daily
+   * limit, bound by the host. Absent (groups, scheduled and unlinked callers)
+   * or failing means `/status` leaves the line out.
+   */
+  imageUsageToday?: () => Promise<DailyImageCount | null>;
   /**
    * Host-provided compaction for `/compact`, carrying the database, memory
    * scope and session-memory coverage. Without it `/compact` runs a bare
@@ -84,23 +111,7 @@ export async function handleSlashCommand(
   }
 
   if (action === 'status') {
-    const messages = await messageStore.listBySession(session.id);
-    const tokenEst = estimateMessageTokens(messages);
-    const modelName = config.model?.primary || 'default';
-    const compaction = await needsCompaction(session.id, modelName, messageStore, config);
-    return {
-      text:
-        `**Session Status**\n` +
-        `- Key: ${session.channel}:${session.chat_id ?? 'main'}\n` +
-        `- Session: ${session.id.slice(0, 8)}\n` +
-        `- Turns: ${session.turns}\n` +
-        `- Messages: ${messages.length}\n` +
-        `- Tokens (est): ${tokenEst.toLocaleString()}\n` +
-        `- Tokens: ${(session.input_tokens || 0).toLocaleString()} in / ${(session.output_tokens || 0).toLocaleString()} out\n` +
-        `- Model: ${modelName}\n` +
-        `- Compaction: ${compaction.needed ? 'needed' : 'ok'}\n` +
-        `- Updated: ${session.updated_at}`,
-    };
+    return { text: await formatStatus(context) };
   }
 
   if (action === 'stop') {
@@ -165,22 +176,78 @@ export async function handleSlashCommand(
         `- \`/status\` — Show session status\n` +
         `- \`/model [provider/model]\` — Switch model\n` +
         `- \`/compact\` — Force context compaction\n` +
-        `- \`/sessions\` — List active sessions\n` +
+        `- \`/sessions\` — List your sessions (private chat)\n` +
         `- \`/stop\` — Stop current generation\n` +
         `- \`/help\` — Show this help`,
     };
   }
 
   if (action === 'sessions') {
-    const sessions = await sessionStore.listByTenant(context.tenantId);
-    const lines = sessions.map((s) => {
-      const totalTokens = (s.input_tokens || 0) + (s.output_tokens || 0);
-      return `- \`${s.channel}:${s.chat_id ?? 'main'}\` — ${s.turns || 0} turns, ${totalTokens} tokens`;
-    });
-    return {
-      text: `**Active Sessions** (${sessions.length})\n${lines.join('\n') || 'None'}`,
-    };
+    if (!context.listVisibleSessions) return { text: SESSIONS_PRIVATE_ACCOUNT_REQUIRED_TEXT };
+    return { text: formatSessionList(await context.listVisibleSessions(), context.config.agent?.timezone) };
   }
 
   return null;
+}
+
+/** Render the `/sessions` reply: channel, last activity, title and turn count per session. */
+function formatSessionList(sessions: SessionListEntry[], timezone: string | undefined): string {
+  const when = sessionDateFormat(timezone);
+  const lines = sessions.map((s) => {
+    const channel = SESSION_CHANNEL_LABELS[s.channel] ?? s.channel;
+    const date = Number.isNaN(Date.parse(s.updatedAt)) ? '' : ` · ${formatSessionDate(when, new Date(s.updatedAt))}`;
+    const title = s.title ? ` — "${s.title}"` : '';
+    return `- ${channel}${date}${title} (${s.turns} ${s.turns === 1 ? 'turn' : 'turns'})`;
+  });
+  return `**Your Sessions** (${sessions.length})\n${lines.join('\n') || 'None'}`;
+}
+
+/** Join the formatter's parts as "2 Jan 09:40", independent of locale punctuation. */
+function formatSessionDate(format: Intl.DateTimeFormat, date: Date): string {
+  const parts = format.formatToParts(date);
+  const part = (type: Intl.DateTimeFormatPartTypes) => parts.find((p) => p.type === type)?.value ?? '';
+  return `${part('day')} ${part('month')} ${part('hour')}:${part('minute')}`;
+}
+
+/** "2 Jan 09:40" in the agent's timezone, falling back to UTC when it is not a valid zone. */
+function sessionDateFormat(timezone: string | undefined): Intl.DateTimeFormat {
+  const options: Intl.DateTimeFormatOptions = { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' };
+  try {
+    return new Intl.DateTimeFormat('en-GB', { ...options, timeZone: timezone || SESSION_LIST_FALLBACK_TIMEZONE });
+  } catch {
+    return new Intl.DateTimeFormat('en-GB', { ...options, timeZone: SESSION_LIST_FALLBACK_TIMEZONE });
+  }
+}
+
+/** Render the `/status` reply; the image line appears only when the host can read it. */
+async function formatStatus(context: SlashCommandContext): Promise<string> {
+  const { messageStore, config, session } = context;
+  const messages = await messageStore.listBySession(session.id);
+  const tokenEst = estimateMessageTokens(messages);
+  const modelName = config.model?.primary || 'default';
+  const compaction = await needsCompaction(session.id, modelName, messageStore, config);
+  const images = await readImageUsage(context);
+  return (
+    `**Session Status**\n` +
+    `- Key: ${session.channel}:${session.chat_id ?? 'main'}\n` +
+    `- Session: ${session.id.slice(0, 8)}\n` +
+    `- Turns: ${session.turns}\n` +
+    `- Messages: ${messages.length}\n` +
+    `- Tokens (est): ${tokenEst.toLocaleString()}\n` +
+    `- Tokens: ${(session.input_tokens || 0).toLocaleString()} in / ${(session.output_tokens || 0).toLocaleString()} out\n` +
+    `- Model: ${modelName}\n` +
+    `- Compaction: ${compaction.needed ? 'needed' : 'ok'}\n` +
+    (images ? `- Images today: ${images.count}/${images.limit} (UTC)\n` : '') +
+    `- Updated: ${session.updated_at}`
+  );
+}
+
+/** The host's image count, or null if it is not offered or the read fails (the host logs the cause). */
+async function readImageUsage(context: SlashCommandContext): Promise<DailyImageCount | null> {
+  if (!context.imageUsageToday) return null;
+  try {
+    return await context.imageUsageToday();
+  } catch {
+    return null;
+  }
 }

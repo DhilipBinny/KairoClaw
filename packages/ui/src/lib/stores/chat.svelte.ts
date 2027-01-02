@@ -4,6 +4,8 @@
  */
 
 import * as ws from '$lib/ws';
+import type { DisplayAttachment } from '@agw/types';
+import { toHistoryMessages } from '$lib/chat-history';
 import { getAccountEpoch, getAccountId, onAccountReset, readSessionKey, saveSessionKey } from '$lib/account';
 import {
   CHAT_HISTORY_LIMIT,
@@ -26,30 +28,13 @@ import {
 import { SendTracker, type SentDraft } from '$lib/chat-sends';
 import { getSession } from '$lib/api';
 
-/** Parse media attachments from message metadata JSON (for history reload). */
-function parseMediaFromMetadata(metadata?: string): { media?: MediaAttachment[] } {
-  if (!metadata) return {};
-  try {
-    const parsed = JSON.parse(metadata);
-    if (Array.isArray(parsed.media) && parsed.media.length > 0) {
-      return { media: parsed.media as MediaAttachment[] };
-    }
-  } catch { /* ignore */ }
-  return {};
-}
+export type MediaAttachment = DisplayAttachment;
 
 export interface ToolCall {
   name: string;
   status: 'running' | 'done';
   args?: string[];
   preview?: string;
-}
-
-export interface MediaAttachment {
-  type: 'image' | 'audio' | 'video' | 'document';
-  fileName: string;
-  mimeType: string;
-  caption?: string;
 }
 
 export interface ChatMessage {
@@ -83,6 +68,7 @@ let _isStreaming: boolean = $state(false);
 let _selection: Selection = $state(beginSelection(DEFAULT_SESSION_KEY, null));
 let _connected: boolean = $state(false);
 let _error: string | null = $state(null);
+/** Whether the current error is a send refusal, which outlives later acknowledgements. */
 let _thinkingLabel: string | null = $state(null);
 let _currentRunId: string | null = $state(null);
 let _historyFailed: boolean = $state(false);
@@ -533,13 +519,7 @@ export function initChatListeners(): void {
       _historyId = null;
       markHistoryLoaded(_selection.id);
       const messages = msg.messages as Array<{ role: string; content: string; metadata?: string }>;
-      _messages = messages.map((m, i) => ({
-        id: `msg-${++_msgCounter}`,
-        role: m.role as 'user' | 'assistant',
-        content: m.content || '',
-        timestamp: Date.now() - (messages.length - i) * 1000,
-        ...parseMediaFromMetadata(m.metadata),
-      }));
+      _messages = toHistoryMessages(messages, () => `msg-${++_msgCounter}`);
     })
   );
 }
@@ -637,16 +617,7 @@ async function loadStoredHistory(sessionId: string): Promise<void> {
     if (!stillOpen()) return;
     _historyId = null;
     markHistoryLoaded(selectionId);
-    const rows = data.messages || [];
-    _messages = rows.map((m, i) => ({
-      id: `msg-${++_msgCounter}`,
-      dbId: m.id,
-      sessionId,
-      role: m.role as 'user' | 'assistant',
-      content: m.content || '',
-      timestamp: Date.now() - (rows.length - i) * 1000,
-      ...parseMediaFromMetadata(m.metadata),
-    }));
+    _messages = toHistoryMessages(data.messages || [], () => `msg-${++_msgCounter}`, { sessionId });
   } catch {
     // A failed read is not an empty chat: say so instead of showing nothing.
     if (stillOpen()) markHistoryFailed();

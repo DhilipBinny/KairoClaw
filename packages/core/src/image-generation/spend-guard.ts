@@ -48,6 +48,11 @@ export function startOfUtcDay(now: Date): string {
   return new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate())).toISOString();
 }
 
+/** Pending-count bucket for a tenant, user and UTC day. */
+function dailyBucketKey(tenantId: string, userId: string | undefined, dayStart: string): string {
+  return `${tenantId}|${userId ?? ''}|${dayStart}`;
+}
+
 export class ImageSpendGuard {
   private readonly pendingUsd = new Map<string, number>();
   private readonly pendingCount = new Map<string, number>();
@@ -96,20 +101,17 @@ export class ImageSpendGuard {
     const monthStart = startOfUtcMonth(now);
     const dayStart = startOfUtcDay(now);
     const monthKey = `${tenantId}|${monthStart}`;
-    const dayKey = `${tenantId}|${userId ?? ''}|${dayStart}`;
+    const dayKey = dailyBucketKey(tenantId, userId, dayStart);
     this.pruneExpired(tenantId, monthStart, dayStart);
-    const [month, today] = await Promise.all([
+    const [month, userCount] = await Promise.all([
       usage.totalsByProviderSuffixSince(tenantId, IMAGE_USAGE_PROVIDER_SUFFIX, monthStart),
-      userId
-        ? usage.totalsByProviderSuffixSince(tenantId, IMAGE_USAGE_PROVIDER_SUFFIX, dayStart, userId)
-        : Promise.resolve({ cost: 0, count: 0 }),
+      userId ? this.countToday(usage, tenantId, userId, dayStart) : Promise.resolve(0),
     ]);
 
     const committedUsd = month.cost + (this.pendingUsd.get(monthKey) ?? 0);
     if (committedUsd + estimateUsd > limits.monthlyCapUsd) {
       return { ok: false, reason: 'monthly_cap', message: 'The monthly image generation budget has been reached. Ask an admin to raise it.' };
     }
-    const userCount = today.count + (this.pendingCount.get(dayKey) ?? 0);
     if (userId && userCount >= limits.perUserDailyLimit) {
       return { ok: false, reason: 'daily_limit', message: 'You have reached your daily image limit. Try again tomorrow.' };
     }
@@ -117,6 +119,22 @@ export class ImageSpendGuard {
     this.pendingUsd.set(monthKey, (this.pendingUsd.get(monthKey) ?? 0) + estimateUsd);
     this.pendingCount.set(dayKey, (this.pendingCount.get(dayKey) ?? 0) + 1);
     return { ok: true, reservation: { tenantId, monthKey, dayKey, estimateUsd, admittedAt: now.toISOString() } };
+  }
+
+  /**
+   * The user's image count for the current UTC day exactly as the daily limit
+   * sees it: recorded images plus calls still in flight and failed-record holds.
+   * Reads only; reserves and releases nothing.
+   */
+  dailyUsage(usage: UsageTotalsReader, tenantId: string, userId: string): Promise<number> {
+    if (!userId) return Promise.resolve(0);
+    return this.withTenantLock(tenantId, () => this.countToday(usage, tenantId, userId, startOfUtcDay(this.now())));
+  }
+
+  /** Recorded plus pending images for the user since dayStart. Caller holds the tenant lock. */
+  private async countToday(usage: UsageTotalsReader, tenantId: string, userId: string, dayStart: string): Promise<number> {
+    const today = await usage.totalsByProviderSuffixSince(tenantId, IMAGE_USAGE_PROVIDER_SUFFIX, dayStart, userId);
+    return today.count + (this.pendingCount.get(dailyBucketKey(tenantId, userId, dayStart)) ?? 0);
   }
 
   /**
@@ -161,3 +179,6 @@ export class ImageSpendGuard {
     else this.pendingCount.delete(reservation.dayKey);
   }
 }
+
+/** One guard per process so every image call and every usage read share the in-flight reservations. */
+export const imageSpendGuard = new ImageSpendGuard();

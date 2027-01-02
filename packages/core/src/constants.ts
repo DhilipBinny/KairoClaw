@@ -130,6 +130,18 @@ export const CHAT_IMAGE_EXTENSIONS: Readonly<Record<string, string>> = {
   'image/png': 'png', 'image/jpeg': 'jpg', 'image/webp': 'webp', 'image/gif': 'gif',
 };
 export const DEFAULT_CHAT_IMAGE_MIME = 'image/jpeg';
+/** Extension (with its dot) an inbound channel file may keep in its server-generated name. */
+export const INBOUND_MEDIA_EXTENSION = /^\.[a-z0-9]{1,10}$/;
+/** Extension for an inbound file whose own extension is missing or unsafe. */
+export const INBOUND_MEDIA_FALLBACK_EXTENSION = '.bin';
+/** Saved inbound files are readable by the server user only. */
+export const INBOUND_MEDIA_FILE_MODE = 0o600;
+/** Workspace-relative paths shown to the agent in file previews are limited to these characters (scope keys use `:` and `@`). */
+export const PREVIEW_SAFE_REL_PATH = /^[\w\-./:@]+$/;
+/** File extensions of a Telegram document that is read as an image. */
+export const TELEGRAM_IMAGE_DOCUMENT_EXTENSIONS: readonly string[] = ['.jpg', '.jpeg', '.png', '.gif', '.webp'];
+/** Reply when a turn's saved file belongs to a scope the conversation no longer resolves to. */
+export const ATTACHMENT_SCOPE_CHANGED_REPLY = 'Your file could not be processed because your account link changed. Please send it again.';
 /** Most earlier images the agent is reminded of (with their saved paths) when history is loaded. */
 export const HISTORY_MEDIA_NOTES_MAX = 10;
 /** Most images from the previous turn shown to the model again on the next message. */
@@ -189,6 +201,21 @@ export const USAGE_DAYS_MAX = 366;
 /** Session list page size: default and upper bound for the `limit` query value. */
 export const SESSION_LIST_DEFAULT = 50;
 export const SESSION_LIST_MAX = 200;
+/** Most sessions the `/sessions` chat command lists. */
+export const SESSION_COMMAND_LIST_MAX = 20;
+/** Session title length in the dashboard and web chat sidebar. */
+export const SESSION_TITLE_MAX_CHARS = 80;
+/** Session title length in a `/sessions` chat reply, kept short for phone screens. */
+export const SESSION_COMMAND_TITLE_MAX_CHARS = 50;
+/** Channels of sub-agent and scheduled sessions, never shown in a session list. */
+export const HIDDEN_SESSION_CHANNELS: readonly string[] = ['internal', 'cron'];
+/** Channels where a person chats directly; only these can carry a private session-list caller. */
+export const INTERACTIVE_CHANNELS: readonly string[] = ['web', 'api', 'telegram', 'whatsapp'];
+/**
+ * Channels whose inbound user id is a trusted account id (set by auth or by
+ * the scheduler). Any other channel's sender id is matched only via sender links.
+ */
+export const ACCOUNT_ID_CHANNELS: readonly string[] = ['web', 'api', 'internal', 'cron', 'heartbeat'];
 
 /** Random bytes in an uploaded file name so two uploads never collide. */
 export const UPLOAD_NAME_RANDOM_BYTES = 6;
@@ -218,8 +245,6 @@ export const WEBCHAT_TEMPORARY_FAILURE_MESSAGE = 'Temporarily unavailable. Pleas
 export const WS_CLOSE_POLICY_VIOLATION = 1008;
 /** WebSocket close code when the server cannot safely continue a connection (RFC 6455 internal error). */
 export const WS_CLOSE_INTERNAL_ERROR = 1011;
-/** Longest client-chosen id a web chat message may carry for correlation. */
-export const CLIENT_MSG_ID_MAX_CHARS = 64;
 /** Reply to a web chat selection whose session key is malformed. */
 export const WEB_SELECTION_INVALID_KEY_MESSAGE = 'Invalid session key';
 /** Reply to a web chat selection of a session that is missing or not readable by the caller. */
@@ -228,6 +253,12 @@ export const WEB_SELECTION_NOT_FOUND_MESSAGE = 'Chat not found';
 export const WEB_SELECTION_READ_ONLY_MESSAGE = 'This chat is read-only. Start a new chat to continue.';
 /** Reply to a message for a different chat than the one the connection selected. */
 export const WEB_SELECTION_MISMATCH_MESSAGE = 'This message is for a different chat than the one open. Reopen the chat and try again.';
+/** Separator between file previews, notices and the user's text in one web chat turn. */
+export const WEBCHAT_NOTE_SEPARATOR = '\n\n';
+/** Reply to a web chat turn whose text or attachment previews match a blocking injection pattern. */
+export const WEBCHAT_INPUT_REJECTED = 'Message rejected: suspicious input pattern detected';
+/** Shape of the client's correlation id for one web chat send, echoed on its ack and pre-run refusals. */
+export const WEBCHAT_CLIENT_MSG_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
 
 /** Longest handoff from an automatically expired session shown in the next session's first prompt. */
 export const SESSION_HANDOFF_MAX_CHARS = 4_000;
@@ -249,3 +280,35 @@ export const SESSION_META_SCOPE_KEY = 'scopeKey';
 export const SESSION_META_HANDOFF_FROM = 'handoffFrom';
 /** Reply to /new or /reset when the previous session's handoff could not be discarded. */
 export const SESSION_RESET_INCOMPLETE_TEXT = 'The conversation was cleared, but the reset could not be completed. Please send /new again.';
+
+/** Longest caption sent with a reply attachment (Telegram and WhatsApp both cap captions at 1024). */
+export const REPLY_CAPTION_MAX_CHARS = 1024;
+/** Longest text chunk sent in one channel reply message (below Telegram's 4096 limit). */
+export const REPLY_TEXT_CHUNK_MAX_CHARS = 4000;
+/** Sent instead of a reply whose only content was attachments that could not be delivered. */
+export const REPLY_MEDIA_UNDELIVERED_TEXT = 'The attachment could not be sent. Please try again.';
+/** Largest attachment file read for delivery to a messaging channel (Telegram's bot upload limit). */
+export const REPLY_ATTACHMENT_MAX_BYTES = 50 * 1024 * 1024;
+/**
+ * File names the server's own media store writes (media/store.ts): a lowercase
+ * UUIDv4 from crypto.randomUUID() and an alphanumeric extension of up to 10 characters.
+ */
+export const MEDIA_STORE_FILE_NAME = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.[A-Za-z0-9]{1,10}$/;
+/** send_file refusal for a file outside the conversation's own folder (it could not be delivered). */
+export const SEND_FILE_OUTSIDE_SCOPE_ERROR = 'This file cannot be sent as an attachment. Only a regular file inside this conversation\'s own folder (scopes/<scope>/, sub-folders included), reached without symlinks and not hard-linked elsewhere, can be sent. Shared files can be read but not sent; copy the file into the conversation\'s folder first.';
+
+/**
+ * A markdown link or image: `[text](target)` or `![alt](target)`. The text and
+ * target classes exclude the `[ ] ( )` delimiters, so a failed match fails
+ * fast (no catastrophic backtracking on model output); targets may contain
+ * spaces (`[Q1 report](reports/Q1 report.docx)`).
+ */
+export const MARKDOWN_LINK_OR_IMAGE_RE = /!?\[[^\][]*\]\(([^)(\][]*)\)/g;
+/** Link targets kept in reply text sent to messaging channels; every other target is a local reference and is removed. */
+export const REPLY_KEPT_LINK_TARGET = /^(?:https?:\/\/|mailto:)/i;
+
+/** Errors for scheduled delivery to a messaging channel that is not connected. */
+export const SCHEDULED_CHANNEL_NOT_CONNECTED = {
+  telegram: 'Telegram channel is not connected',
+  whatsapp: 'WhatsApp not connected (status: disconnected)',
+} as const;

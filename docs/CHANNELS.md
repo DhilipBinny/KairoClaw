@@ -209,6 +209,25 @@ Authorization: Bearer <your-api-key>
 
 ---
 
+## Reply Attachments (Telegram and WhatsApp)
+
+Live replies and scheduled (cron) delivery send files the same way.
+
+- **Where attachments come from:** only the files a tool attached to the turn, such as `image_generate`, `send_file`, a browser screenshot or an HTTP plugin's saved media. A reply with no text but an attachment is delivered.
+- **Which files may be sent:** a regular file anywhere inside the folder of the conversation the turn ran in (`scopes/<scope>/`, sub-folders included), or a server-issued `<uuid>.<ext>` file in the media store (`<state dir>/media/`). A group conversation uses the group's folder, even when the sender is an admin. Everything else is refused and no bytes are sent: another user's or group's folder, `shared/`, the workspace root, any path through a symlinked file or folder, hard-linked files, files over 50 MB, and files elsewhere. The same check runs when a tool attaches the file, when `send_file` is called (it returns an error right away) and again when the bytes are read for sending.
+- **Text references never send files (compatibility change):** earlier versions sent any workspace file named in a markdown image or file link in the reply text (for example `![chart](reports/chart.png)`). That no longer happens. Simple markdown links and images (`[text](target)`, `![alt](target)`) whose target is not an `http(s)` or `mailto:` link are removed from the text, whatever the file type and even when the path has spaces (including `/api/v1/media/...` URLs). Other ways of writing a local reference, such as a bare path, are left as text. Web links and web images stay. To send a file, the agent uses `send_file` on a file in the conversation's folder, or a tool that attaches its output.
+- **Captions:** the reply text goes as the caption of the first attachment that can show one. Telegram shows captions on every media type. WhatsApp shows them on images, videos and documents, not on voice notes or audio, so the caption moves to the next attachment or is sent as a text message. Text past 1,024 characters follows as messages.
+- **Failures:** when no attachment can be delivered, the cleaned reply text is sent. If there is none, a short notice says the attachment could not be sent. File paths are never sent as text.
+- **Scheduled recipients:** scheduled output to Telegram or WhatsApp must name an explicit recipient (the delivery target's `to`). It is checked before the outbound policy and never falls back to the chat that was active last. A job without one is refused: the server log records a configuration error, and the job's delivery status shows the delivery failed.
+
+### Operator impact
+
+- **System jobs without a conversation scope** (cron jobs owned by no user) have no folder of their own, so they can no longer attach files from `shared/` or generated files saved outside a scope. Give the job an owner, or have the tool write into the owner's folder. HTTP plugin media in the media store still sends.
+- **Browser screenshots** are saved in the conversation's own `media/` folder (the group's in a group chat), never in `shared/media/`. A turn without a scope cannot save a screenshot.
+- **Links in older replies** that pointed at workspace files in simple markdown form are removed from the text. Nothing is backfilled.
+
+---
+
 ## Channel Comparison
 
 | Feature | Web Chat | Telegram | WhatsApp | API |

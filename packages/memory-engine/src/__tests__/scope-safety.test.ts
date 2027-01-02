@@ -11,6 +11,7 @@ import {
   isSafeScopeKey, resolveScopedFile, getScopedMemoryDir, ensureScopeDir, migrateScopesToUserUUID,
 } from '../scope.js';
 
+const TENANT = 'default';
 let ws: string;
 beforeEach(() => { ws = fs.mkdtempSync(path.join(os.tmpdir(), 'scope-')); });
 afterEach(() => { fs.rmSync(ws, { recursive: true, force: true }); });
@@ -53,7 +54,7 @@ describe('migrateScopesToUserUUID', () => {
 
     const res = await migrateScopesToUserUUID(ws, mockDb([
       { channel_type: 'telegram', sender_id: '123', user_id: 'uuid-1' },
-    ]));
+    ]), TENANT);
 
     expect(res.migrated).toBe(1);
     expect(fs.existsSync(path.join(scopes, 'uuid-1', 'memory', 'PROFILE.md'))).toBe(true);
@@ -71,7 +72,7 @@ describe('migrateScopesToUserUUID', () => {
     const res = await migrateScopesToUserUUID(ws, mockDb([
       { channel_type: 'telegram', sender_id: '../../sentinel', user_id: 'uuid-x' },
       { channel_type: 'telegram', sender_id: '999', user_id: '../../../sentinel' },
-    ]));
+    ]), TENANT);
 
     expect(res.migrated).toBe(0);
     expect(res.skipped).toBe(2);
