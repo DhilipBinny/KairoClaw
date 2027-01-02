@@ -58,6 +58,7 @@ import { createWhatsAppChannel } from './channels/whatsapp.js';
 import type { WhatsAppChannelInstance } from './channels/whatsapp.js';
 import type { AgentRunner } from './channels/types.js';
 import { checkOutboundAllowed } from './security/outbound.js';
+import { createScheduledDeliverer } from './cron/scheduled-delivery.js';
 import { migrateOutboundAllowlist } from './security/migrate-outbound.js';
 import { createModuleLogger, toAgwLogger, withTraceIdAsync } from './observability/logger.js';
 import { isGroupChatId, isSessionExpired } from './agent/session-lifecycle.js';
@@ -995,47 +996,13 @@ async function main(): Promise<void> {
 
       return { text: result.text ?? undefined, media: result.media };
     }),
-    deliverer: async (text, channel, to, media, ownerId) => {
-      // Outbound policy check for cron delivery
-      if ((channel === 'whatsapp' || channel === 'telegram') && to) {
-        const check = await checkOutboundAllowed(channel, to, config, db);
-        if (!check.allowed) {
-          throw new Error(`Delivery blocked by outbound policy: ${check.reason}`);
-        }
-      }
-      if (channel === 'telegram') {
-        if (!channelRegistry.telegram) {
-          throw new Error('Telegram channel is not connected');
-        }
-        if (media && media.length > 0) {
-          await channelRegistry.telegram.sendMediaToChat(media, text, to);
-        } else {
-          await channelRegistry.telegram.sendToChat(text, to);
-        }
-      } else if (channel === 'whatsapp') {
-        if (!channelRegistry.whatsapp) {
-          throw new Error('WhatsApp not connected (status: disconnected)');
-        }
-        if (media && media.length > 0) {
-          await channelRegistry.whatsapp.sendMediaToChat(media, text, to);
-        } else {
-          await channelRegistry.whatsapp.sendToChat(text, to);
-        }
-      } else if (channel === 'web') {
-        // Route to the cron's owner only — never fan a user's scheduled output
-        // out to every connected web client (#191). System-owned jobs (no
-        // owner) go to admin connections rather than everyone.
-        const msg = { type: 'cron.delivery', text, ts: Date.now() };
-        if (ownerId && ownerId !== 'system' && ownerId !== 'anonymous') {
-          broadcastToUser(ownerId, msg);
-        } else {
-          broadcastToAdmins(msg);
-        }
-      } else {
-        const cronLog = createModuleLogger('cron');
-        cronLog.warn({ channel }, 'Cron delivery skipped: unknown channel');
-      }
-    },
+    deliverer: createScheduledDeliverer({
+      checkOutbound: (channel, to) => checkOutboundAllowed(channel, to, config, db),
+      messaging: (channel) => channelRegistry[channel],
+      broadcastToUser,
+      broadcastToAdmins,
+      warn: (data, msg) => createModuleLogger('cron').warn(data, msg),
+    }),
   });
   // Registered once: each call resolves its own job from the run's session,
   // so variety jobs that run at the same time cannot remove or redirect it.
