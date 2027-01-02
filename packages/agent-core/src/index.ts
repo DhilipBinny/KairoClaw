@@ -44,6 +44,7 @@ export type { RoutingTier, RoutingResult } from './router.js';
 export { handleSlashCommand } from './slash-commands.js';
 export type {
   DailyImageCount,
+  SessionListEntry,
   SessionLister,
   SlashCommandContext,
   SlashCommandResult,

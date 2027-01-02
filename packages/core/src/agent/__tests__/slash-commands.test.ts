@@ -2,6 +2,7 @@ import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import type { GatewayConfig, InboundMessage } from '@agw/types';
 import { createTestDb, type TestDb } from '../../db/__tests__/test-db.js';
 import { SessionRepository, type SessionRow } from '../../db/repositories/session.js';
+import { MessageRepository } from '../../db/repositories/message.js';
 import { handleSlashCommand } from '../slash-commands.js';
 import { derivePrivateActor, type TurnIdentity } from '../private-actor.js';
 import { resolveTurnAccount } from '../../auth/turn-account.js';
@@ -33,6 +34,7 @@ beforeEach(async () => {
   await sessions.create({ id: 'owner-dm', tenantId: TENANT, userId: OWNER.id, channel: 'telegram', chatId: 'telegram:111' });
   await sessions.create({ id: 'admin-web', tenantId: TENANT, userId: ADMIN.id, channel: 'web', chatId: 'web:admin-secret' });
   await sessions.create({ id: 'group', tenantId: TENANT, channel: 'telegram', chatId: 'telegram:-100222' });
+  await db.run('UPDATE sessions SET turns = 1', []);
 });
 
 afterEach(() => db.close());
@@ -43,8 +45,47 @@ describe('/sessions caller verification', () => {
 
     const text = await runSessions({ userId: OWNER.id, user: OWNER }, inbound('telegram', 'telegram:111', '111'), session);
 
-    expect(text).toContain('**Active Sessions** (1)');
+    expect(text).toContain('**Your Sessions** (1)');
     expect(text).not.toContain('admin-secret');
+  });
+
+  it('lists only an admin\'s own sessions in a private chat', async () => {
+    const session = (await sessions.getById('admin-web'))!;
+
+    const text = await runSessions({ userId: ADMIN.id, user: ADMIN }, inbound('web', 'web:admin-secret', ADMIN.id), session);
+
+    expect(text).toContain('**Your Sessions** (1)\n- Web · ');
+  });
+
+  it('leaves out sessions with no turns', async () => {
+    await sessions.create({ id: 'owner-empty', tenantId: TENANT, userId: OWNER.id, channel: 'web', chatId: 'web:owner-empty' });
+    const session = (await sessions.getById('owner-dm'))!;
+
+    const text = await runSessions({ userId: OWNER.id, user: OWNER }, inbound('telegram', 'telegram:111', '111'), session);
+
+    expect(text).toContain('**Your Sessions** (1)\n- Telegram · ');
+  });
+
+  it('lists at most twenty sessions', async () => {
+    const ids = Array.from({ length: 25 }, (_, n) => `owner-extra-${n}`);
+    await Promise.all(ids.map((id) => sessions.create({ id, tenantId: TENANT, userId: OWNER.id, channel: 'web', chatId: `web:${id}` })));
+    await db.run('UPDATE sessions SET turns = 1', []);
+    const session = (await sessions.getById('owner-dm'))!;
+
+    const text = await runSessions({ userId: OWNER.id, user: OWNER }, inbound('telegram', 'telegram:111', '111'), session);
+
+    expect(text).toContain('**Your Sessions** (20)');
+  });
+
+  it('titles each session with the start of its first message', async () => {
+    const messages = new MessageRepository(db as never);
+    await messages.create({ sessionId: 'owner-dm', tenantId: TENANT, role: 'user', content: 'plan my trip to Kyoto' });
+    const session = (await sessions.getById('owner-dm'))!;
+
+    const text = await runSessions({ userId: OWNER.id, user: OWNER }, inbound('telegram', 'telegram:111', '111'), session);
+
+    expect(text).toContain('- Telegram · ');
+    expect(text).toContain('"plan my trip to Kyoto" (1 turn)');
   });
 
   it('does not resolve a messaging sender id that happens to equal an account id', async () => {

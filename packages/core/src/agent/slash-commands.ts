@@ -11,6 +11,8 @@ import type { GatewayConfig, DatabaseAdapter } from '@agw/types';
 import type { SessionActor, SessionRow } from '../db/repositories/session.js';
 import { SessionRepository } from '../db/repositories/session.js';
 import { MessageRepository } from '../db/repositories/message.js';
+import { SESSION_COMMAND_LIST_MAX, SESSION_COMMAND_TITLE_MAX_CHARS } from '../constants.js';
+import { sessionTitle } from './session-title.js';
 import { compactOnRequest } from './compaction.js';
 import { getDailyImageUsage } from '../image-generation/daily-usage.js';
 import { createModuleLogger } from '../observability/logger.js';
@@ -22,6 +24,7 @@ import {
   type MessageStore,
   type SessionLister,
   type DailyImageCount,
+  type SessionListEntry,
 } from '@agw/agent-core';
 
 export type { CallLLMFn } from '@agw/agent-core';
@@ -69,11 +72,23 @@ function repoToSessionLister(db: DatabaseAdapter): SessionLister {
   };
 }
 
-/** Session listing bound to the tenant and verified caller; undefined (deny) without one. */
+/**
+ * The verified caller's own sessions, bound to the tenant; undefined (deny)
+ * without a caller. Admins get their own list here too: the full tenant list
+ * belongs on the admin dashboard, not in a chat window.
+ */
 function boundSessionList(db: DatabaseAdapter, tenantId: string, actor: SessionActor | null | undefined) {
   if (!actor) return undefined;
-  const repo = new SessionRepository(db);
-  return () => repo.listVisible(tenantId, actor);
+  return async (): Promise<SessionListEntry[]> => {
+    const sessions = await new SessionRepository(db).listOwn(tenantId, actor.id, SESSION_COMMAND_LIST_MAX);
+    const firstMessages = await new MessageRepository(db).firstUserMessages(sessions.map((s) => s.id));
+    return sessions.map((s) => ({
+      channel: s.channel,
+      title: sessionTitle(s.metadata, firstMessages.get(s.id), SESSION_COMMAND_TITLE_MAX_CHARS),
+      turns: s.turns,
+      updatedAt: s.updated_at,
+    }));
+  };
 }
 
 /**
