@@ -93,7 +93,7 @@ The core of KairoClaw — a multi-round agent that calls LLMs, executes tools, a
 | `/status` | Show session stats (turns, tokens, model, compaction) |
 | `/compact` | Force context compaction |
 | `/model provider/model` | Switch active model |
-| `/sessions` | List all sessions with usage |
+| `/sessions` | In a private chat with a linked account: list your sessions (admins: all workspace chats) |
 | `/help` | List commands |
 | `/stop` | Acknowledge stop (generation continues server-side) |
 

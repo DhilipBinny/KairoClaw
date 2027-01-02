@@ -8,7 +8,7 @@
 export type { SlashCommandResult } from '@agw/agent-core';
 
 import type { GatewayConfig, DatabaseAdapter } from '@agw/types';
-import type { SessionRow } from '../db/repositories/session.js';
+import type { SessionActor, SessionRow } from '../db/repositories/session.js';
 import { SessionRepository } from '../db/repositories/session.js';
 import { MessageRepository } from '../db/repositories/message.js';
 import { compactOnRequest } from './compaction.js';
@@ -33,6 +33,8 @@ export interface SlashCommandContext {
   callLLM?: CallLLMFn;
   /** Memory scope of the chat; lets `/compact` use and maintain the session notes. */
   scopeKey?: string | null;
+  /** Verified private caller (see `derivePrivateActor`); without it `/sessions` is refused. */
+  actor?: SessionActor | null;
 }
 
 /**
@@ -58,9 +60,15 @@ function repoToMessageStore(db: DatabaseAdapter, workspace: string, scopeKey: st
 function repoToSessionLister(db: DatabaseAdapter): SessionLister {
   const repo = new SessionRepository(db);
   return {
-    listByTenant: (tenantId, limit) => repo.listByTenant(tenantId, limit),
     mutateMetadata: (id, mutate, opts) => repo.mutateMetadata(id, mutate, opts),
   };
+}
+
+/** Session listing bound to the tenant and verified caller; undefined (deny) without one. */
+function boundSessionList(db: DatabaseAdapter, tenantId: string, actor: SessionActor | null | undefined) {
+  if (!actor) return undefined;
+  const repo = new SessionRepository(db);
+  return () => repo.listVisible(tenantId, actor);
 }
 
 /**
@@ -73,7 +81,7 @@ export async function handleSlashCommand(
   text: string,
   context: SlashCommandContext,
 ): Promise<SlashCommandResult | null> {
-  const { db, config, session, tenantId, userId, callLLM, scopeKey } = context;
+  const { db, config, session, tenantId, userId, callLLM, scopeKey, actor } = context;
   return _handleSlashCommand(command, text, {
     messageStore: repoToMessageStore(db, config.agent?.workspace || '', scopeKey),
     sessionStore: repoToSessionLister(db),
@@ -82,6 +90,7 @@ export async function handleSlashCommand(
     tenantId,
     userId,
     callLLM,
+    listVisibleSessions: boundSessionList(db, tenantId, actor),
     compact: () => compactOnRequest(session.id, config.model.primary, db, config, callLLM, tenantId, scopeKey),
   });
 }
