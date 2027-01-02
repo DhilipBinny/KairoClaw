@@ -3,6 +3,8 @@ import path from 'node:path';
 import type { ToolRegistration } from '@agw/tool-platform';
 import type { ToolExecutionContext, MediaAttachment } from '@agw/types';
 import { scopedSafePath } from '@agw/tools-common';
+import { authorizeAttachment } from '../../media/reply-attachment.js';
+import { REPLY_ATTACHMENT_MAX_BYTES, SEND_FILE_OUTSIDE_SCOPE_ERROR } from '../../constants.js';
 
 export const messagingTools: ToolRegistration[] = [
   {
@@ -96,7 +98,7 @@ export const messagingTools: ToolRegistration[] = [
   {
     definition: {
       name: 'send_file',
-      description: 'Send a file from the workspace to the current chat as a document attachment. The file will be delivered via the channel the user is chatting on (Telegram, WhatsApp, or Web). Use this to share generated reports, exported data, or any file the user requests.',
+      description: 'Send a file to the current chat as an attachment. The file will be delivered via the channel the user is chatting on (Telegram, WhatsApp, or Web). Use this to share generated reports, exported data, or any file the user requests.\n\nOnly files inside this conversation\'s own folder (scopes/<scope>/, sub-folders included) can be sent. Shared files can be read but not sent as attachments: copy the file into the conversation\'s folder first.',
       parameters: {
         type: 'object',
         properties: {
@@ -132,9 +134,14 @@ export const messagingTools: ToolRegistration[] = [
         return { error: `Not a file: ${filePath}` };
       }
 
-      // 50MB limit
-      if (stat.size > 50 * 1024 * 1024) {
-        return { error: 'File too large (max 50MB)' };
+      if (stat.size > REPLY_ATTACHMENT_MAX_BYTES) {
+        return { error: `File too large (max ${REPLY_ATTACHMENT_MAX_BYTES / (1024 * 1024)}MB)` };
+      }
+
+      const scopeKey = typeof ctx.scopeKey === 'string' ? ctx.scopeKey : null;
+      const stateDir = ((ctx.config as { _stateDir?: string } | undefined)?._stateDir) || process.env.AGW_STATE_DIR || '';
+      if (!await authorizeAttachment({ filePath: resolved, scopeKey }, { workspace, stateDir })) {
+        return { error: SEND_FILE_OUTSIDE_SCOPE_ERROR };
       }
 
       const fileName = path.basename(resolved);

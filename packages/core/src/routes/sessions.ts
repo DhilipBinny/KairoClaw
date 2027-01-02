@@ -9,7 +9,8 @@ import { UsageRepository } from '../db/repositories/usage.js';
 import { invalidateSessionNotes, loadSessionMemoryState, withSessionExtraction } from '../agent/session-memory.js';
 import { getDb, getTenantId, assertSessionAccess, getConfig } from './utils.js';
 import type { ProgressBus } from '@agw/tool-platform';
-import { SESSION_LIST_DEFAULT, SESSION_LIST_MAX } from '../constants.js';
+import { SESSION_LIST_DEFAULT, SESSION_LIST_MAX, SESSION_TITLE_MAX_CHARS } from '../constants.js';
+import { sessionTitle } from '../agent/session-title.js';
 
 interface SessionRoutesOptions {
   /**
@@ -29,29 +30,12 @@ export const registerSessionRoutes: FastifyPluginAsync<SessionRoutesOptions> = a
     const repo = new SessionRepository(db);
     const requested = Number.parseInt(String((request.query as Record<string, unknown> | undefined)?.limit ?? ''), 10);
     const limit = requested >= 1 ? Math.min(requested, SESSION_LIST_MAX) : SESSION_LIST_DEFAULT;
-    // Internal/cron sessions (sub-agents, scheduled tasks) are hidden; non-admins see only their own.
-    const ownerOnly = request.user?.id && request.user.role !== 'admin' ? request.user.id : undefined;
-    const sessions = await repo.listByTenant(tenantId, limit, { excludeChannels: ['internal', 'cron'], userId: ownerOnly });
+    // Internal/cron sessions are hidden; non-admins see only their own; no user sees nothing.
+    const sessions = await repo.listVisible(tenantId, request.user, limit);
 
     // Batch-fetch first user message for all sessions (avoids N+1 query)
     const sessionIds = sessions.filter(s => s.turns > 0).map(s => s.id);
-    const firstMsgMap = new Map<string, string>();
-    if (sessionIds.length > 0) {
-      // Get first user message per session (compatible with both SQLite and PostgreSQL)
-      const placeholders = sessionIds.map(() => '?').join(',');
-      const rows = await db.query<{ session_id: string; content: string }>(
-        `SELECT m.session_id, m.content FROM messages m
-         INNER JOIN (
-           SELECT session_id, MIN(id) as min_id FROM messages
-           WHERE session_id IN (${placeholders}) AND role = 'user'
-           GROUP BY session_id
-         ) first ON m.id = first.min_id`,
-        sessionIds,
-      );
-      for (const row of rows) {
-        firstMsgMap.set(row.session_id, row.content);
-      }
-    }
+    const firstMsgMap = await new MessageRepository(db).firstUserMessages(sessionIds);
 
     // Fetch user names for display
     const userIds = [...new Set(sessions.map(s => s.user_id).filter(Boolean))] as string[];
@@ -72,19 +56,9 @@ export const registerSessionRoutes: FastifyPluginAsync<SessionRoutesOptions> = a
     const costMap = await usageRepo.costBySessionIds(sessionIds);
 
     const enriched = sessions.map((s) => {
-      const metadata = JSON.parse(s.metadata || '{}');
-      let title = metadata.title || '';
-
-      if (!title && s.turns > 0) {
-        const content = firstMsgMap.get(s.id);
-        if (content) {
-          title = content.slice(0, 80).replace(/\n/g, ' ');
-          if (content.length > 80) title += '...';
-        }
-      }
       return {
         ...s,
-        title,
+        title: sessionTitle(s.metadata, firstMsgMap.get(s.id), SESSION_TITLE_MAX_CHARS),
         user_name: s.user_id ? userNameMap.get(s.user_id) || null : null,
         cost_usd: costMap.get(s.id) ?? 0,
       };

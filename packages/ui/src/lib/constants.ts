@@ -1,5 +1,7 @@
 /** UI-wide constants. */
 
+/** Spacing between reloaded messages' synthetic timestamps, so history keeps its order. */
+export const HISTORY_TIMESTAMP_STEP_MS = 1000;
 /** localStorage key holding the signed-in account's API key. */
 export const API_KEY_STORAGE_KEY = 'agw_api_key';
 /** Pre-account-scoping localStorage key for the last open chat. Read once as a hint. */

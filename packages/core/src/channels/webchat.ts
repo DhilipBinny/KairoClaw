@@ -16,11 +16,14 @@ import type { AgentRunner } from './types.js';
 import { AgentQueue } from '../queue/index.js';
 import { SessionRepository } from '../db/repositories/session.js';
 import { MessageRepository } from '../db/repositories/message.js';
+import { sessionTitle } from '../agent/session-title.js';
+import { SESSION_TITLE_MAX_CHARS } from '../constants.js';
 import { resolveWebchatKey, revalidateWebchatUser, parseFrame, type WebchatKeyResult } from './webchat-identity.js';
 import { createModuleLogger, withTraceIdAsync, getTraceId } from '../observability/logger.js';
-import { sanitizeInput, INPUT_MAX_LENGTH, detectPromptInjection, prefixInjectionWarning } from '@agw/security';
+import { sanitizeInput, INPUT_MAX_LENGTH } from '@agw/security';
 import { getModelShortName, shouldShowModelIndicator } from './utils.js';
-import { prepareWebchatMedia } from './webchat-uploads.js';
+import { prepareScreenedWebTurn } from './webchat-screening.js';
+import { visibleHistory } from './webchat-history.js';
 import {
   WEBCHAT_ACCOUNT_CHANGED_MESSAGE,
   WEBCHAT_ACCOUNT_INVALID_MESSAGE,
@@ -29,7 +32,8 @@ import {
   WS_CLOSE_INTERNAL_ERROR,
   WS_CLOSE_POLICY_VIOLATION,
   WEB_SELECTION_MISMATCH_MESSAGE,
-  CLIENT_MSG_ID_MAX_CHARS,
+  WEBCHAT_CLIENT_MSG_ID_RE,
+  WEBCHAT_INPUT_REJECTED,
   WEBCHAT_FILE_ONLY_PROMPT,
   WEBCHAT_FILES_REJECTED_MESSAGE,
   WEBCHAT_ATTACHMENTS_MAX,
@@ -59,6 +63,14 @@ const clients = new Map<WebSocket, { sessionKey: string; clientId: string; role:
 // Per-user session scoping helpers live in webchat-session.ts (re-exported for existing callers).
 export { webChatId, sessionKeyFromWebChatId, isValidSessionKey, ownsWebSession } from './webchat-session.js';
 import { webChatId, sessionKeyFromWebChatId, isValidSessionKey, ownsWebSession, resolveWebSelection } from './webchat-session.js';
+
+/**
+ * The client's correlation id for one send, as an object to spread into the
+ * frames answering it; empty when absent or malformed.
+ */
+export function clientMsgIdField(raw: unknown): { clientMsgId?: string } {
+  return typeof raw === 'string' && WEBCHAT_CLIENT_MSG_ID_RE.test(raw) ? { clientMsgId: raw } : {};
+}
 
 const MAX_WS_CONNECTIONS = 50;
 
@@ -413,15 +425,9 @@ export const webchatPlugin: FastifyPluginAsync<WebchatPluginOptions> = async (ap
       }
       const limit = (msg.limit as number) || 50;
       const rows = await messageRepo.listBySession(session.id);
-      // Display projection: tool-result rows and empty assistant tool_use
-      // rows are part of the model's context (persisted for replay/
-      // compaction, #184) but are not chat bubbles — skip them so reloaded
-      // history matches what was shown live (tool calls appear as chips,
-      // not raw envelopes).
-      const visible = rows.filter((m) =>
-        m.role !== 'tool' && !(m.role === 'assistant' && typeof m.content === 'string' && !m.content.trim()),
-      );
-      const messages = visible.slice(-limit).map((m) => ({
+      // Display projection (see webchat-history.ts): reloaded history
+      // matches what was shown live, including attachment-only replies.
+      const messages = visibleHistory(rows, limit).map((m) => ({
         role: m.role,
         content: m.content?.slice(0, 5000),
         metadata: m.metadata ?? undefined,
@@ -490,9 +496,7 @@ export const webchatPlugin: FastifyPluginAsync<WebchatPluginOptions> = async (ap
             const senderSignedIn = userResolved;
             // Echoed on the acknowledgement and on any refusal, so the browser
             // can settle exactly this message (restore its draft, unlock).
-            const clientMsgId = typeof msg.clientMsgId === 'string' && msg.clientMsgId.length <= CLIENT_MSG_ID_MAX_CHARS
-              ? msg.clientMsgId
-              : undefined;
+            const { clientMsgId } = clientMsgIdField(msg.clientMsgId);
             const refuse = (message: string, key?: string): void => {
               safeSend({ type: 'chat.error', ...(key ? { sessionKey: key } : {}), clientMsgId, message, requestId });
             };
@@ -558,24 +562,15 @@ export const webchatPlugin: FastifyPluginAsync<WebchatPluginOptions> = async (ap
               return;
             }
 
-            // Prompt injection detection. A files-only message asks the model
-            // to look at them (no caption is shown).
-            let text = cleanText || WEBCHAT_FILE_ONLY_PROMPT;
-            const injection = detectPromptInjection(text);
-            if (injection.suspicious) {
-              log.warn({ patterns: injection.patterns, severity: injection.maxSeverity, requestId }, 'Prompt injection patterns detected (webchat)');
-              if (injection.maxSeverity === 'block') {
-                refuse('Message rejected: suspicious input pattern detected', sessionKey);
-                return;
-              }
-              text = prefixInjectionWarning(text, injection.patterns);
-            }
-
-            // Inline images and the signed-in user's own uploads. Images go to the
-            // model as images; other files become a text preview before the message.
-            let media: Awaited<ReturnType<typeof prepareWebchatMedia>>;
+            // Load the sender's media and screen the user's text together with
+            // attachment previews: both are model input. A files-only message
+            // asks the model to look at them (no caption is shown).
+            let turn: Awaited<ReturnType<typeof prepareScreenedWebTurn>>;
             try {
-              media = await prepareWebchatMedia(config.agent.workspace, senderSignedIn ? senderId : null, msg.images, msg.files);
+              turn = await prepareScreenedWebTurn(
+                config.agent.workspace, senderSignedIn ? senderId : null,
+                cleanText || WEBCHAT_FILE_ONLY_PROMPT, msg.images, msg.files,
+              );
             } catch (err) {
               log.error({ err: err instanceof Error ? err.message : String(err), requestId }, 'WebChat attachment preparation failed');
               refuse('Could not read the attached files', sessionKey);
@@ -583,24 +578,30 @@ export const webchatPlugin: FastifyPluginAsync<WebchatPluginOptions> = async (ap
             }
             // Browsers that name their messages get every unusable file named
             // back and nothing runs; older callers keep the inline notices.
-            if (clientMsgId && media.rejected.length > 0) {
+            if (clientMsgId && turn.rejected.length > 0) {
               safeSend({
                 type: 'chat.error', sessionKey, clientMsgId, requestId,
                 message: WEBCHAT_FILES_REJECTED_MESSAGE,
-                rejected: media.rejected,
+                rejected: turn.rejected,
               });
               return;
             }
-            const fullText = media.notes.length > 0 ? `${media.notes.join('\n\n')}\n\n${text}` : text;
+            if (turn.injection.suspicious) {
+              log.warn({ patterns: turn.injection.patterns, severity: turn.injection.maxSeverity, requestId }, 'Prompt injection patterns detected (webchat)');
+            }
+            if (turn.blocked) {
+              refuse(WEBCHAT_INPUT_REJECTED, sessionKey);
+              return;
+            }
 
             const inbound: InboundMessage = {
-              text: fullText,
+              text: turn.text,
               channel: 'web',
               chatId: webChatId(senderId, sessionKey),
               chatType: 'private',
               userId: senderId,
               senderName: 'User',
-              ...(media.images.length > 0 ? { images: media.images } : {}),
+              ...(turn.images.length > 0 ? { images: turn.images } : {}),
             };
 
             // The socket may have closed while the message was prepared; its
@@ -741,30 +742,13 @@ export const webchatPlugin: FastifyPluginAsync<WebchatPluginOptions> = async (ap
 
             // Batch-fetch first user message for titles
             const sIds = webSessions.map(s => s.id);
-            const titleMap = new Map<string, string>();
-            if (sIds.length > 0) {
-              const placeholders = sIds.map(() => '?').join(',');
-              const titleRows = await db.query<{ session_id: string; content: string }>(
-                `SELECT m.session_id, m.content FROM messages m
-                 INNER JOIN (
-                   SELECT session_id, MIN(id) as min_id FROM messages
-                   WHERE session_id IN (${placeholders}) AND role = 'user'
-                   GROUP BY session_id
-                 ) first ON m.id = first.min_id`,
-                sIds,
-              );
-              for (const row of titleRows) {
-                const text = row.content.slice(0, 80).replace(/\n/g, ' ');
-                titleMap.set(row.session_id, text.length < row.content.length ? text + '...' : text);
-              }
-            }
+            const firstMessages = await messageRepo.firstUserMessages(sIds);
 
             const list = webSessions
               .sort((a, b) => (b.updated_at || '').localeCompare(a.updated_at || ''))
               .map((s) => {
                 const chatKey = s.chat_id ? sessionKeyFromWebChatId(s.chat_id) : s.id;
-                const metadata = JSON.parse(s.metadata || '{}');
-                const title = metadata.title || titleMap.get(s.id) || '';
+                const title = sessionTitle(s.metadata, firstMessages.get(s.id), SESSION_TITLE_MAX_CHARS);
                 return {
                   id: s.id,
                   sessionKey: chatKey,
@@ -806,7 +790,14 @@ export const webchatPlugin: FastifyPluginAsync<WebchatPluginOptions> = async (ap
       } catch (e: unknown) {
         const errMsg = e instanceof Error ? e.message : String(e);
         log.error({ err: errMsg, type: msg.type, requestId }, 'WebChat message handler error');
-        safeSend({ type: 'error', message: 'Internal server error', requestId });
+        // Failures after chat.ack are reported as chat.error inside the run, so a
+        // chat.send failure here is still pre-run and belongs to that send.
+        // Sent as a refusal of that send, so the browser restores its draft.
+        if (msg.type === 'chat.send') {
+          safeSend({ type: 'chat.error', message: 'Internal server error', requestId, ...clientMsgIdField(msg.clientMsgId) });
+        } else {
+          safeSend({ type: 'error', message: 'Internal server error', requestId });
+        }
       }
       }); // withTraceIdAsync
     }

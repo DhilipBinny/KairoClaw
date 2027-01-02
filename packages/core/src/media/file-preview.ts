@@ -15,6 +15,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline';
+import { PREVIEW_SAFE_REL_PATH } from '../constants.js';
 
 /** Size thresholds in bytes. */
 const TINY_LIMIT = 10 * 1024;        // 10KB — read fully
@@ -29,16 +30,33 @@ const TEXT_EXTENSIONS = new Set([
   '.java', '.c', '.cpp', '.h', '.css', '.scss', '.svelte', '.vue',
 ]);
 
-/** Workspace-relative paths shown to the agent are limited to plain path characters. */
-const SAFE_REL_PATH = /^[\w\-./]+$/;
+
+/** The "saved at" line for a server-generated workspace-relative path, or null when it is not plain. */
+function savedLocation(relPath: string | undefined): string | null {
+  if (!relPath || !PREVIEW_SAFE_REL_PATH.test(relPath) || relPath.split('/').includes('..')) return null;
+  return `File saved at: ${relPath}`;
+}
 
 /**
  * Generate a preview string for an uploaded file.
  * The result is passed directly to the agent as the message text.
- * `relPath` (workspace-relative) is included for binary files so tools such as
- * image editing can open them.
+ * `fileName` is the sender's display name; `relPath` (the server-generated,
+ * workspace-relative path) is shown in every format so the agent can open
+ * the exact file even when two uploads share a name.
  */
 export async function generateFilePreview(
+  filePath: string,
+  fileName: string,
+  relPath?: string,
+): Promise<string> {
+  const preview = await buildFilePreview(filePath, fileName, relPath);
+  const location = savedLocation(relPath);
+  if (!location || preview.includes(location)) return preview;
+  const firstBreak = preview.indexOf('\n');
+  return firstBreak < 0 ? `${preview}\n${location}` : `${preview.slice(0, firstBreak)}\n${location}${preview.slice(firstBreak)}`;
+}
+
+async function buildFilePreview(
   filePath: string,
   fileName: string,
   relPath?: string,
@@ -90,7 +108,7 @@ export async function generateFilePreview(
 
   // Binary files — always metadata only
   if (!isText) {
-    const location = relPath && SAFE_REL_PATH.test(relPath) ? `File saved at: ${relPath}` : 'File saved to disk.';
+    const location = savedLocation(relPath) ?? 'File saved to disk.';
     return `[File received: ${fileName}]\nType: ${ext || 'unknown'} | Size: ${sizeStr}\n${location} Use \`read_file\` to examine contents if it's a readable format.`;
   }
 

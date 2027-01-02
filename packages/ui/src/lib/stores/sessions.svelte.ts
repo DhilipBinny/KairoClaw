@@ -65,7 +65,7 @@ export async function loadSessions(): Promise<void> {
 }
 
 /** Load messages for a specific session via REST API */
-export async function loadSessionMessages(sessionId: string): Promise<Array<{ role: string; content: string; metadata?: string }>> {
+export async function loadSessionMessages(sessionId: string): Promise<Array<{ id?: number; role: string; content: string; metadata?: string }>> {
   try {
     const data = await fetchSession(sessionId);
     return (data.messages || []).map((m) => ({
