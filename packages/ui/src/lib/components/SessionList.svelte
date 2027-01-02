@@ -1,10 +1,13 @@
 <script lang="ts">
   import { getSessions, loadSessions, type SessionInfo } from '$lib/stores/sessions.svelte';
-  import { setSessionKey, getCurrentSessionKey, loadHistory, clearMessages } from '$lib/stores/chat.svelte';
+  import { selectChat, newChat as startNewChat, getCurrentSessionId } from '$lib/stores/chat.svelte';
   import { renameSession, deleteSession } from '$lib/api';
 
+  /** Called after a chat is picked or started (the phone drawer closes on it). */
+  let { onpick }: { onpick?: () => void } = $props();
+
   let sessions = $derived(getSessions());
-  let currentKey = $derived(getCurrentSessionKey());
+  let currentId = $derived(getCurrentSessionId());
 
   let editingId: string | null = $state(null);
   let editValue: string = $state('');
@@ -12,15 +15,13 @@
 
   function selectSession(session: SessionInfo) {
     if (editingId) return; // Don't switch while editing
-    setSessionKey(session.sessionKey || session.id);
-    clearMessages();
-    loadHistory(session.id);
+    selectChat(session.sessionKey || session.id, session.id);
+    onpick?.();
   }
 
   function newChat() {
-    const key = `chat-${Date.now().toString(36)}`;
-    setSessionKey(key);
-    clearMessages();
+    startNewChat();
+    onpick?.();
   }
 
   function startEdit(e: Event, session: SessionInfo) {
@@ -58,11 +59,11 @@
     e.stopPropagation();
     if (confirm('Delete this session?')) {
       await deleteSession(session.id);
-      await loadSessions();
-      // If we deleted the current session, start a new one
-      if (currentKey === (session.sessionKey || session.id)) {
-        newChat();
+      // Leave a deleted open chat at once, before the list refreshes.
+      if (currentId === session.id) {
+        startNewChat();
       }
+      await loadSessions();
     }
   }
 
@@ -89,7 +90,8 @@
     {#each sessions as session (session.id)}
       <div
         class="session-item"
-        class:active={currentKey === (session.sessionKey || session.id)}
+        class:active={currentId === session.id}
+        aria-current={currentId === session.id ? 'true' : undefined}
         role="button"
         tabindex="0"
         onclick={() => selectSession(session)}

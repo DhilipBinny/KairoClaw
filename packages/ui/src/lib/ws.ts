@@ -218,20 +218,24 @@ function scheduleReconnect(): void {
 }
 
 /**
- * Send a frame as the account whose key is stored now. Dropped when the
- * socket belongs to another key or lifetime; if not connected it waits for a
- * connection opened with that same key.
+ * Send a frame as the account whose key is stored now. Returns false when it
+ * is declined outright (no key for this view, or the open socket belongs to
+ * another key). If not connected it waits for a connection opened with that
+ * same key; a failure there surfaces as `connection.lost` or `auth.error`.
  */
-export function send(msg: Record<string, unknown>): void {
+export function send(msg: Record<string, unknown>): boolean {
   const token = getToken();
+  if (token === null) return false;
   if (socket?.readyState === WebSocket.OPEN && isConnected) {
-    if (socketToken === token) socket.send(JSON.stringify(msg));
-    return;
+    if (socketToken !== token) return false;
+    socket.send(JSON.stringify(msg));
+    return true;
   }
   const life = lifetime;
   connect().then(() => {
     if (life === lifetime && socketToken === token && getToken() === token) socket?.send(JSON.stringify(msg));
   }).catch(() => {});
+  return true;
 }
 
 /**

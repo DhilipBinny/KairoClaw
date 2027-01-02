@@ -218,6 +218,16 @@ export const WEBCHAT_TEMPORARY_FAILURE_MESSAGE = 'Temporarily unavailable. Pleas
 export const WS_CLOSE_POLICY_VIOLATION = 1008;
 /** WebSocket close code when the server cannot safely continue a connection (RFC 6455 internal error). */
 export const WS_CLOSE_INTERNAL_ERROR = 1011;
+/** Longest client-chosen id a web chat message may carry for correlation. */
+export const CLIENT_MSG_ID_MAX_CHARS = 64;
+/** Reply to a web chat selection whose session key is malformed. */
+export const WEB_SELECTION_INVALID_KEY_MESSAGE = 'Invalid session key';
+/** Reply to a web chat selection of a session that is missing or not readable by the caller. */
+export const WEB_SELECTION_NOT_FOUND_MESSAGE = 'Chat not found';
+/** Reply to a message sent while a read-only chat is open. */
+export const WEB_SELECTION_READ_ONLY_MESSAGE = 'This chat is read-only. Start a new chat to continue.';
+/** Reply to a message for a different chat than the one the connection selected. */
+export const WEB_SELECTION_MISMATCH_MESSAGE = 'This message is for a different chat than the one open. Reopen the chat and try again.';
 
 /** Longest handoff from an automatically expired session shown in the next session's first prompt. */
 export const SESSION_HANDOFF_MAX_CHARS = 4_000;

@@ -5,11 +5,21 @@
   import {
     getMessages,
     getIsStreaming,
+    getIsBusy,
     getError,
     getThinkingLabel,
     clearError,
     sendMessage,
     stopGeneration,
+    getCanSend,
+    getSelection,
+    getIsConnected,
+    getHistoryFailed,
+    getHasRestoredDraft,
+    takeRestoredDraft,
+    setComposerSource,
+    retryOpenChat,
+    newChat,
     removeMessage,
     initChatListeners,
     type ChatMessage as ChatMessageType,
@@ -21,18 +31,80 @@
   import { runUploadBatch } from '$lib/upload-batch';
   import { goto } from '$app/navigation';
   import * as ws from '$lib/ws';
+  import { NARROW_SCREEN_QUERY } from '$lib/constants';
 
   let messages = $derived(getMessages());
   let isStreaming = $derived(getIsStreaming());
+  // Composer locked while a reply runs or a sent message awaits its answer.
+  let isBusy = $derived(getIsBusy());
   let error = $derived(getError());
   let thinkingLabel = $derived(getThinkingLabel());
+  let canSend = $derived(getCanSend());
+  let selection = $derived(getSelection());
+  let connected = $derived(getIsConnected());
+  let readOnly = $derived(selection.status === 'ready' && !selection.writable);
+  let historyFailed = $derived(getHistoryFailed());
+  // Either the switch or the read failed: offer Retry / Start new chat.
+  let openFailed = $derived(historyFailed || selection.status === 'failed');
+  // Message actions (retry, delete) only where this view may change the chat.
+  let editable = $derived(selection.status === 'ready' && selection.writable && selection.historyLoaded && !isBusy);
+
+  // Switching chats takes the composer's contents along to the chat left
+  // behind. Uploads still running are cancelled: they belong to that chat,
+  // and the batch addresses chips by position, so the list must not shift.
+  $effect(() => {
+    setComposerSource(() => {
+      const files = pendingFiles.filter((f) => f.path && !f.error).map((f) => ({ path: f.path!, name: f.name }));
+      const text = inputText;
+      inputText = '';
+      cancelUploads();
+      if (!text.trim() && files.length === 0) return null;
+      return { text, ...(files.length ? { files } : {}) };
+    });
+    return () => setComposerSource(null);
+  });
+
+  // A message the server refused comes back into the composer of its own
+  // chat. While the user is typing something new it stays saved for later.
+  $effect(() => {
+    if (!getHasRestoredDraft() || inputText.trim() || pendingFiles.length > 0) return;
+    const draft = takeRestoredDraft();
+    if (!draft) return;
+    inputText = draft.text;
+    pendingFiles = (draft.files ?? []).map((f) => ({ name: f.name, path: f.path, uploading: false }));
+  });
 
   let inputText = $state('');
   let messageContainer: HTMLDivElement | undefined = $state();
   let inputRef: HTMLTextAreaElement | undefined = $state();
   let fileInputRef: HTMLInputElement | undefined = $state();
-  let sidebarOpen = $state(true);
-  let pendingFiles: Array<{ file: File; path?: string; name: string; uploading: boolean; error?: string }> = $state([]);
+  // Phones start with the chat list closed so the conversation is visible.
+  let sidebarOpen = $state(typeof window === 'undefined' || !window.matchMedia(NARROW_SCREEN_QUERY).matches);
+  let sidebarToggleRef: HTMLButtonElement | undefined = $state();
+  // Tracks the breakpoint so the closed drawer can be taken out of tab order.
+  let narrow = $state(typeof window !== 'undefined' && window.matchMedia(NARROW_SCREEN_QUERY).matches);
+  $effect(() => {
+    const query = window.matchMedia(NARROW_SCREEN_QUERY);
+    const onChange = () => { narrow = query.matches; };
+    query.addEventListener('change', onChange);
+    return () => query.removeEventListener('change', onChange);
+  });
+
+  function isNarrow(): boolean {
+    return narrow;
+  }
+
+  /** On phones the list is an overlay: close it and return focus to its toggle. */
+  function closeDrawerIfNarrow() {
+    if (!isNarrow() || !sidebarOpen) return;
+    sidebarOpen = false;
+    sidebarToggleRef?.focus();
+  }
+
+  function handleWindowKeydown(e: KeyboardEvent) {
+    if (e.key === 'Escape') closeDrawerIfNarrow();
+  }
+  let pendingFiles: Array<{ file?: File; path?: string; name: string; uploading: boolean; error?: string }> = $state([]);
 
   // Uploads belong to the account that picked the files. Sign-out or leaving
   // the page cancels them, and every request carries that account's key.
@@ -74,11 +146,12 @@
 
   function handleSend() {
     const text = inputText.trim();
-    if ((!text && pendingFiles.length === 0) || isStreaming) return;
+    if ((!text && pendingFiles.length === 0) || isBusy) return;
     const uploadedFiles = pendingFiles
       .filter(f => f.path && !f.uploading && !f.error)
       .map(f => ({ path: f.path!, name: f.name }));
-    sendMessage(text || (uploadedFiles.length > 0 ? 'Please analyze the attached file(s).' : ''), uploadedFiles.length > 0 ? uploadedFiles : undefined);
+    const sent = sendMessage(text || (uploadedFiles.length > 0 ? 'Please analyze the attached file(s).' : ''), uploadedFiles.length > 0 ? uploadedFiles : undefined);
+    if (!sent) return; // keep the draft; the reason is shown above the composer
     inputText = '';
     pendingFiles = [];
     if (inputRef) {
@@ -87,6 +160,8 @@
   }
 
   function handleRetry(msg: ChatMessageType) {
+    // Nothing is removed unless the retry can actually be sent now.
+    if (!getCanSend()) return;
     // For user messages: resend the same text
     // For error messages: find the preceding user message and resend it
     let textToRetry = '';
@@ -155,20 +230,22 @@
   });
 </script>
 
+<svelte:window onkeydown={handleWindowKeydown} />
+
 <svelte:head>
   <title>Chat - Kairo</title>
 </svelte:head>
 
 <div class="chat-layout">
   <!-- Sidebar -->
-  <div class="sidebar" class:open={sidebarOpen}>
+  <div class="sidebar" id="chat-sidebar" class:open={sidebarOpen} inert={narrow && !sidebarOpen}>
     <div class="sidebar-header">
       <a href="/" class="sidebar-brand">
         <img src="/logo.png" alt="Kairo" class="sidebar-logo" />
         <span class="sidebar-title">Kairo</span>
       </a>
     </div>
-    <SessionList />
+    <SessionList onpick={closeDrawerIfNarrow} />
     <div class="sidebar-footer">
       <a href={getUser()?.role === 'admin' ? '/admin' : '/my'} class="sidebar-admin-link">
         <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
@@ -188,14 +265,14 @@
     </div>
   </div>
   {#if sidebarOpen}
-    <button class="sidebar-backdrop" onclick={() => sidebarOpen = false} aria-label="Close sidebar"></button>
+    <button class="sidebar-backdrop" onclick={closeDrawerIfNarrow} aria-label="Close chat list"></button>
   {/if}
 
   <!-- Main chat area -->
   <div class="chat-main" id="main-content">
     <!-- Header -->
     <div class="chat-header">
-      <button class="btn btn-sm sidebar-toggle" onclick={() => sidebarOpen = !sidebarOpen} aria-label="Toggle sidebar">
+      <button class="btn btn-sm sidebar-toggle" bind:this={sidebarToggleRef} onclick={() => sidebarOpen = !sidebarOpen} aria-label="Toggle chat list" aria-expanded={sidebarOpen} aria-controls="chat-sidebar">
         <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
           <line x1="3" y1="6" x2="21" y2="6"></line>
           <line x1="3" y1="12" x2="21" y2="12"></line>
@@ -241,7 +318,7 @@
         </div>
       {:else}
         {#each messages as msg (msg.id)}
-          <ChatMessage message={msg} onRetry={handleRetry} onDelete={handleDeleteMessage} />
+          <ChatMessage message={msg} onRetry={editable ? handleRetry : undefined} onDelete={editable ? handleDeleteMessage : undefined} />
         {/each}
       {/if}
 
@@ -268,6 +345,22 @@
 
     <!-- Input -->
     <div class="chat-input-area">
+      {#if !connected}
+        <div class="chat-notice" role="status">Not connected. Reconnecting…</div>
+      {:else if openFailed}
+        <div class="chat-notice" role="status">
+          Could not load this chat.
+          <span>
+            <button class="btn btn-sm" onclick={retryOpenChat}>Retry</button>
+            <button class="btn btn-sm" onclick={() => { newChat(); inputRef?.focus(); }}>Start new chat</button>
+          </span>
+        </div>
+      {:else if readOnly}
+        <div class="chat-notice" role="status">
+          You can read this chat but not continue it.
+          <button class="btn btn-sm" onclick={() => { newChat(); inputRef?.focus(); }}>Start new chat</button>
+        </div>
+      {/if}
       {#if pendingFiles.length > 0}
         <div class="file-preview-bar">
           {#each pendingFiles as pf, idx}
@@ -297,7 +390,7 @@
         <button
           class="chat-attach-btn"
           onclick={() => fileInputRef?.click()}
-          disabled={isStreaming}
+          disabled={isBusy}
           aria-label="Attach file"
           title="Attach file"
         >
@@ -313,7 +406,7 @@
           oninput={autoResize}
           placeholder="Send a message..."
           rows="1"
-          disabled={isStreaming}
+          disabled={isBusy}
         ></textarea>
         {#if isStreaming}
           <button
@@ -330,7 +423,7 @@
           <button
             class="chat-send-btn"
             onclick={handleSend}
-            disabled={(!inputText.trim() && pendingFiles.filter(f => f.path).length === 0)}
+            disabled={!canSend || (!inputText.trim() && pendingFiles.filter(f => f.path).length === 0)}
             aria-label="Send message"
           >
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -589,6 +682,19 @@
   }
 
   /* Input area */
+  .chat-notice {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    margin-bottom: 8px;
+    padding: 8px 12px;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    font-size: 13px;
+    color: var(--text-muted);
+    background: var(--bg-wash);
+  }
   .chat-input-area {
     padding: 16px 20px 20px;
     background: var(--bg-base);

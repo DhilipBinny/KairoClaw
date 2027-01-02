@@ -15,3 +15,15 @@ export const WS_RECONNECT_INITIAL_MS = 1_000;
 export const WS_RECONNECT_MAX_MS = 30_000;
 /** Messages loaded when a chat is opened over the socket. */
 export const CHAT_HISTORY_LIMIT = 50;
+
+/** Shown when a message can't be sent because the chat connection is down. */
+export const CHAT_NOT_CONNECTED_MESSAGE = 'Not connected. Reconnecting…';
+/** Shown when a message is sent before the server confirmed the open chat. */
+export const CHAT_OPENING_MESSAGE = 'Opening chat… try again in a moment.';
+/** Shown when the open chat can be read but not continued. */
+export const CHAT_READ_ONLY_MESSAGE = 'This chat is read-only. Start a new chat to continue.';
+/** Shown when a chat's history could not be loaded. */
+export const HISTORY_LOAD_FAILED_MESSAGE = 'Could not load this chat. Try again.';
+
+/** Matches the layout breakpoint below which the chat list becomes an overlay drawer. */
+export const NARROW_SCREEN_QUERY = '(max-width: 768px)';
