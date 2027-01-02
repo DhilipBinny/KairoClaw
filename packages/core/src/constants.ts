@@ -206,6 +206,12 @@ export const WEBCHAT_IMAGES_MAX = 5;
 export const WEBCHAT_IMAGE_BYTES_TOTAL_MAX = 15_000_000;
 /** Largest upload read back for a text preview (same as the upload limit). */
 export const WEBCHAT_ATTACHMENT_MAX_BYTES = 20 * 1024 * 1024;
+/** Separator between file previews, notices and the user's text in one web chat turn. */
+export const WEBCHAT_NOTE_SEPARATOR = '\n\n';
+/** Reply to a web chat turn whose text or attachment previews match a blocking injection pattern. */
+export const WEBCHAT_INPUT_REJECTED = 'Message rejected: suspicious input pattern detected';
+/** Shape of the client's correlation id for one web chat send, echoed on its ack and pre-run refusals. */
+export const WEBCHAT_CLIENT_MSG_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
 
 /** Longest handoff from an automatically expired session shown in the next session's first prompt. */
 export const SESSION_HANDOFF_MAX_CHARS = 4_000;

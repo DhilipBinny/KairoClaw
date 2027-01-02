@@ -4,6 +4,7 @@
  */
 
 import * as ws from '$lib/ws';
+import { acknowledgeSend, errorAfterAck, newClientMsgId, refuseSend } from '$lib/chat-send';
 
 /** Parse media attachments from message metadata JSON (for history reload). */
 function parseMediaFromMetadata(metadata?: string): { media?: MediaAttachment[] } {
@@ -40,6 +41,8 @@ export interface ChatMessage {
   timestamp: number;
   toolCalls?: ToolCall[];
   isStreaming?: boolean;
+  /** Correlation id while the server has not yet answered this send. */
+  clientMsgId?: string;
   /** Accumulated thinking / chain-of-thought text. */
   thinkingContent?: string;
   /** Whether the model is currently in the thinking phase. */
@@ -65,6 +68,8 @@ let _messages: ChatMessage[] = $state([]);
 let _isStreaming: boolean = $state(false);
 let _currentSessionKey: string = $state(getSavedSessionKey());
 let _error: string | null = $state(null);
+/** Whether the current error is a send refusal, which outlives later acknowledgements. */
+let _errorFromRefusal = false;
 let _thinkingLabel: string | null = $state(null);
 let _currentSessionId: string | null = $state(null);
 let _currentRunId: string | null = $state(null);
@@ -80,6 +85,7 @@ export function setSessionKey(key: string): void {
   _currentSessionKey = key;
   _messages = [];
   _error = null;
+  _errorFromRefusal = false;
   if (typeof localStorage !== 'undefined') {
     localStorage.setItem('agw_session_key', key);
   }
@@ -87,6 +93,7 @@ export function setSessionKey(key: string): void {
 
 export function clearError(): void {
   _error = null;
+  _errorFromRefusal = false;
 }
 
 let _unsubscribers: Array<() => void> = [];
@@ -100,7 +107,8 @@ export function initChatListeners(): void {
     ws.on('chat.ack', (_msg) => {
       _isStreaming = true;
       _currentRunId = (_msg.runId as string) ?? null;
-      _error = null;
+      _messages = acknowledgeSend(_messages, _msg);
+      _error = errorAfterAck(_error, _errorFromRefusal);
       _thinkingLabel = 'Thinking...';
     })
   );
@@ -232,6 +240,19 @@ export function initChatListeners(): void {
       _currentRunId = null;
       _thinkingLabel = null;
       _error = msg.message as string;
+      _errorFromRefusal = false;
+    })
+  );
+
+  // A refusal before any run answers one send by its clientMsgId; unrelated
+  // error frames and other sends' runs are left untouched.
+  _unsubscribers.push(
+    ws.on('error', (msg) => {
+      const refused = refuseSend(_messages, msg);
+      if (!refused) return;
+      _messages = refused.messages;
+      _error = refused.error;
+      _errorFromRefusal = true;
     })
   );
 
@@ -268,9 +289,14 @@ export function sendMessage(text: string, files?: Array<{ path: string; name: st
     ? `${files.map(f => `[${f.name}]`).join(' ')}\n${text}`
     : text;
 
+  _error = null;
+  _errorFromRefusal = false;
+
   // Add user message
+  const clientMsgId = newClientMsgId();
   _messages = [..._messages, {
     id: `msg-${++_msgCounter}`,
+    clientMsgId,
     role: 'user',
     content: displayText,
     timestamp: Date.now(),
@@ -281,6 +307,7 @@ export function sendMessage(text: string, files?: Array<{ path: string; name: st
     type: 'chat.send',
     text,
     sessionKey: _currentSessionKey,
+    clientMsgId,
     ...(files?.length ? { files } : {}),
   });
 }

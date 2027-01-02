@@ -18,9 +18,10 @@ import { SessionRepository } from '../db/repositories/session.js';
 import { MessageRepository } from '../db/repositories/message.js';
 import { findUserByApiKey } from '../auth/keys.js';
 import { createModuleLogger, withTraceIdAsync, getTraceId } from '../observability/logger.js';
-import { sanitizeInput, detectPromptInjection, prefixInjectionWarning } from '@agw/security';
+import { sanitizeInput } from '@agw/security';
 import { getModelShortName, shouldShowModelIndicator } from './utils.js';
-import { prepareWebchatMedia } from './webchat-uploads.js';
+import { prepareScreenedWebTurn } from './webchat-screening.js';
+import { WEBCHAT_CLIENT_MSG_ID_RE, WEBCHAT_INPUT_REJECTED } from '../constants.js';
 
 const log = createModuleLogger('channel.web');
 
@@ -52,6 +53,14 @@ export function sessionKeyFromWebChatId(chatId: string | null | undefined): stri
   const rest = chatId.slice(4);
   const colon = rest.indexOf(':');
   return colon >= 0 ? rest.slice(colon + 1) : rest;
+}
+
+/**
+ * The client's correlation id for one send, as an object to spread into the
+ * frames answering it; empty when absent or malformed.
+ */
+export function clientMsgIdField(raw: unknown): { clientMsgId?: string } {
+  return typeof raw === 'string' && WEBCHAT_CLIENT_MSG_ID_RE.test(raw) ? { clientMsgId: raw } : {};
 }
 
 /** A session key must be a simple token (no colons — it is a chat_id segment). */
@@ -324,20 +333,22 @@ export const webchatPlugin: FastifyPluginAsync<WebchatPluginOptions> = async (ap
             // is being prepared must not mix two users' access in one turn.
             const senderId = clientId;
             const senderSignedIn = userResolved;
+            // Echoed on this send's ack and pre-run refusals so the client can match them.
+            const correlation = clientMsgIdField(msg.clientMsgId);
             // Rate limit: max 30 chat messages per minute per connection
             const now = Date.now();
             while (chatTimestamps.length > 0 && chatTimestamps[0] < now - CHAT_RATE_WINDOW) {
               chatTimestamps.shift();
             }
             if (chatTimestamps.length >= CHAT_RATE_LIMIT) {
-              safeSend({ type: 'error', message: 'Rate limit exceeded — max 30 messages per minute' });
+              safeSend({ type: 'error', message: 'Rate limit exceeded — max 30 messages per minute', ...correlation });
               return;
             }
             chatTimestamps.push(now);
 
             const sessionKey = (msg.sessionKey as string) || 'main';
             if (typeof sessionKey !== 'string' || !isValidSessionKey(sessionKey)) {
-              safeSend({ type: 'error', message: 'Invalid session key' });
+              safeSend({ type: 'error', message: 'Invalid session key', ...correlation });
               return;
             }
 
@@ -351,7 +362,7 @@ export const webchatPlugin: FastifyPluginAsync<WebchatPluginOptions> = async (ap
             if (!boundSessionKey) {
               boundSessionKey = sessionKey;
             } else if (boundSessionKey !== sessionKey) {
-              safeSend({ type: 'error', message: 'Session key mismatch — reconnect to switch sessions' });
+              safeSend({ type: 'error', message: 'Session key mismatch — reconnect to switch sessions', ...correlation });
               return;
             }
             // Always refresh the broadcast-routing key from the LIVE clientId so
@@ -360,45 +371,38 @@ export const webchatPlugin: FastifyPluginAsync<WebchatPluginOptions> = async (ap
             clients.set(socket, { sessionKey: scopedKey, clientId: senderId, role: clientRole });
             const rawText = typeof msg.text === 'string' ? msg.text.trim() : '';
             if (!rawText) {
-              safeSend({ type: 'error', message: 'Empty message' });
+              safeSend({ type: 'error', message: 'Empty message', ...correlation });
               return;
             }
             if (rawText.length > 100_000) {
-              safeSend({ type: 'error', message: 'Message too long (max 100KB)' });
+              safeSend({ type: 'error', message: 'Message too long (max 100KB)', ...correlation });
               return;
             }
 
-            // Input sanitization & prompt injection detection
-            let text = sanitizeInput(rawText);
-            const injection = detectPromptInjection(text);
-            if (injection.suspicious) {
-              log.warn({ patterns: injection.patterns, severity: injection.maxSeverity, requestId }, 'Prompt injection patterns detected (webchat)');
-              if (injection.maxSeverity === 'block') {
-                socket.send(JSON.stringify({ type: 'error', error: 'Message rejected: suspicious input pattern detected' }));
-                return;
-              }
-              text = prefixInjectionWarning(text, injection.patterns);
+            // Screen the user's text together with attachment previews: both are model input.
+            const turn = await prepareScreenedWebTurn(config.agent.workspace, senderSignedIn ? senderId : null, sanitizeInput(rawText), msg.images, msg.files);
+            if (turn.injection.suspicious) {
+              log.warn({ patterns: turn.injection.patterns, severity: turn.injection.maxSeverity, requestId }, 'Prompt injection patterns detected (webchat)');
+            }
+            if (turn.blocked) {
+              safeSend({ type: 'error', error: WEBCHAT_INPUT_REJECTED, ...correlation });
+              return;
             }
 
-            // Inline images and the signed-in user's own uploads. Images go to the
-            // model as images; other files become a text preview before the message.
-            const media = await prepareWebchatMedia(config.agent.workspace, senderSignedIn ? senderId : null, msg.images, msg.files);
-            const fullText = media.notes.length > 0 ? `${media.notes.join('\n\n')}\n\n${text}` : text;
-
             const inbound: InboundMessage = {
-              text: fullText,
+              text: turn.text,
               channel: 'web',
               chatId: webChatId(senderId, sessionKey),
               chatType: 'private',
               userId: senderId,
               senderName: 'User',
-              ...(media.images.length > 0 ? { images: media.images } : {}),
+              ...(turn.images.length > 0 ? { images: turn.images } : {}),
             };
 
             const runId = crypto.randomUUID().slice(0, 8);
             const abort = new AbortController();
             activeRuns.set(runId, abort);
-            safeSend({ type: 'chat.ack', runId, requestId });
+            safeSend({ type: 'chat.ack', runId, requestId, ...correlation });
 
             // Broadcast typing only to THIS client's connections on the
             // scoped session — never to another user sharing a sessionKey name.
@@ -616,7 +620,10 @@ export const webchatPlugin: FastifyPluginAsync<WebchatPluginOptions> = async (ap
       } catch (e: unknown) {
         const errMsg = e instanceof Error ? e.message : String(e);
         log.error({ err: errMsg, type: msg.type, requestId }, 'WebChat message handler error');
-        safeSend({ type: 'error', message: 'Internal server error', requestId });
+        // Failures after chat.ack are reported as chat.error inside the run, so a
+        // chat.send failure here is still pre-run and belongs to that send.
+        const correlation = msg.type === 'chat.send' ? clientMsgIdField(msg.clientMsgId) : {};
+        safeSend({ type: 'error', message: 'Internal server error', requestId, ...correlation });
       }
       }); // withTraceIdAsync
     });
