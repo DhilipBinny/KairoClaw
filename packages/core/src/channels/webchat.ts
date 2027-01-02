@@ -22,6 +22,7 @@ import { sanitizeInput } from '@agw/security';
 import { getModelShortName, shouldShowModelIndicator } from './utils.js';
 import { prepareScreenedWebTurn } from './webchat-screening.js';
 import { WEBCHAT_CLIENT_MSG_ID_RE, WEBCHAT_INPUT_REJECTED } from '../constants.js';
+import { visibleHistory } from './webchat-history.js';
 
 const log = createModuleLogger('channel.web');
 
@@ -527,15 +528,9 @@ export const webchatPlugin: FastifyPluginAsync<WebchatPluginOptions> = async (ap
             }
             const limit = (msg.limit as number) || 50;
             const rows = await messageRepo.listBySession(session.id);
-            // Display projection: tool-result rows and empty assistant tool_use
-            // rows are part of the model's context (persisted for replay/
-            // compaction, #184) but are not chat bubbles — skip them so reloaded
-            // history matches what was shown live (tool calls appear as chips,
-            // not raw envelopes).
-            const visible = rows.filter((m) =>
-              m.role !== 'tool' && !(m.role === 'assistant' && typeof m.content === 'string' && !m.content.trim()),
-            );
-            const messages = visible.slice(-limit).map((m) => ({
+            // Display projection (see webchat-history.ts): reloaded history
+            // matches what was shown live, including attachment-only replies.
+            const messages = visibleHistory(rows, limit).map((m) => ({
               role: m.role,
               content: m.content?.slice(0, 5000),
               metadata: m.metadata ?? undefined,

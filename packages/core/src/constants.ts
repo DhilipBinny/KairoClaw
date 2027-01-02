@@ -254,3 +254,35 @@ export const SESSION_META_SCOPE_KEY = 'scopeKey';
 export const SESSION_META_HANDOFF_FROM = 'handoffFrom';
 /** Reply to /new or /reset when the previous session's handoff could not be discarded. */
 export const SESSION_RESET_INCOMPLETE_TEXT = 'The conversation was cleared, but the reset could not be completed. Please send /new again.';
+
+/** Longest caption sent with a reply attachment (Telegram and WhatsApp both cap captions at 1024). */
+export const REPLY_CAPTION_MAX_CHARS = 1024;
+/** Longest text chunk sent in one channel reply message (below Telegram's 4096 limit). */
+export const REPLY_TEXT_CHUNK_MAX_CHARS = 4000;
+/** Sent instead of a reply whose only content was attachments that could not be delivered. */
+export const REPLY_MEDIA_UNDELIVERED_TEXT = 'The attachment could not be sent. Please try again.';
+/** Largest attachment file read for delivery to a messaging channel (Telegram's bot upload limit). */
+export const REPLY_ATTACHMENT_MAX_BYTES = 50 * 1024 * 1024;
+/**
+ * File names the server's own media store writes (media/store.ts): a lowercase
+ * UUIDv4 from crypto.randomUUID() and an alphanumeric extension of up to 10 characters.
+ */
+export const MEDIA_STORE_FILE_NAME = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.[A-Za-z0-9]{1,10}$/;
+/** send_file refusal for a file outside the conversation's own folder (it could not be delivered). */
+export const SEND_FILE_OUTSIDE_SCOPE_ERROR = 'This file cannot be sent as an attachment. Only a regular file inside this conversation\'s own folder (scopes/<scope>/, sub-folders included), reached without symlinks and not hard-linked elsewhere, can be sent. Shared files can be read but not sent; copy the file into the conversation\'s folder first.';
+
+/**
+ * A markdown link or image: `[text](target)` or `![alt](target)`. The text and
+ * target classes exclude the `[ ] ( )` delimiters, so a failed match fails
+ * fast (no catastrophic backtracking on model output); targets may contain
+ * spaces (`[Q1 report](reports/Q1 report.docx)`).
+ */
+export const MARKDOWN_LINK_OR_IMAGE_RE = /!?\[[^\][]*\]\(([^)(\][]*)\)/g;
+/** Link targets kept in reply text sent to messaging channels; every other target is a local reference and is removed. */
+export const REPLY_KEPT_LINK_TARGET = /^(?:https?:\/\/|mailto:)/i;
+
+/** Errors for scheduled delivery to a messaging channel that is not connected. */
+export const SCHEDULED_CHANNEL_NOT_CONNECTED = {
+  telegram: 'Telegram channel is not connected',
+  whatsapp: 'WhatsApp not connected (status: disconnected)',
+} as const;
