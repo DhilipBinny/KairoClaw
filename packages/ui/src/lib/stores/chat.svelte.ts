@@ -68,7 +68,6 @@ let _isStreaming: boolean = $state(false);
 let _selection: Selection = $state(beginSelection(DEFAULT_SESSION_KEY, null));
 let _connected: boolean = $state(false);
 let _error: string | null = $state(null);
-/** Whether the current error is a send refusal, which outlives later acknowledgements. */
 let _thinkingLabel: string | null = $state(null);
 let _currentRunId: string | null = $state(null);
 let _historyFailed: boolean = $state(false);
