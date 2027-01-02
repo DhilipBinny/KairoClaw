@@ -36,6 +36,8 @@ import {
   WEBCHAT_INPUT_REJECTED,
   WEBCHAT_FILE_ONLY_PROMPT,
   WEBCHAT_FILES_REJECTED_MESSAGE,
+  WEBCHAT_MODEL_CHANGED_MESSAGE,
+  WEBCHAT_MODEL_CHANGED_CODE,
   WEBCHAT_ATTACHMENTS_MAX,
   WEBCHAT_IMAGES_MAX,
   WEBCHAT_ATTACHMENT_MAX_BYTES,
@@ -63,6 +65,7 @@ const clients = new Map<WebSocket, { sessionKey: string; clientId: string; role:
 // Per-user session scoping helpers live in webchat-session.ts (re-exported for existing callers).
 export { webChatId, sessionKeyFromWebChatId, isValidSessionKey, ownsWebSession } from './webchat-session.js';
 import { webChatId, sessionKeyFromWebChatId, isValidSessionKey, ownsWebSession, resolveWebSelection } from './webchat-session.js';
+import { changeWebModel, checkExpectedModel, liveSession, readExpectedModel, readWebModelState, type WebModelDeps } from './webchat-model.js';
 
 /**
  * The client's correlation id for one send, as an object to spread into the
@@ -172,6 +175,10 @@ export interface WebchatPluginOptions {
   secretsStore?: { get: (ns: string, key: string) => string | undefined };
   /** Tenant the agent runner serves. Accounts of any other tenant are refused. */
   tenantId?: string;
+  /** Provider credential check, for the model picker. */
+  isProviderAvailable?: (prefix: string) => boolean;
+  /** Resolves once the provider list is loaded, so the picker sees every configured key. */
+  providersReady?: () => Promise<void>;
 }
 
 /**
@@ -183,6 +190,7 @@ export const webchatPlugin: FastifyPluginAsync<WebchatPluginOptions> = async (ap
   const queue = new AgentQueue();
   const sessionRepo = new SessionRepository(db);
   const messageRepo = new MessageRepository(db);
+  const modelDeps: WebModelDeps = { config, sessions: sessionRepo, tenantId, isProviderAvailable: opts.isProviderAvailable };
 
   // @fastify/websocket is registered at server level (index.ts)
   app.get('/ws', { websocket: true }, (socket: WebSocket, _req: FastifyRequest) => {
@@ -218,6 +226,8 @@ export const webchatPlugin: FastifyPluginAsync<WebchatPluginOptions> = async (ap
     // Conversation this connection sends to: chosen by chat.select, or by the
     // first chat.send for clients that never select.
     let boundSessionKey: string | null = null;
+    /** Selection id of the latest confirmed writable selection; model frames must name it. */
+    let boundSelectionId: string | null = null;
     // The selected conversation can be read but not continued (see resolveWebSelection).
     let viewReadOnly = false;
     // Only the latest chat.select may change the binding. Numbered when the
@@ -279,6 +289,7 @@ export const webchatPlugin: FastifyPluginAsync<WebchatPluginOptions> = async (ap
     /** Stop serving this socket at once: no pushes, no new or running turns. */
     function retire(): void {
       closed = true;
+      boundSelectionId = null;
       clients.delete(socket);
       for (const ac of activeRuns.values()) ac.abort();
       activeRuns.clear();
@@ -378,11 +389,13 @@ export const webchatPlugin: FastifyPluginAsync<WebchatPluginOptions> = async (ap
       // A newer selection or a close while we looked it up wins.
       if (seq !== selectSeq || closed) return;
       if (!result.ok) {
+        boundSelectionId = null;
         safeSend({ type: 'chat.select.error', selectionId, message: result.message, requestId });
         return;
       }
       viewReadOnly = !result.writable;
       boundSessionKey = result.writable ? result.sessionKey : null;
+      boundSelectionId = result.writable ? selectionId : null;
       // Read-only views receive no run events; an empty routing key matches nothing.
       const routingKey = result.writable ? `${clientId}:${result.sessionKey}` : '';
       clients.set(socket, { sessionKey: routingKey, clientId, role: clientRole });
@@ -394,6 +407,48 @@ export const webchatPlugin: FastifyPluginAsync<WebchatPluginOptions> = async (ap
         writable: result.writable,
         requestId,
       });
+    }
+
+    /**
+     * Show (chat.model) or change (chat.model.set) the open conversation's
+     * model. Served only for the latest confirmed writable selection. A change
+     * waits in the conversation's queue behind any turn already queued there.
+     * A message still being prepared can land after it; the message's model
+     * check then refuses it rather than running on a model the sender did not see.
+     */
+    async function handleModelFrame(msg: Record<string, unknown>, requestId: string): Promise<void> {
+      const modelReqId = typeof msg.modelReqId === 'string' ? msg.modelReqId : null;
+      const selectionId = typeof msg.selectionId === 'string' ? msg.selectionId : null;
+      const reply = (fields: Record<string, unknown>) => safeSend({ type: 'chat.model.result', modelReqId, selectionId, requestId, ...fields });
+      const caller = () => ({
+        clientId, signedIn: userResolved,
+        boundSessionKey: selectionId !== null && selectionId === boundSelectionId ? boundSessionKey : null,
+      });
+      try {
+        await opts.providersReady?.();
+        if (msg.type === 'chat.model') {
+          reply(await readWebModelState(modelDeps, caller(), msg.sessionKey));
+          return;
+        }
+        const key = typeof msg.sessionKey === 'string' ? msg.sessionKey : '';
+        const change = await queue.enqueue(`${clientId}:${key}`, async () => {
+          // It may have waited behind a reply: the socket and account must still hold.
+          if (closed || !(await accountStillValid())) return null;
+          return changeWebModel(modelDeps, caller(), msg.sessionKey, msg.model, msg.sessionId);
+        });
+        if (!change) return;
+        reply({ ...change.state, ...(change.refused ? { refused: true, message: change.message } : {}) });
+      } catch (err) {
+        log.error({ err: err instanceof Error ? err.message : String(err), requestId }, 'WebChat model request failed');
+        reply({ sessionKey: msg.sessionKey, available: false, failed: true, refused: true, message: WEBCHAT_TEMPORARY_FAILURE_MESSAGE });
+      }
+    }
+
+    /** Whether the chat still runs on the model the sender's picker showed. */
+    async function shownModelStillHolds(senderId: string, sessionKey: string, expected: { model: string; sessionId: string | null }): Promise<boolean> {
+      await opts.providersReady?.();
+      const row = liveSession(await sessionRepo.findByChat(tenantId, 'web', webChatId(senderId, sessionKey)), config);
+      return checkExpectedModel(expected, row, senderId, config, opts.isProviderAvailable).ok;
     }
 
     /** Send a conversation's stored messages (chat.history). */
@@ -594,6 +649,15 @@ export const webchatPlugin: FastifyPluginAsync<WebchatPluginOptions> = async (ap
               return;
             }
 
+            // The model the sender's picker showed; the runner refuses the turn if the chat's differs.
+            const expectedModel = readExpectedModel(msg.model, msg.modelSessionId, senderSignedIn);
+            // Checked now too, so a stale picker is refused before acknowledgement
+            // (the browser restores the draft); the runner checks again when the turn runs.
+            if (expectedModel && !(await shownModelStillHolds(senderId, sessionKey, expectedModel))) {
+              refuse(WEBCHAT_MODEL_CHANGED_MESSAGE, sessionKey);
+              return;
+            }
+
             const inbound: InboundMessage = {
               text: turn.text,
               channel: 'web',
@@ -602,6 +666,7 @@ export const webchatPlugin: FastifyPluginAsync<WebchatPluginOptions> = async (ap
               userId: senderId,
               senderName: 'User',
               ...(turn.images.length > 0 ? { images: turn.images } : {}),
+              ...(expectedModel ? { expectedModel } : {}),
             };
 
             // The socket may have closed while the message was prepared; its
@@ -668,6 +733,11 @@ export const webchatPlugin: FastifyPluginAsync<WebchatPluginOptions> = async (ap
                 });
               });
 
+              // Refused before any model call (the chat's model changed after acknowledgement).
+              if (result.modelMismatch) {
+                safeSend({ type: 'chat.error', runId, sessionKey, clientMsgId, code: WEBCHAT_MODEL_CHANGED_CODE, message: result.text, requestId });
+                return;
+              }
               safeSend({
                 type: 'chat.done',
                 runId,
@@ -701,6 +771,13 @@ export const webchatPlugin: FastifyPluginAsync<WebchatPluginOptions> = async (ap
           // ── Switch conversation ──────────────
           case 'chat.select': {
             await handleSelect(msg, frameSelectSeq, requestId);
+            break;
+          }
+
+          // ── Model picker ─────────────────────
+          case 'chat.model':
+          case 'chat.model.set': {
+            await handleModelFrame(msg, requestId);
             break;
           }
 
@@ -820,6 +897,7 @@ export const webchatPlugin: FastifyPluginAsync<WebchatPluginOptions> = async (ap
     // ── Cleanup ──────────────────────────────────
     socket.on('close', () => {
       closed = true;
+      boundSelectionId = null;
       clearInterval(keepalive);
       clients.delete(socket);
       // Cancel any in-flight runs so a disconnect doesn't keep burning tokens (#181).

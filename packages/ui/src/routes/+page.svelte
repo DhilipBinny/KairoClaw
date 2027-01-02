@@ -2,6 +2,7 @@
   import { onMount } from 'svelte';
   import ChatMessage from '$lib/components/ChatMessage.svelte';
   import SessionList from '$lib/components/SessionList.svelte';
+  import ChatModelPicker from '$lib/components/ChatModelPicker.svelte';
   import {
     getMessages,
     getIsStreaming,
@@ -316,6 +317,7 @@
         </svg>
       </button>
       <span class="chat-header-title">Chat</span>
+      <ChatModelPicker />
       <div class="chat-header-actions">
         {#if isStreaming}
           <span class="streaming-indicator">

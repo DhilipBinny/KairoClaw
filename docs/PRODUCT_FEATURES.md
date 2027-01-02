@@ -151,7 +151,7 @@ Built from workspace persona files, automatically loaded:
 
 ### Limitations
 - Smart model routing: rule-based + optional LLM classifier routes messages to fast/standard/powerful tiers
-- No model switching mid-conversation (only via `/model` command)
+- Model switching per chat with `/model` or the web chat's model picker; a switch applies from the next message
 - Anthropic/OpenAI model APIs don't expose capabilities — relies on hardcoded + user overrides
 - No Google Gemini, Mistral, or other providers yet
 

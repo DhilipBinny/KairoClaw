@@ -122,7 +122,7 @@ describe('/model command', () => {
   it('refuses an unknown model and names the choices', async () => {
     const result = await runModelCommand('anthropic/made-up', command());
 
-    expect(result).toEqual({ text: `Unknown model: \`anthropic/made-up\`\nAvailable: \`${PRIMARY}\`, \`${OTHER}\`, \`auto\`` });
+    expect(result).toEqual({ text: `Unknown model: \`anthropic/made-up\`\nAvailable: \`${PRIMARY}\`, \`${OTHER}\`, \`auto\``, refused: true });
   });
 
   it('refuses a configured model whose provider has no credentials', async () => {

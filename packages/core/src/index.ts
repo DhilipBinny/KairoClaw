@@ -101,8 +101,9 @@ import { registerWhatsAppRoutes } from './routes/whatsapp.js';
 import { registerChannelRoutes } from './routes/channels.js';
 import { registerUserRoutes } from './routes/users.js';
 import { webchatPlugin } from './channels/webchat.js';
+import { checkExpectedModel, withModelChoice } from './channels/webchat-model.js';
 import { AuditService } from './security/audit.js';
-import { API_ACCOUNT_UNAVAILABLE_TEXT, CRON_CHAT_PREFIX, DAILY_INTERVAL_MS, IMAGE_GEN_TOOL_NAME, SQLITE_BACKUP_RETENTION, SQLITE_BACKUP_STARTUP_DELAY_MS } from './constants.js';
+import { API_ACCOUNT_UNAVAILABLE_TEXT, WEBCHAT_MODEL_CHANGED_MESSAGE, CRON_CHAT_PREFIX, DAILY_INTERVAL_MS, IMAGE_GEN_TOOL_NAME, SQLITE_BACKUP_RETENTION, SQLITE_BACKUP_STARTUP_DELAY_MS } from './constants.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const monorepoRoot = path.resolve(__dirname, '..', '..', '..');
@@ -461,6 +462,11 @@ async function main(): Promise<void> {
     inbound: InboundMessage,
     callbacks?: AgentCallbacks,
   ): Promise<AgentResult> => {
+    // Model checks below (shown web model, session choice, routing) read
+    // providers synchronously; wait for a complete list (first use, or a
+    // reinit after a settings change).
+    await providerRegistry.ready();
+
     // Resolve or create a session for this chat
     const chatIdStr = String(inbound.chatId);
 
@@ -516,6 +522,16 @@ async function main(): Promise<void> {
       sessionRow = undefined;
     }
 
+    // Web turns run only on the model the sender's picker showed (changed in
+    // another tab, or lost with an expired session, means refuse before spending).
+    const expectation = checkExpectedModel(
+      inbound.expectedModel, sessionRow ?? null, validUserId, config, (prefix) => providerRegistry.hasProviderSync(prefix),
+    );
+    if (!expectation.ok) {
+      _agentLog.info({ channel: inbound.channel, category: 'routing' }, 'Refusing a turn whose shown model no longer matches the chat');
+      return { text: WEBCHAT_MODEL_CHANGED_MESSAGE, error: true, modelMismatch: true };
+    }
+
     if (!sessionRow) {
       const sessionId = crypto.randomUUID();
       sessionRow = await sessionRepo.create({
@@ -525,7 +541,7 @@ async function main(): Promise<void> {
         channel: inbound.channel,
         chatId: chatIdStr,
         // Records its scope, and after automatic expiry which session it continues (#347).
-        metadata: sessionCreationMetadata(rollover?.expiredSessionId ?? null, inbound.channel, scopeKey),
+        metadata: withModelChoice(sessionCreationMetadata(rollover?.expiredSessionId ?? null, inbound.channel, scopeKey), expectation.store),
       });
       // Audit: session.create
       try {
@@ -672,9 +688,6 @@ async function main(): Promise<void> {
     const turnCallLLM = createRecordingCaller(usageRecording, { ...turnUsage, defaultPurpose: 'chat' });
     const subagentCallLLM = createRecordingCaller(usageRecording, { ...turnUsage, defaultPurpose: 'subagent' });
 
-    // Model choice checks providers synchronously; wait for a complete list
-    // (first use, or a reinit after a settings change).
-    await providerRegistry.ready();
 
     try {
     const result = await runAgent(inbound, callbacks || {}, {
@@ -1034,7 +1047,11 @@ async function main(): Promise<void> {
   });
 
   // 14a. Register WebSocket (webchat) plugin
-  await server.register(webchatPlugin, { db, config, runner: createRunner, secretsStore, tenantId });
+  await server.register(webchatPlugin, {
+    db, config, runner: createRunner, secretsStore, tenantId,
+    isProviderAvailable: (prefix) => providerRegistry.hasProviderSync(prefix),
+    providersReady: () => providerRegistry.ready(),
+  });
 
   // 14b. Register browser bridge WebSocket (for Chrome extension remote browsing)
   try {

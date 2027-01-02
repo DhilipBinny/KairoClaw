@@ -45,3 +45,12 @@ export const COMPOSER_FAILED_FILE_MESSAGE = 'Retry or remove the files that fail
 export const composerTooManyMessage = (max: number): string => `At most ${max} files per message.`;
 export const COMPOSER_IMAGES_MESSAGE = 'Too many or too large images for one message. Remove some or send them separately.';
 export const composerTooLongMessage = (max: number): string => `Message is too long (max ${max.toLocaleString('en-US')} characters).`;
+
+/** Picker value meaning "no per-chat choice": routing or the primary model decides. */
+export const CHAT_MODEL_AUTO = 'auto';
+/** Shown when a model change could not be sent. */
+export const CHAT_MODEL_NOT_SENT_MESSAGE = 'Could not change the model: not connected.';
+/** A model read unanswered this long stops holding back sending (the message then carries no model check). */
+export const CHAT_MODEL_READ_TIMEOUT_MS = 5_000;
+/** `chat.error` code: an accepted message was refused before any model call because the chat's model changed. */
+export const CHAT_MODEL_CHANGED_CODE = 'model_changed';

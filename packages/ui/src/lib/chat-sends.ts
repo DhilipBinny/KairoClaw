@@ -41,6 +41,8 @@ export class SendTracker {
   private readonly runs = new Map<string, string>();
   /** Conversation key → draft handed back after a refusal or lost connection. */
   private readonly drafts = new Map<string, SentDraft>();
+  /** Run id → the accepted message it answers, until the run ends. */
+  private readonly accepted = new Map<string, PendingSend>();
 
   start(send: PendingSend): void {
     this.pending.set(send.clientMsgId, send);
@@ -64,6 +66,20 @@ export class SendTracker {
     if (!send || typeof runId !== 'string') return null;
     this.pending.delete(send.clientMsgId);
     this.runs.set(send.sessionKey, runId);
+    this.accepted.set(runId, send);
+    return send;
+  }
+
+  /**
+   * An accepted message whose run did no work (refused before any model call)
+   * goes back to its conversation as a draft, unless one is already waiting
+   * there. Ends the run. Returns the message, if it was known.
+   */
+  returnAccepted(runId: unknown): PendingSend | null {
+    if (typeof runId !== 'string') return null;
+    const send = this.accepted.get(runId) ?? null;
+    this.endRun(runId);
+    if (send && !this.drafts.has(send.sessionKey)) this.drafts.set(send.sessionKey, send.draft);
     return send;
   }
 
@@ -79,6 +95,7 @@ export class SendTracker {
   /** A run finished or failed. Returns the conversation it answered, if known. */
   endRun(runId: unknown): string | null {
     if (typeof runId !== 'string') return null;
+    this.accepted.delete(runId);
     for (const [key, id] of this.runs) {
       if (id === runId) {
         this.runs.delete(key);
@@ -97,6 +114,7 @@ export class SendTracker {
     for (const send of lost) this.drafts.set(send.sessionKey, send.draft);
     this.pending.clear();
     this.runs.clear();
+    this.accepted.clear();
     return lost;
   }
 
@@ -119,6 +137,7 @@ export class SendTracker {
   clear(): void {
     this.pending.clear();
     this.runs.clear();
+    this.accepted.clear();
     this.drafts.clear();
   }
 }
