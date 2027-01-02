@@ -34,6 +34,8 @@ function makeConfig(routing: Record<string, unknown> | null): GatewayConfig {
       name: 'Test', workspace: os.tmpdir(), maxToolRounds: 5,
       compactionThreshold: 0.75, softCompactionThreshold: 0.5, keepRecentMessages: 10,
       sessionMemory: { enabled: false },
+      // These tests cover what a choice does; who may choose is covered in model-choice-policy.test.ts.
+      modelChoice: 'all',
       ...(routing ? { routing: { enabled: true, fastModel: FAST, powerfulModel: POWERFUL, llmClassifier: false, shortMessageThreshold: 50, ...routing } } : {}),
     },
     gateway: { port: 3000, host: '0.0.0.0', token: '' },
@@ -304,10 +306,18 @@ describe('a model named by the API request', () => {
     expect([modelOf(callLLM), textOf(callLLM).includes('@opus')]).toEqual([FALLBACK, false]);
   });
 
-  it('gives way to the administrator\'s force model', async () => {
+  it('is refused, with no model call, when it differs from the administrator\'s force model', async () => {
     const callLLM = vi.fn(async () => DONE);
 
-    await turn('summarize the quarterly report please', callLLM, { config: makeConfig({ forceModel: POWERFUL }), chat: { requestedModel: FALLBACK } });
+    const result = await turn('summarize the quarterly report please', callLLM, { config: makeConfig({ forceModel: POWERFUL }), chat: { requestedModel: FALLBACK } });
+
+    expect([result.error, callLLM.mock.calls.length]).toEqual([true, 0]);
+  });
+
+  it('runs when it names the administrator\'s force model', async () => {
+    const callLLM = vi.fn(async () => DONE);
+
+    await turn('summarize the quarterly report please', callLLM, { config: makeConfig({ forceModel: POWERFUL }), chat: { requestedModel: POWERFUL } });
 
     expect(modelOf(callLLM)).toBe(POWERFUL);
   });

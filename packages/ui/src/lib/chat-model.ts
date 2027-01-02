@@ -23,6 +23,8 @@ export interface ModelView {
   /** A session exists; false for a chat whose first message has not been sent. */
   started: boolean;
   canChange: boolean;
+  /** The workspace's model choice setting does not let this account choose: no picker. */
+  managed: boolean;
   /** Model fixed by the administrator, if any. */
   forced: string | null;
   options: ModelOption[];
@@ -52,6 +54,8 @@ export function parseModelResult(msg: Record<string, unknown>): ModelView | null
     sessionId,
     started: sessionId !== null,
     canChange: msg.canChange === true,
+    // Missing means an older server: it had no setting, so nothing is managed.
+    managed: msg.managed === true,
     forced: typeof msg.forced === 'string' ? msg.forced : null,
     options: parseOptions(msg.options),
     source,
@@ -77,6 +81,15 @@ export function pickerValue(view: ModelView, draft: string | null): string {
 export function wireModel(view: ModelView, draft: string | null): { model: string; sessionId: string | null } {
   const model = view.source === 'forced' ? CHAT_MODEL_AUTO : pickerValue(view, draft);
   return { model, sessionId: view.sessionId };
+}
+
+/**
+ * Whether the picker is left out of the header: the workspace setting does not
+ * let this account choose, or the administrator fixed the model. Either way
+ * every chat runs on what the administrator configured.
+ */
+export function isPickerHidden(view: ModelView): boolean {
+  return view.managed || view.source === 'forced';
 }
 
 /** Whether the picker can be used at all. */

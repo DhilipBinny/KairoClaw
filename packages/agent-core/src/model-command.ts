@@ -2,23 +2,27 @@
  * `/model`: show or change the model this conversation uses.
  *
  * Reads and writes only the session's `model_override`. `/model auto` removes
- * it. An administrator's force model blocks changes, and the host decides who
- * may change a conversation's model (see `SlashCommandContext.canChangeModel`).
+ * it. An administrator's force model blocks changes. The host decides who may
+ * change a conversation's model: the workspace setting (`choiceAllowed`) and
+ * ownership (`canChangeModel`). Only a caller allowed both is shown the choices.
  */
 
 import type { GatewayConfig } from '@agw/types';
 import {
   MODEL_AUTO_ARGUMENT,
   MODEL_CHANGE_FAILED_TEXT,
+  MODEL_CHOICE_MANAGED_TEXT,
   MODEL_CHANGE_NOT_ALLOWED_TEXT,
-  SESSION_MODEL_OVERRIDE_KEY,
 } from './constants.js';
 import {
+  clearModelChoice,
   isProviderConfigured,
   readModelOverride,
   selectableModels,
   selectModel,
+  storeModelChoice,
   type ModelSelection,
+  type PinRule,
   type ProviderAvailability,
 } from './model-selection.js';
 
@@ -29,7 +33,12 @@ export interface ModelCommandContext {
   sessionMetadata: string | null | undefined;
   mutateMetadata(id: string, mutate: (meta: Record<string, unknown>) => void, opts?: { touch?: boolean }): Promise<unknown>;
   isProviderAvailable?: ProviderAvailability;
+  /** The caller owns this chat (or is a linked admin in a group). */
   canChangeModel?: boolean;
+  /** The model choice setting lets this caller choose. Default false. */
+  choiceAllowed?: boolean;
+  /** The setting still lets this chat's stored choice count. Default true. */
+  pinApplies?: PinRule;
 }
 
 export interface ModelCommandResult {
@@ -51,6 +60,7 @@ export function describeSelection(selection: ModelSelection, config: GatewayConf
       return `${code(selection.model)} (chosen for this chat)`;
     default: {
       const auto = config.agent?.routing?.enabled ? 'Auto (routed per message)' : `Auto (${code(config.model.primary)})`;
+      if (selection.pausedOverride) return `${auto}; the saved ${code(selection.pausedOverride)} is paused by the workspace's model choice setting`;
       return selection.staleOverride
         ? `${auto}; the chosen ${code(selection.staleOverride)} is not available right now`
         : auto;
@@ -62,9 +72,9 @@ function availableList(config: GatewayConfig): string {
   return [...selectableModels(config).map(code), code(MODEL_AUTO_ARGUMENT)].join(', ');
 }
 
-function showModel(selection: ModelSelection, config: GatewayConfig): ModelCommandResult {
+function showModel(selection: ModelSelection, config: GatewayConfig, mayChoose: boolean): ModelCommandResult {
   const lines = [`Current model: ${describeSelection(selection, config)}`];
-  if (selection.source !== 'forced') {
+  if (selection.source !== 'forced' && mayChoose) {
     lines.push(`Available: ${availableList(config)}`, `Usage: \`/model provider/model-name\` or \`/model ${MODEL_AUTO_ARGUMENT}\``);
   }
   return { text: lines.join('\n') };
@@ -90,20 +100,22 @@ async function writeChoice(context: ModelCommandContext, mutate: (meta: Record<s
 /** Run `/model` with its argument text. */
 export async function runModelCommand(arg: string, context: ModelCommandContext): Promise<ModelCommandResult> {
   const { config } = context;
-  const selection = selectModel(config, context.sessionMetadata, context.isProviderAvailable);
+  const selection = selectModel(config, context.sessionMetadata, context.isProviderAvailable, context.pinApplies ?? true);
   const requested = arg.trim();
-  if (!requested) return showModel(selection, config);
+  if (!requested) return showModel(selection, config, !!context.choiceAllowed && !!context.canChangeModel);
 
   if (selection.source === 'forced') {
     return { text: `The administrator has fixed the model to ${code(selection.model)}; it cannot be changed per chat.`, refused: true };
   }
+  if (!context.choiceAllowed) return { text: MODEL_CHOICE_MANAGED_TEXT, refused: true };
   if (!context.canChangeModel) return { text: MODEL_CHANGE_NOT_ALLOWED_TEXT, refused: true };
 
   if (requested.toLowerCase() === MODEL_AUTO_ARGUMENT) {
+    // Anything stored, dormant included, is cleared.
     if (!readModelOverride(context.sessionMetadata)) {
       return { text: `This chat is already on ${describeSelection({ source: 'auto' }, config)}.` };
     }
-    if (!(await writeChoice(context, (meta) => { delete meta[SESSION_MODEL_OVERRIDE_KEY]; }))) return { text: MODEL_CHANGE_FAILED_TEXT, refused: true };
+    if (!(await writeChoice(context, clearModelChoice))) return { text: MODEL_CHANGE_FAILED_TEXT, refused: true };
     return { text: `Model set to ${describeSelection({ source: 'auto' }, config)} for this chat.`, modelChanged: true };
   }
 
@@ -112,6 +124,6 @@ export async function runModelCommand(arg: string, context: ModelCommandContext)
   if (selection.source === 'session' && selection.model === requested) {
     return { text: `This chat already uses ${code(requested)}.` };
   }
-  if (!(await writeChoice(context, (meta) => { meta[SESSION_MODEL_OVERRIDE_KEY] = requested; }))) return { text: MODEL_CHANGE_FAILED_TEXT, refused: true };
+  if (!(await writeChoice(context, (meta) => storeModelChoice(meta, requested)))) return { text: MODEL_CHANGE_FAILED_TEXT, refused: true };
   return { text: `Model switched for this chat: ${code(requested)}`, modelChanged: true };
 }

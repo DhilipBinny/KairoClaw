@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { isPickerLocked, keepDraft, modelLabel, optionLabels, parseModelResult, pickerValue, wireModel, type ModelView } from '../chat-model';
+import { isPickerHidden, isPickerLocked, keepDraft, modelLabel, optionLabels, parseModelResult, pickerValue, wireModel, type ModelView } from '../chat-model';
 
 const BASE = {
   available: true, sessionKey: 'main', selectionId: 'sel-1', sessionId: 's1', canChange: true, forced: null,
@@ -58,6 +58,34 @@ describe('isPickerLocked', () => {
 
   it('is open otherwise', () => {
     expect(isPickerLocked(view())).toBe(false);
+  });
+});
+
+describe('isPickerHidden', () => {
+  it('hides the picker when the setting does not let this account choose', () => {
+    expect(isPickerHidden(view({ managed: true, canChange: false, options: [] }))).toBe(true);
+  });
+
+  it('hides the picker when the administrator fixed the model', () => {
+    expect(isPickerHidden(view({ forced: 'a/b', selection: { source: 'forced', model: 'a/b' } }))).toBe(true);
+  });
+
+  it('shows the picker to an account that may choose', () => {
+    expect(isPickerHidden(view())).toBe(false);
+  });
+
+  it('treats a reply without the field (an older server) as not managed', () => {
+    expect(view().managed).toBe(false);
+  });
+});
+
+describe('a managed view', () => {
+  it('drops a draft made before the setting tightened', () => {
+    expect(keepDraft(view({ sessionId: null, managed: true, canChange: false, options: [] }), 'anthropic/sonnet')).toBeNull();
+  });
+
+  it('sends Auto as the message\'s model check', () => {
+    expect(wireModel(view({ managed: true, canChange: false, options: [] }), null).model).toBe('auto');
   });
 });
 

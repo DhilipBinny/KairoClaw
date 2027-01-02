@@ -20,6 +20,7 @@ import { invalidateSessionNotes, withSessionExtraction } from './session-memory.
 import {
   baseModel,
   selectModel,
+  type PinRule,
   type ProviderAvailability,
   handleSlashCommand as _handleSlashCommand,
   type SlashCommandResult,
@@ -50,6 +51,10 @@ export interface SlashCommandContext {
   isProviderAvailable?: ProviderAvailability;
   /** Whether this caller may change the conversation's model (see `mayChangeSessionModel`). */
   canChangeModel?: boolean;
+  /** Whether the model choice setting lets this caller choose (see `mayChooseModel`). */
+  modelChoiceAllowed?: boolean;
+  /** Whether the setting still lets this chat's stored choice count (see `sessionPinApplies`). */
+  modelPinApplies?: PinRule;
   /** The turn's cancellation; a stopped `/compact` leaves the history unchanged. */
   signal?: AbortSignal;
 }
@@ -128,7 +133,7 @@ export async function handleSlashCommand(
   context: SlashCommandContext,
 ): Promise<SlashCommandResult | null> {
   const { db, config, session, tenantId, userId, callLLM, scopeKey, actor, isProviderAvailable } = context;
-  const compactModel = baseModel(selectModel(config, session.metadata, isProviderAvailable), config);
+  const compactModel = baseModel(selectModel(config, session.metadata, isProviderAvailable, context.modelPinApplies ?? true), config);
   return _handleSlashCommand(command, text, {
     messageStore: repoToMessageStore(db, config.agent?.workspace || '', scopeKey),
     sessionStore: repoToSessionLister(db),
@@ -142,6 +147,8 @@ export async function handleSlashCommand(
     compact: () => compactOnRequest(session.id, compactModel, db, config, callLLM, tenantId, scopeKey, context.signal),
     isProviderAvailable,
     canChangeModel: context.canChangeModel,
+    modelChoiceAllowed: context.modelChoiceAllowed,
+    modelPinApplies: context.modelPinApplies,
     signal: context.signal,
   });
 }

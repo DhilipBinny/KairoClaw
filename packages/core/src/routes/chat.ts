@@ -13,6 +13,7 @@ export interface ChatRoutesOptions {
   tenantId: ChatApiOptions['tenantId'];
   isCredentialCurrent?: ChatApiOptions['isCredentialCurrent'];
   isModelAvailable?: ChatApiOptions['isModelAvailable'];
+  checkModelChoice?: ChatApiOptions['checkModelChoice'];
   activeTurns?: ChatApiOptions['activeTurns'];
 }
 
@@ -22,6 +23,7 @@ export const chatRoutes: FastifyPluginAsync<ChatRoutesOptions> = async (app, opt
     tenantId: opts.tenantId,
     isCredentialCurrent: opts.isCredentialCurrent,
     isModelAvailable: opts.isModelAvailable,
+    checkModelChoice: opts.checkModelChoice,
     activeTurns: opts.activeTurns,
   });
 };

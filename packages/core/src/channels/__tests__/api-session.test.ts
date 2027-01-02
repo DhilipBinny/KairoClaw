@@ -3,7 +3,8 @@
  */
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import Fastify, { type FastifyInstance } from 'fastify';
-import { registerChatRoutes } from '../api.js';
+import type { GatewayConfig } from '@agw/types';
+import { modelChoiceRefusal, registerChatRoutes } from '../api.js';
 import type { AgentRunner } from '../types.js';
 import { INPUT_MAX_LENGTH } from '@agw/security';
 
@@ -13,10 +14,19 @@ let app: FastifyInstance;
 let runner: ReturnType<typeof vi.fn<AgentRunner>>;
 let credentialValid: boolean;
 let modelCheck: (model: string) => Promise<boolean>;
+let policy: GatewayConfig;
+/** The account's role as the database has it now (the request snapshot says 'user'). */
+let currentRole: string;
+/** Holds a model choice check open when a test needs to (resolves at once otherwise). */
+let choiceGate: () => Promise<void>;
 
 beforeEach(async () => {
   credentialValid = true;
   modelCheck = async (m) => m === AVAILABLE;
+  // These tests cover model requests from a user who may choose; the setting itself is tested below.
+  policy = { agent: { modelChoice: 'all' } } as unknown as GatewayConfig;
+  currentRole = 'user';
+  choiceGate = async () => undefined;
   runner = vi.fn<AgentRunner>(async () => ({ text: 'ok', model: AVAILABLE }) as Awaited<ReturnType<AgentRunner>>);
   app = Fastify();
   app.decorateRequest('user', undefined);
@@ -27,6 +37,10 @@ beforeEach(async () => {
     runner, tenantId: 'test-tenant',
     isCredentialCurrent: async () => credentialValid,
     isModelAvailable: (m) => modelCheck(m),
+    checkModelChoice: async (_user, model) => {
+      await choiceGate();
+      return modelChoiceRefusal(policy, currentRole, model);
+    },
   });
   await app.ready();
 });
@@ -187,5 +201,117 @@ describe('oversized message on the stream', () => {
     const res = await stream({ message: 'a'.repeat(INPUT_MAX_LENGTH + 1) });
 
     expect([res.statusCode, res.headers['content-type']?.toString().includes('event-stream'), runner.mock.calls.length]).toEqual([400, false, 0]);
+  });
+});
+
+describe('model choice setting', () => {
+  it('refuses a model named by a user when only admins may choose, without running the agent', async () => {
+    policy = { agent: { modelChoice: 'admin_only' } } as unknown as GatewayConfig;
+
+    const res = await sync({ message: 'hi', model: AVAILABLE });
+
+    expect([res.statusCode, runner.mock.calls.length]).toEqual([403, 0]);
+  });
+
+  it('refuses a model named on the stream before any event is sent', async () => {
+    policy = { agent: { modelChoice: 'off' } } as unknown as GatewayConfig;
+
+    const res = await app.inject({ method: 'POST', url: '/api/v1/chat', payload: { message: 'hi', model: AVAILABLE } });
+
+    expect([res.statusCode, res.headers['content-type']?.toString().includes('event-stream')]).toEqual([403, false]);
+  });
+
+  it('still answers a request that names no model', async () => {
+    policy = { agent: { modelChoice: 'off' } } as unknown as GatewayConfig;
+
+    const res = await sync({ message: 'hi' });
+
+    expect(res.statusCode).toBe(200);
+  });
+
+  it('refuses a queued request whose model choice was turned off while it waited', async () => {
+    const held = deferred<Awaited<ReturnType<AgentRunner>>>();
+    runner.mockImplementationOnce(() => held.promise);
+    const first = sync({ message: 'first', sessionId: 'k1' });
+    await vi.waitFor(() => expect(runner).toHaveBeenCalledTimes(1));
+    const second = sync({ message: 'second', sessionId: 'k1', model: AVAILABLE });
+    await new Promise((r) => setTimeout(r, 20));
+
+    policy = { agent: { modelChoice: 'off' } } as unknown as GatewayConfig;
+    held.resolve({ text: 'ok' } as Awaited<ReturnType<AgentRunner>>);
+
+    expect([(await first).statusCode, (await second).statusCode, runner.mock.calls.length]).toEqual([200, 403, 1]);
+  });
+});
+
+describe('model choice and the account\'s current role', () => {
+  it('refuses a queued request whose account became a viewer while it waited', async () => {
+    const held = deferred<Awaited<ReturnType<AgentRunner>>>();
+    runner.mockImplementationOnce(() => held.promise);
+    const first = sync({ message: 'first', sessionId: 'k1' });
+    await vi.waitFor(() => expect(runner).toHaveBeenCalledTimes(1));
+    const second = sync({ message: 'second', sessionId: 'k1', model: AVAILABLE });
+    await new Promise((r) => setTimeout(r, 20));
+
+    currentRole = 'viewer';
+    held.resolve({ text: 'ok' } as Awaited<ReturnType<AgentRunner>>);
+
+    expect([(await first).statusCode, (await second).statusCode, runner.mock.calls.length]).toEqual([200, 403, 1]);
+  });
+
+  it('refuses a viewer\'s request naming a model before anything starts', async () => {
+    currentRole = 'viewer';
+
+    const res = await app.inject({ method: 'POST', url: '/api/v1/chat', payload: { message: 'hi', model: AVAILABLE } });
+
+    expect([res.statusCode, runner.mock.calls.length]).toEqual([403, 0]);
+  });
+});
+
+describe('model choice check and conversation order', () => {
+  it('keeps a later request behind an earlier one whose model check is slow', async () => {
+    const gate = deferred<void>();
+    choiceGate = () => gate.promise;
+    const first = sync({ message: 'first', sessionId: 'k1', model: AVAILABLE });
+    await new Promise((r) => setTimeout(r, 20));
+    const second = sync({ message: 'second', sessionId: 'k1' });
+    await new Promise((r) => setTimeout(r, 20));
+
+    gate.resolve();
+    await Promise.all([first, second]);
+
+    expect(runner.mock.calls.map((c) => c[0].text)).toEqual(['first', 'second']);
+  });
+
+  it('keeps that order for a stream request too', async () => {
+    const gate = deferred<void>();
+    choiceGate = () => gate.promise;
+    const first = app.inject({ method: 'POST', url: '/api/v1/chat', payload: { message: 'first', sessionId: 'k1', model: AVAILABLE } });
+    await new Promise((r) => setTimeout(r, 20));
+    const second = sync({ message: 'second', sessionId: 'k1' });
+    await new Promise((r) => setTimeout(r, 20));
+
+    gate.resolve();
+    await Promise.all([first, second]);
+
+    expect(runner.mock.calls.map((c) => c[0].text)).toEqual(['first', 'second']);
+  });
+});
+
+describe('modelChoiceRefusal', () => {
+  const cfg = (agent: Record<string, unknown>) => ({ agent } as unknown as GatewayConfig);
+
+  it('lets an admin name a model by default', () => {
+    expect(modelChoiceRefusal(cfg({}), 'admin', AVAILABLE)).toBeNull();
+  });
+
+  it('refuses a viewer even when users may choose', () => {
+    expect(modelChoiceRefusal(cfg({ modelChoice: 'all' }), 'viewer', AVAILABLE)?.status).toBe(403);
+  });
+
+  it('accepts the administrator\'s fixed model and refuses any other', () => {
+    const forced = cfg({ routing: { enabled: true, forceModel: AVAILABLE } });
+
+    expect([modelChoiceRefusal(forced, 'viewer', AVAILABLE), modelChoiceRefusal(forced, 'admin', 'openai/other')?.status]).toEqual([null, 400]);
   });
 });

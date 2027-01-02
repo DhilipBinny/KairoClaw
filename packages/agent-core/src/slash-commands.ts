@@ -16,7 +16,7 @@ import {
   type MessageStore,
   type CompactionResult,
 } from './compaction.js';
-import { baseModel, selectModel, type ProviderAvailability } from './model-selection.js';
+import { baseModel, selectModel, type PinRule, type ProviderAvailability } from './model-selection.js';
 import { describeSelection, runModelCommand } from './model-command.js';
 import { COMPACTION_STOPPED_TEXT, NOTHING_TO_STOP_TEXT, SESSION_CHANNEL_LABELS, SESSION_LIST_FALLBACK_TIMEZONE, SESSIONS_PRIVATE_ACCOUNT_REQUIRED_TEXT } from './constants.js';
 
@@ -77,6 +77,10 @@ export interface SlashCommandContext {
    * it to the owner of a private chat and to a linked admin in a group.
    */
   canChangeModel?: boolean;
+  /** Whether the model choice setting lets this caller choose (see `roleMayChooseModel`). */
+  modelChoiceAllowed?: boolean;
+  /** Whether the setting still lets this chat's stored choice count. Default true. */
+  modelPinApplies?: PinRule;
 }
 
 /** Result of a slash command. */
@@ -86,6 +90,8 @@ export interface SlashCommandResult {
   reset?: boolean;
   /** The conversation's model choice changed: per-conversation routing memory is stale. */
   modelChanged?: boolean;
+  /** The command was stopped (a cancelled `/compact`). */
+  aborted?: boolean;
 }
 
 const SLASH_COMMANDS: Record<string, string> = {
@@ -151,7 +157,8 @@ export async function handleSlashCommand(
     try {
       const result = context.compact
         ? await context.compact()
-        : await checkAndCompact(session.id, baseModel(selectModel(config, session.metadata, context.isProviderAvailable), config), messageStore, undefined, config, context.callLLM, context.tenantId);
+        : await checkAndCompact(session.id, baseModel(selectModel(config, session.metadata, context.isProviderAvailable, context.modelPinApplies ?? true), config), messageStore, undefined, config, context.callLLM, context.tenantId);
+      if (!result.compacted && context.signal?.aborted) return { text: COMPACTION_STOPPED_TEXT, aborted: true };
       if (result.compacted) {
         const methodLabel = result.method === 'soft-clean' ? 'Soft clean' : 'Compacted';
         return {
@@ -162,7 +169,7 @@ export async function handleSlashCommand(
         text: `No compaction needed (${(result.tokens ?? 0).toLocaleString()} tokens, threshold: ${(result.threshold ?? 0).toLocaleString()})`,
       };
     } catch (e: unknown) {
-      if (context.signal?.aborted) return { text: COMPACTION_STOPPED_TEXT };
+      if (context.signal?.aborted) return { text: COMPACTION_STOPPED_TEXT, aborted: true };
       const msg = e instanceof Error ? e.message : String(e);
       return { text: `Compaction error: ${msg}` };
     }
@@ -176,6 +183,8 @@ export async function handleSlashCommand(
       mutateMetadata: (id, mutate, opts) => sessionStore.mutateMetadata(id, mutate, opts),
       isProviderAvailable: context.isProviderAvailable,
       canChangeModel: context.canChangeModel,
+      choiceAllowed: context.modelChoiceAllowed,
+      pinApplies: context.modelPinApplies,
     });
   }
 
@@ -235,7 +244,7 @@ async function formatStatus(context: SlashCommandContext): Promise<string> {
   const { messageStore, config, session } = context;
   const messages = await messageStore.listBySession(session.id);
   const tokenEst = estimateMessageTokens(messages);
-  const selection = selectModel(config, session.metadata, context.isProviderAvailable);
+  const selection = selectModel(config, session.metadata, context.isProviderAvailable, context.modelPinApplies ?? true);
   const compaction = await needsCompaction(session.id, baseModel(selection, config), messageStore, config);
   const images = await readImageUsage(context);
   return (
