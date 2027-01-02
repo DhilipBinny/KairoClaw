@@ -17,11 +17,11 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { DatabaseAdapter } from '@agw/types';
 import { plainDirExistsSync, resolvePlainDirSync } from './plain-dirs.js';
+import { DAILY_SESSION_FILE, SCOPE_DOCUMENTS_DIR, SCOPE_SESSIONS_DIR, SCOPE_MEDIA_DIR, SCOPE_SUBDIRS } from './constants.js';
 
 // ── Inlined constants (previously from core/constants.ts) ─────
 const SCOPE_DIR_NAME = 'scopes';
-/** Folders every scope gets, relative to the scope root. */
-const SCOPE_SUBDIRS = [path.join('memory', 'sessions'), path.join('memory', 'session-context'), 'documents', 'media'];
+const NOT_MERGEABLE = 'Scope entry is a link, a hard-linked file, or not a plain file or folder';
 
 /**
  * A scope key is used as a single path segment under scopes/. It must not be
@@ -39,7 +39,6 @@ const GLOBAL_ONLY_FILES = ['RULES.md', 'IDENTITY.md', 'SOUL.md'];
 const GROUP_CAPABLE_CHANNELS = ['telegram', 'whatsapp', 'web'];
 const SHARED_DIR = 'shared';
 const GROUP_SCOPE_PREFIX = 'group_';
-const DOCUMENTS_DIR = 'documents';
 
 /**
  * Derive the scope key for per-user isolation.
@@ -200,92 +199,149 @@ export function ensureScopeDir(
 
 /**
  * Migrate old channel-based scopes (telegram:123, whatsapp:456) to user UUID scopes.
- * For each sender_link in DB, if old scope dir exists, merge into user UUID scope.
- * Merges memory files (keeps newest), then removes old dir.
- * Safe to run multiple times — skips already-migrated dirs.
+ * Only links to active accounts in this workspace's tenant count; a sender
+ * linked to more than one account is skipped. Memory and other scope files are
+ * merged into the account's scope (newest wins) and removed from the old scope.
+ * Inbound files in the old scope's media/ folder are never moved: they stay
+ * with the sender scope they were saved in. Safe to run repeatedly.
  */
 export async function migrateScopesToUserUUID(
   workspace: string,
   db: DatabaseAdapter,
+  tenantId: string,
 ): Promise<{ migrated: number; skipped: number }> {
-  const scopesDir = path.join(workspace, SCOPE_DIR_NAME);
-  if (!fs.existsSync(scopesDir)) return { migrated: 0, skipped: 0 };
+  try {
+    if (!plainDirExistsSync(workspace, SCOPE_DIR_NAME)) return { migrated: 0, skipped: 0 };
+  } catch {
+    // scopes/ itself is a link or not a folder: touch nothing.
+    return { migrated: 0, skipped: 0 };
+  }
 
-  // Get all sender_links to know which channel:sender maps to which user
   const links = await db.query<{ channel_type: string; sender_id: string; user_id: string }>(
-    'SELECT channel_type, sender_id, user_id FROM sender_links',
+    `SELECT l.channel_type, l.sender_id, l.user_id FROM sender_links l
+     JOIN users u ON u.id = l.user_id AND u.tenant_id = l.tenant_id
+     WHERE l.tenant_id = ? AND u.active = 1`,
+    [tenantId],
   );
+  const owners = new Map<string, Set<string>>();
+  for (const link of links) {
+    const oldKey = `${link.channel_type}:${link.sender_id}`;
+    owners.set(oldKey, (owners.get(oldKey) ?? new Set()).add(link.user_id));
+  }
 
   let migrated = 0;
   let skipped = 0;
-
-  for (const link of links) {
-    const oldKey = `${link.channel_type}:${link.sender_id}`;
-    const newKey = link.user_id;
-
-    // These come straight from DB rows (sender ids are attacker-influenceable).
-    // A traversal sequence here would make fs.rmSync/copy escape scopes/, so
-    // skip any key that isn't a safe single path segment.
-    if (!isSafeScopeKey(oldKey) || !isSafeScopeKey(newKey)) { skipped++; continue; }
-
-    const oldDir = path.join(scopesDir, oldKey);
-    const newDir = path.join(scopesDir, newKey);
-
-    // Skip if old dir doesn't exist (already migrated or never created)
-    if (!fs.existsSync(oldDir)) { skipped++; continue; }
-
-    // Skip if old and new are the same (shouldn't happen)
-    if (oldKey === newKey) { skipped++; continue; }
-
-    // Create new scope dir
-    fs.mkdirSync(path.join(newDir, 'memory', 'sessions'), { recursive: true });
-
-    // Merge files: copy from old to new, newer file wins
-    mergeDir(oldDir, newDir);
-
-    // Remove old dir
-    fs.rmSync(oldDir, { recursive: true, force: true });
-    migrated++;
+  for (const [oldKey, userIds] of owners) {
+    const [newKey] = userIds;
+    if (userIds.size === 1 && newKey && migrateScopeDir(workspace, oldKey, newKey)) migrated++;
+    else skipped++;
   }
-
   return { migrated, skipped };
 }
 
-/** Recursively merge srcDir into destDir. Newer files win on conflict. */
-function mergeDir(srcDir: string, destDir: string): void {
-  if (!fs.existsSync(srcDir)) return;
-  const entries = fs.readdirSync(srcDir, { withFileTypes: true });
+/**
+ * Merge one channel scope into an account scope, leaving its media/ folder in
+ * place. The whole source tree and every destination path it maps to are
+ * checked first without following links; a link or anything other than a
+ * plain folder or regular file refuses the scope before anything changes.
+ * Source entries are removed only after all of them were merged. Returns
+ * false when the scope was skipped or had nothing to move.
+ */
+function migrateScopeDir(workspace: string, oldKey: string, newKey: string): boolean {
+  // These come straight from DB rows (sender ids are attacker-influenceable).
+  if (!isSafeScopeKey(oldKey) || !isSafeScopeKey(newKey) || oldKey === newKey) return false;
+  const oldRel = path.join(SCOPE_DIR_NAME, oldKey);
+  const newRel = path.join(SCOPE_DIR_NAME, newKey);
+  try {
+    if (!plainDirExistsSync(workspace, oldRel)) return false;
+    plainDirExistsSync(workspace, newRel);
+    const root = fs.realpathSync(workspace);
+    const oldDir = path.join(root, oldRel);
+    const newDir = path.join(root, newRel);
+    const names = fs.readdirSync(oldDir).filter((name) => name !== SCOPE_MEDIA_DIR);
+    if (names.length === 0) return false;
+    for (const name of names) checkMergeable(path.join(oldDir, name), path.join(newDir, name));
 
-  for (const entry of entries) {
-    const srcPath = path.join(srcDir, entry.name);
-    const destPath = path.join(destDir, entry.name);
+    resolvePlainDirSync(workspace, path.join(newRel, SCOPE_SESSIONS_DIR));
+    for (const name of names) mergeEntry(path.join(oldDir, name), path.join(newDir, name), name);
+    for (const name of names) fs.rmSync(path.join(oldDir, name), { recursive: true, force: true });
+    removeIfEmpty(path.join(oldDir, SCOPE_MEDIA_DIR));
+    removeIfEmpty(oldDir);
+    return true;
+  } catch {
+    return false;
+  }
+}
 
-    if (entry.isDirectory()) {
-      fs.mkdirSync(destPath, { recursive: true });
-      mergeDir(srcPath, destPath);
-    } else {
-      // If dest exists: session files always merge, other files newer-wins
-      if (fs.existsSync(destPath)) {
-        const isSessionFile = /^\d{4}-\d{2}-\d{2}\.md$/.test(entry.name);
-        if (isSessionFile) {
-          // Session files (daily notes): append unique content from src
-          const srcContent = fs.readFileSync(srcPath, 'utf8').trim();
-          const destContent = fs.readFileSync(destPath, 'utf8');
-          if (srcContent && !destContent.includes(srcContent)) {
-            fs.appendFileSync(destPath, '\n\n' + srcContent);
-          }
-        } else {
-          // Non-session files (PROFILE.md, USER.md): keep newer
-          const srcStat = fs.statSync(srcPath);
-          const destStat = fs.statSync(destPath);
-          if (srcStat.mtimeMs > destStat.mtimeMs) {
-            fs.copyFileSync(srcPath, destPath);
-          }
-        }
-      } else {
-        fs.copyFileSync(srcPath, destPath);
-      }
+/** The type of whatever sits at `p` (not following a link), or null when nothing does. */
+function lstatOrNull(p: string): fs.Stats | null {
+  try {
+    return fs.lstatSync(p);
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === 'ENOENT') return null;
+    throw e;
+  }
+}
+
+/**
+ * Throw unless `src` is a plain folder or regular file (recursively) and each
+ * matching destination is absent or of the same plain kind.
+ */
+function checkMergeable(src: string, dest: string): void {
+  const srcStat = fs.lstatSync(src);
+  const destStat = lstatOrNull(dest);
+  if (srcStat.isDirectory()) {
+    if (destStat && !destStat.isDirectory()) throw new Error(NOT_MERGEABLE);
+    for (const name of fs.readdirSync(src)) checkMergeable(path.join(src, name), path.join(dest, name));
+    return;
+  }
+  // A hard-linked file shares its contents with a path elsewhere; treat it like a link.
+  if (!isSingleLinkFile(srcStat) || (destStat && !isSingleLinkFile(destStat))) throw new Error(NOT_MERGEABLE);
+}
+
+function isSingleLinkFile(stat: fs.Stats): boolean {
+  return stat.isFile() && stat.nlink === 1;
+}
+
+/** Merge a checked entry: folders level by level, files by mergeFile. */
+function mergeEntry(src: string, dest: string, name: string): void {
+  if (!fs.lstatSync(src).isDirectory()) {
+    mergeFile(src, dest, name);
+    return;
+  }
+  try {
+    fs.mkdirSync(dest);
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code !== 'EEXIST') throw e;
+  }
+  const destStat = fs.lstatSync(dest);
+  if (destStat.isSymbolicLink() || !destStat.isDirectory()) throw new Error(NOT_MERGEABLE);
+  for (const child of fs.readdirSync(src)) mergeEntry(path.join(src, child), path.join(dest, child), child);
+}
+
+function removeIfEmpty(dir: string): void {
+  try {
+    if (fs.lstatSync(dir).isDirectory() && fs.readdirSync(dir).length === 0) fs.rmdirSync(dir);
+  } catch { /* missing: nothing to remove */ }
+}
+
+/** Merge one checked file: daily session notes append unique content, other files keep the newer copy. */
+function mergeFile(srcPath: string, destPath: string, name: string): void {
+  const destStat = lstatOrNull(destPath);
+  if (!destStat) {
+    fs.copyFileSync(srcPath, destPath, fs.constants.COPYFILE_EXCL);
+    return;
+  }
+  if (!destStat.isFile()) throw new Error(NOT_MERGEABLE);
+  if (DAILY_SESSION_FILE.test(name)) {
+    const srcContent = fs.readFileSync(srcPath, 'utf8').trim();
+    const destContent = fs.readFileSync(destPath, 'utf8');
+    if (srcContent && !destContent.includes(srcContent)) {
+      fs.appendFileSync(destPath, '\n\n' + srcContent);
     }
+  } else if (fs.lstatSync(srcPath).mtimeMs > destStat.mtimeMs) {
+    // Non-session files (PROFILE.md, USER.md): keep newer
+    fs.copyFileSync(srcPath, destPath);
   }
 }
 
@@ -295,9 +351,9 @@ function mergeDir(srcDir: string, destDir: string): void {
  */
 export function migrateToSharedDir(workspace: string): { migrated: boolean } {
   const sharedDir = path.join(workspace, SHARED_DIR);
-  const sharedDocs = path.join(sharedDir, DOCUMENTS_DIR);
+  const sharedDocs = path.join(sharedDir, SCOPE_DOCUMENTS_DIR);
   const sharedMedia = path.join(sharedDir, 'media');
-  const oldDocs = path.join(workspace, DOCUMENTS_DIR);
+  const oldDocs = path.join(workspace, SCOPE_DOCUMENTS_DIR);
   const oldMedia = path.join(workspace, 'media');
 
   // Skip if shared/ already has documents (already migrated)

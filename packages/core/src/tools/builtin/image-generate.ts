@@ -23,7 +23,7 @@ import {
 import { UsageRepository } from '../../db/repositories/usage.js';
 import type { DatabaseAdapter } from '../../db/index.js';
 import { resolveImageProvider, type ResolvedImageProvider, type SecretsReader } from '../../image-generation/provider.js';
-import { ImageSpendGuard, IMAGE_USAGE_PROVIDER_SUFFIX, type SpendReservation } from '../../image-generation/spend-guard.js';
+import { imageSpendGuard as spendGuard, IMAGE_USAGE_PROVIDER_SUFFIX, type SpendReservation } from '../../image-generation/spend-guard.js';
 import type { UsageOutcome } from '../../constants.js';
 import { loadImageInput, totalInputBytes, ImageInputError } from '../../image-generation/inputs.js';
 import { imageGenerationLimits } from '../../image-generation/limits.js';
@@ -38,8 +38,6 @@ const BACKGROUNDS: readonly ImageBackground[] = ['auto', 'opaque', 'transparent'
 const OUTPUT_FILE_PREFIX = 'image-';
 const SAFETY_ID_HEX_CHARS = 32;
 
-/** One guard per process so concurrent calls share the in-flight reservations. */
-const spendGuard = new ImageSpendGuard();
 /** Generations running now in this process (bounded by IMAGE_GEN_MAX_CONCURRENT). */
 let activeGenerations = 0;
 
