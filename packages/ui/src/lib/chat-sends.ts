@@ -83,6 +83,17 @@ export class SendTracker {
     return send;
   }
 
+  /**
+   * The server answered the message directly (a control command such as a
+   * typed /stop): nothing runs and no draft is kept.
+   */
+  settle(clientMsgId: unknown): PendingSend | null {
+    const send = typeof clientMsgId === 'string' ? this.pending.get(clientMsgId) : undefined;
+    if (!send) return null;
+    this.pending.delete(send.clientMsgId);
+    return send;
+  }
+
   /** The server refused the message: keep its draft (and which files it rejected) for its conversation. */
   refuse(clientMsgId: unknown, rejected?: Array<{ index: number; reason: string }>): PendingSend | null {
     const send = typeof clientMsgId === 'string' ? this.pending.get(clientMsgId) : undefined;

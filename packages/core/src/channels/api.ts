@@ -15,6 +15,8 @@ import { createModuleLogger, withTraceIdAsync, getTraceId } from '../observabili
 import { sanitizeInput, detectPromptInjection, prefixInjectionWarning, INPUT_MAX_LENGTH } from '@agw/security';
 import { AgentQueue } from '../queue/index.js';
 import { API_MODEL_MAX_LENGTH, defaultApiChatId, resolveApiChatId } from './session-key.js';
+import { isStopCommand, NOTHING_TO_STOP_TEXT, STOP_REQUESTED_TEXT } from '@agw/agent-core';
+import { ActiveTurns, TurnCancellation } from './active-turns.js';
 
 const log = createModuleLogger('system');
 const apiQueue = new AgentQueue();
@@ -104,11 +106,15 @@ export interface ChatApiOptions {
    * provider reachable). Without it, requests naming a model are refused.
    */
   isModelAvailable?: (model: string) => Promise<boolean>;
+  /** Running replies shared with other channels, so a typed /stop reaches them. */
+  activeTurns?: ActiveTurns;
 }
 
 /** A request that passed the checks that need no waiting, ready to queue. */
 interface ApiTurn {
   inbound: InboundMessage;
+  /** A standalone typed /stop: stops the conversation's running reply instead of queueing. */
+  stop: boolean;
   /** Conversation key, echoed to the client as `sessionId`. */
   chatId: string;
   requestId: string;
@@ -173,6 +179,7 @@ function prepareApiTurn(request: FastifyRequest, reply: FastifyReply, mode: 'sse
 
   log.info({ requestId, userId: user.id, len: text.length, mode, keyed: chatId !== defaultApiChatId(user.id), model }, 'REST chat');
   return {
+    stop: isStopCommand(text),
     inbound: {
       text, channel: 'api', chatId, chatType: 'private', userId: user.id,
       senderName: user.name || 'API User',
@@ -207,16 +214,49 @@ async function admitQueuedTurn(turn: ApiTurn, opts: ChatApiOptions): Promise<Ref
  */
 function runQueued(
   turn: ApiTurn,
-  opts: ChatApiOptions,
-  callbacks: AgentCallbacks | undefined,
+  opts: ChatApiOptions & { activeTurns: ActiveTurns },
+  cancel: TurnCancellation,
+  callbacks: AgentCallbacks,
   onAdmitted?: () => boolean,
 ): Promise<{ refusal: Refusal } | { result: AgentResult }> {
   return apiQueue.enqueue(turn.chatId, async () => {
     const refusal = await admitQueuedTurn(turn, opts);
     if (refusal) return { refusal };
-    if (onAdmitted && !onAdmitted()) return { refusal: CLIENT_GONE };
-    return { result: await opts.runner(turn.inbound, callbacks) };
+    if (cancel.signal.aborted || (onAdmitted && !onAdmitted())) return { refusal: CLIENT_GONE };
+    const active = opts.activeTurns.start({ channel: 'api', chatId: turn.chatId, actorId: turn.user.id }, cancel);
+    try {
+      return { result: await opts.runner(turn.inbound, { ...callbacks, signal: cancel.signal, closeCancellation: () => cancel.close() }) };
+    } finally {
+      active.release();
+    }
   });
+}
+
+/**
+ * Signal the caller's running reply in this conversation (typed /stop). The
+ * credential is checked again first, as the request may have been
+ * authenticated before its key was revoked. Returns the reply text, or a refusal.
+ */
+async function stopRunning(turn: ApiTurn, opts: ChatApiOptions, activeTurns: ActiveTurns): Promise<{ text: string } | { refusal: Refusal }> {
+  if (!opts.isCredentialCurrent || !(await opts.isCredentialCurrent(turn.user))) {
+    log.warn({ requestId: turn.requestId, userId: turn.user.id, category: 'security' }, 'REST chat stop refused: credential no longer valid');
+    return { refusal: { status: 401, error: 'Unauthorized' } };
+  }
+  const outcome = activeTurns.stop('api', turn.chatId, turn.user.id);
+  log.info({ requestId: turn.requestId, userId: turn.user.id, outcome }, 'REST chat stop');
+  return { text: outcome === 'stopping' ? STOP_REQUESTED_TEXT : NOTHING_TO_STOP_TEXT };
+}
+
+/**
+ * Stop the turn when the response closes before it was ended (the client went
+ * away), including a connection already gone when this is called. Reading the
+ * whole request body is not a disconnect. Returns the listener's remover.
+ */
+function stopOnDisconnect(reply: FastifyReply, cancel: TurnCancellation): () => void {
+  const onClose = () => { if (!reply.raw.writableEnded) cancel.stop(); };
+  reply.raw.on('close', onClose);
+  if (reply.raw.destroyed || reply.raw.socket?.destroyed) onClose();
+  return () => { reply.raw.off('close', onClose); };
 }
 
 /** Fields shared by the sync reply and the stream's done event. */
@@ -224,6 +264,7 @@ function replyFields(turn: ApiTurn, result: AgentResult) {
   return {
     sessionId: turn.chatId,
     ...(result.model ? { model: result.model } : {}),
+    ...(result.aborted ? { aborted: true } : {}),
     ...(result.media && result.media.length > 0 ? { media: apiMedia(result.media) } : {}),
   };
 }
@@ -233,6 +274,8 @@ function replyFields(turn: ApiTurn, result: AgentResult) {
  */
 export const registerChatRoutes: FastifyPluginAsync<ChatApiOptions> = async (app, opts) => {
   const { tenantId } = opts;
+  const activeTurns = opts.activeTurns ?? new ActiveTurns();
+  const runOpts = { ...opts, activeTurns };
 
   // Reject non-string fields before schema validation can coerce them (123 → "123").
   app.addHook('preValidation', async (request, reply) => {
@@ -257,17 +300,16 @@ export const registerChatRoutes: FastifyPluginAsync<ChatApiOptions> = async (app
       if (!turn) return reply;
       const { requestId } = turn;
 
-      let aborted = false;
+      // The client going away stops the turn (queued: it never runs; running: it is cancelled).
+      const cancel = new TurnCancellation();
+      const stopWatching = stopOnDisconnect(reply, cancel);
       let streaming = false;
-      // The response closing before it was ended means the client went away.
-      reply.raw.on('close', () => { if (!reply.raw.writableEnded) aborted = true; });
       const sendSSE = (event: string, data: unknown): void => {
-        if (aborted) return;
+        if (reply.raw.writableEnded || reply.raw.destroyed) return;
         try { reply.raw.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`); } catch { /* client disconnected */ }
       };
-      // A client that left while its request was queued gets no turn (and no spend).
       const openStream = (): boolean => {
-        if (aborted) return false;
+        if (cancel.signal.aborted) return false;
         reply.hijack();
         reply.raw.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache', Connection: 'keep-alive', 'X-Request-Id': requestId });
         streaming = true;
@@ -275,7 +317,13 @@ export const registerChatRoutes: FastifyPluginAsync<ChatApiOptions> = async (app
       };
 
       try {
-        const outcome = await runQueued(turn, opts, {
+        if (turn.stop) {
+          const stop = await stopRunning(turn, opts, activeTurns);
+          if ('refusal' in stop) return reply.code(stop.refusal.status).send({ error: stop.refusal.error, statusCode: stop.refusal.status });
+          if (openStream()) sendSSE('done', { text: stop.text, sessionId: turn.chatId, usage: { inputTokens: 0, outputTokens: 0 }, requestId });
+          return reply;
+        }
+        const outcome = await runQueued(turn, runOpts, cancel, {
           onDelta: (delta: string) => sendSSE('delta', { text: delta, requestId }),
           onToolStart: (name: string, args: Record<string, unknown>) => sendSSE('tool_start', { name, args: Object.keys(args || {}), requestId }),
           onToolEnd: (name: string, resultPreview: string) => sendSSE('tool_end', { name, preview: (resultPreview || '').slice(0, 200), requestId }),
@@ -288,7 +336,8 @@ export const registerChatRoutes: FastifyPluginAsync<ChatApiOptions> = async (app
         if (!streaming) return reply.code(500).send({ error: 'Internal server error', statusCode: 500 });
         sendSSE('error', { message: 'Internal server error', requestId });
       } finally {
-        if (streaming && !aborted) {
+        stopWatching();
+        if (streaming && !reply.raw.destroyed) {
           try { reply.raw.end(); } catch { /* ignore */ }
         }
       }
@@ -303,9 +352,17 @@ export const registerChatRoutes: FastifyPluginAsync<ChatApiOptions> = async (app
     async (request: FastifyRequest, reply: FastifyReply) => withTraceIdAsync(async () => {
       const turn = prepareApiTurn(request, reply, 'sync');
       if (!turn) return reply;
+      if (turn.stop) {
+        const stop = await stopRunning(turn, opts, activeTurns);
+        if ('refusal' in stop) return reply.code(stop.refusal.status).send({ error: stop.refusal.error, statusCode: stop.refusal.status });
+        const response: ChatResponse = { text: stop.text, sessionId: turn.chatId, usage: { inputTokens: 0, outputTokens: 0 } };
+        return reply.send(response);
+      }
 
+      const cancel = new TurnCancellation();
+      const stopWatching = stopOnDisconnect(reply, cancel);
       try {
-        const outcome = await runQueued(turn, opts, undefined);
+        const outcome = await runQueued(turn, runOpts, cancel, {});
         if ('refusal' in outcome) return reply.code(outcome.refusal.status).send({ error: outcome.refusal.error, statusCode: outcome.refusal.status });
         const { result } = outcome;
         const response: ChatResponse = {
@@ -317,6 +374,8 @@ export const registerChatRoutes: FastifyPluginAsync<ChatApiOptions> = async (app
       } catch (e: unknown) {
         log.error({ err: e instanceof Error ? e.message : String(e), requestId: turn.requestId }, 'REST chat sync error');
         return reply.code(500).send({ error: 'Internal server error', statusCode: 500 });
+      } finally {
+        stopWatching();
       }
     }),
   );

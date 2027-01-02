@@ -109,3 +109,14 @@ describe('SendTracker.returnAccepted', () => {
     expect(tracker.hasDraft('main')).toBe(false);
   });
 });
+
+describe('SendTracker.settle', () => {
+  it('ends a message answered directly, keeping no draft and no run', () => {
+    const tracker = new SendTracker();
+    tracker.start(send('m1', 'main'));
+
+    tracker.settle('m1');
+
+    expect([tracker.isSending('main'), tracker.hasDraft('main'), tracker.runFor('main')]).toEqual([false, false, null]);
+  });
+});

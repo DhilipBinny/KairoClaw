@@ -73,6 +73,8 @@ export interface ChatResponse {
   sessionId: string;
   /** Model that produced the reply (after any failover). */
   model?: string;
+  /** The reply was stopped (typed `/stop` or client disconnect); `text` is what was written before it stopped. */
+  aborted?: boolean;
   /** Token usage for this turn. */
   usage: {
     inputTokens: number;

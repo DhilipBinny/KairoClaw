@@ -50,6 +50,8 @@ export interface SlashCommandContext {
   isProviderAvailable?: ProviderAvailability;
   /** Whether this caller may change the conversation's model (see `mayChangeSessionModel`). */
   canChangeModel?: boolean;
+  /** The turn's cancellation; a stopped `/compact` leaves the history unchanged. */
+  signal?: AbortSignal;
 }
 
 /**
@@ -137,8 +139,9 @@ export async function handleSlashCommand(
     callLLM,
     listVisibleSessions: boundSessionList(db, tenantId, actor),
     imageUsageToday: boundImageUsage(db, tenantId, config, actor),
-    compact: () => compactOnRequest(session.id, compactModel, db, config, callLLM, tenantId, scopeKey),
+    compact: () => compactOnRequest(session.id, compactModel, db, config, callLLM, tenantId, scopeKey, context.signal),
     isProviderAvailable,
     canChangeModel: context.canChangeModel,
+    signal: context.signal,
   });
 }

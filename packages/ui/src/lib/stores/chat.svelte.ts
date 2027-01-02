@@ -546,6 +546,19 @@ export function initChatListeners(): void {
   );
 
   _unsubscribers.push(
+    // A control command (typed /stop) answered at once: no run, no stored reply.
+    ws.on('chat.control', (msg) => {
+      const settled = _sends.settle(msg.clientMsgId);
+      if (!settled) return;
+      sendsChanged();
+      if (settled.sessionKey !== _selection.sessionKey || !ownsOpenChat()) return;
+      _messages = [..._messages, {
+        id: `msg-${++_msgCounter}`, role: 'assistant', content: String(msg.text ?? ''), timestamp: Date.now(),
+      }];
+    })
+  );
+
+  _unsubscribers.push(
     ws.on('chat.history.result', (msg) => {
       if (!acceptsHistory(_selection, _historyId, msg)) return;
       // A failed read, or a stored chat that is gone, is not an empty chat.

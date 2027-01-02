@@ -47,7 +47,7 @@ import {
 import { checkAndCompact, compactSession, type CompactionResult } from './compaction.js';
 import { handleSlashCommand } from './slash-commands.js';
 import { derivePrivateActor, isForeignPrivateSession, mayChangeSessionModel } from './private-actor.js';
-import { IMAGE_GEN_TOOL_NAME, MAX_TOOL_RESULT_CHARS, MAX_TOTAL_TOOL_RESULTS, TOOL_LOOP_THRESHOLD, SESSION_RESET_INCOMPLETE_TEXT, REQUESTED_MODEL_UNAVAILABLE_TEXT } from '../constants.js';
+import { IMAGE_GEN_TOOL_NAME, MAX_TOOL_RESULT_CHARS, MAX_TOTAL_TOOL_RESULTS, TOOL_LOOP_THRESHOLD, SESSION_RESET_INCOMPLETE_TEXT, REQUESTED_MODEL_UNAVAILABLE_TEXT, SDK_TOOL_STOPPED_TEXT } from '../constants.js';
 import { SubAgentRegistry } from './subagent-registry.js';
 import { authorizeAttachment } from '../media/reply-attachment.js';
 import { addHistoryMediaNotes, generatedMediaRef, mediaNote, saveUploadedImages, type MediaRef, type MediaScope } from './media-refs.js';
@@ -184,6 +184,8 @@ export interface AgentContext {
    * stops promptly and returns the partial result with `aborted: true`.
    */
   signal?: AbortSignal;
+  /** See `AgentCallbacks.closeCancellation`: closes the stop window before a completed result is committed. */
+  closeCancellation?: () => boolean;
 }
 
 /** Observability callbacks fired around each round. */
@@ -252,6 +254,15 @@ function storedUserText(inbound: InboundMessage, supportsVision: boolean): strin
   return typeof content === 'string' ? content : inbound.text;
 }
 
+/** Result of a turn stopped before it stored or spent anything. */
+function stoppedBeforeStart(): AgentResult { return { text: null, aborted: true }; }
+
+/** Close the stop window before committing; false when the turn was already stopped. */
+function closeStopWindow(context: AgentContext): boolean {
+  if (context.closeCancellation) return context.closeCancellation();
+  return !context.signal?.aborted;
+}
+
 // ─── Stage: Model routing ────────────────────────────────────
 
 async function resolveModel(
@@ -278,7 +289,8 @@ async function resolveModel(
   }
   if (routingOn) {
     const previousTier = context.ephemeral ? undefined : routingTierMemory.get(routingMemoryKey(context.tenantId, context.session.id));
-    const result = await routeModel(inbound, context.callLLM, context.config, context.isProviderAvailable, previousTier);
+    const callLLM: typeof context.callLLM = (a) => context.callLLM({ ...a, signal: context.signal });
+    const result = await routeModel(inbound, callLLM, context.config, context.isProviderAvailable, previousTier);
     log.info({ tier: result.tier, reason: result.reason, stage: result.stage, model: result.model, category: 'routing' }, 'Model routed');
     if (result.stage === 'rule' && result.reason.startsWith('user override')) {
       return { model: result.model, inbound: { ...inbound, text: stripModelOverride(inbound.text) }, tier: result.tier };
@@ -317,7 +329,7 @@ async function runSlashCommand(
   const session = foreign ? { ...context.session, metadata: '{}' } : context.session;
   const [cmd, ...rest] = trimmed.split(/\s+/);
   const slashResult = await handleSlashCommand(cmd!, rest.join(' '), {
-    db, config, session, tenantId, userId, callLLM: context.callLLM, scopeKey: context.scopeKey,
+    db, config, session, tenantId, userId, callLLM: context.callLLM, scopeKey: context.scopeKey, signal: context.signal,
     actor: derivePrivateActor(context, inbound),
     isProviderAvailable: context.isProviderAvailable,
     canChangeModel: !foreign && mayChangeSessionModel(context, inbound),
@@ -436,9 +448,11 @@ function createSdkToolExecutor(s: RunState, context: AgentContext, callbacks: Ag
       s.reqLog.error({ tool: name, category: 'security' }, 'Blocked egress tool call: arguments contain a secret');
       return blocked;
     }
+    // A stopped turn starts no more tools, even from a late provider callback.
+    if (context.signal?.aborted) return JSON.stringify({ error: SDK_TOOL_STOPPED_TEXT });
     try {
-      const result = await execute(name, args, { session: context.session, user: context.user, scopeKey: context.scopeKey } as any);
-      await collectToolMedia(result, name, s, context, callbacks);
+      const result = await execute(name, args, { session: context.session, user: context.user, scopeKey: context.scopeKey, signal: context.signal } as any);
+      if (!context.signal?.aborted) await collectToolMedia(result, name, s, context, callbacks);
       return typeof result === 'string' ? result : JSON.stringify(result);
     } catch (e) {
       return JSON.stringify({ error: `Tool execution failed: ${e instanceof Error ? e.message : String(e)}` });
@@ -898,10 +912,13 @@ async function firstRoundTools(context: AgentContext): Promise<ToolDefinition[]>
 async function preTurnCompact(context: AgentContext, model: string, overheadTokens: number, reqLog: RunState['reqLog']): Promise<CompactionResult | null> {
   const { session, db, config, tenantId, scopeKey } = context;
   try {
-    const result = await checkAndCompact(session.id, model, db, config, context.callLLM, tenantId, scopeKey, { overheadTokens });
+    const callLLM: typeof context.callLLM = (a) => context.callLLM({ ...a, signal: context.signal });
+    const result = await checkAndCompact(session.id, model, db, config, callLLM, tenantId, scopeKey, { overheadTokens, signal: context.signal });
     if (!result.compacted && result.reason) reqLog.info({ reason: result.reason }, 'Pre-turn compaction made no change');
     return result;
   } catch (e: unknown) {
+    // Stopped mid-summary: history is unchanged; the caller sees the stop next.
+    if (context.signal?.aborted) return { compacted: false };
     reqLog.warn({ err: e instanceof Error ? e.message : String(e) }, 'Compaction check failed');
     return null;
   }
@@ -918,7 +935,7 @@ async function reactiveCompact(s: RunState, context: AgentContext): Promise<void
     systemPrompt: s.systemPrompt, tools: s.tools, caps: s.caps, thinking: s.thinkingConfig,
     replyContext: s.inbound.replyContext && { ...s.inbound.replyContext, images: undefined },
   });
-  const result = await compactSession(session.id, tenantId, s.model, db, config, (a) => context.callLLM({ ...a, signal: context.signal }), context.scopeKey, { overheadTokens });
+  const result = await compactSession(session.id, tenantId, s.model, db, config, (a) => context.callLLM({ ...a, signal: context.signal }), context.scopeKey, { overheadTokens, signal: context.signal });
   // A no-op left the table (and this turn's user-message id) untouched.
   if (result.compacted) {
     await reloadAfterRewrite(s, context);
@@ -999,6 +1016,8 @@ export async function runAgent(
 
   // ── Slash commands ──────────────────────────────────────
   // Handled before routing, so a command never pays for a classifier call.
+  // Stopped before it started (while queued): run no command, store nothing, call no model.
+  if (context.signal?.aborted) return stoppedBeforeStart();
   const slash = await runSlashCommand(inboundParam, context, sessionRepo, baseLog);
   if (slash) return slash;
   if (!inboundParam.text.trim()) return { text: null };
@@ -1013,6 +1032,7 @@ export async function runAgent(
 
   // ── Model routing ───────────────────────────────────────
   const routing = await resolveModel(inboundParam, context);
+  if (context.signal?.aborted) return stoppedBeforeStart();
   const model = routing.model;
   let inbound = routing.inbound;
   // A bare inline tier ("@opus ") leaves nothing to answer.
@@ -1056,6 +1076,9 @@ export async function runAgent(
     }
   }
 
+  // Stopped during compaction: nothing more to prepare.
+  if (context.signal?.aborted) return stoppedBeforeStart();
+
   // ── Session memory ──────────────────────────────────────
   // Read after compaction, from the stored row when compaction may have saved
   // a new cursor, not from the row this run started with.
@@ -1086,6 +1109,8 @@ export async function runAgent(
   const messages = normalizeMessages(history, userContent);
   // The quote and saved-path note are for the model only; the stored message is what the user sent.
   const persistText = storedUserText(inbound, caps.supportsVision);
+  // Stopped during setup (classifier, compaction, hooks): the message is not stored.
+  if (context.signal?.aborted) return stoppedBeforeStart();
   const userMsgResult = messageRepo ? await messageRepo.create({
     sessionId: session.id, tenantId, role: 'user', content: persistText,
     metadata: JSON.stringify({
@@ -1198,6 +1223,7 @@ export async function runAgent(
             reqLog.warn({ err: compactErr instanceof Error ? compactErr.message : String(compactErr) }, 'Stage 2 compaction failed');
           }
         }
+        if (context.signal?.aborted) { s.aborted = true; break; }
 
         // Stage 3: Retry
         try {
@@ -1314,22 +1340,29 @@ export async function runAgent(
   // Release any held-back tail so the live stream shows the complete reply.
   // Skipped on abort (the partial text is returned via streamedParts) and
   // suppressed by the emit guard if an injection was detected mid-turn (#185).
-  if (!s.aborted) {
-    streamRedactor?.flush();
-    thinkingRedactor?.flush();
-  }
-  context.signal?.removeEventListener('abort', onParentAbort);
   // On cancellation, kill any in-flight sub-agents before draining so they
-  // don't keep burning tokens after the parent turn was stopped.
+  // don't keep burning tokens after the parent turn was stopped. The abort
+  // listener stays attached through the drain, so a stop during it still
+  // reaches the children.
   if (s.aborted && s.subagentRegistry.size > 0) {
     const killed = s.subagentRegistry.abortAll();
     if (killed > 0) reqLog.info({ killed }, 'Cancelled in-flight sub-agents after abort');
   }
   if (s.subagentRegistry.size > 0) await s.subagentRegistry.drainAll();
+  context.signal?.removeEventListener('abort', onParentAbort);
+  // Commit point: from here the turn completes, so a later stop has nothing to stop.
+  if (!s.aborted && !closeStopWindow(context)) s.aborted = true;
+  if (!s.aborted) {
+    streamRedactor?.flush();
+    thinkingRedactor?.flush();
+  }
   if (s.aborted) {
     // Preserve any partial text streamed before cancellation so the result
     // isn't lossy for non-streaming consumers.
     if (!s.fullText) s.fullText = streamedParts.join('');
+    // Files a stopped turn produced are not delivered or stored as results.
+    s.collectedMedia = [];
+    s.generatedMediaRefs = [];
     reqLog.info({ round: s.round }, 'Agent turn cancelled');
   }
   if (s.round >= maxToolRounds) s.fullText += '\n\nReached maximum tool call rounds.';
@@ -1377,7 +1410,8 @@ export async function runAgent(
     if (routing.tier) routingTierMemory.set(tierKey, routing.tier);
     else routingTierMemory.clear(tierKey);
   }
-  triggerMemoryExtraction(s, context);
+  // A stopped turn starts no new background work.
+  if (!s.aborted) triggerMemoryExtraction(s, context);
 
   return {
     text: s.fullText || null,

@@ -115,6 +115,12 @@ export interface CompactionOptions {
    * summary was recently too large, even when the stage is re-checked.
    */
   manual?: boolean;
+  /**
+   * The turn's cancellation. A stop during summarization leaves the history
+   * unchanged (no truncation fallback); the call rejects with the abort reason.
+   * A rewrite that has started still completes, atomically.
+   */
+  signal?: AbortSignal;
 }
 
 /**
@@ -165,6 +171,7 @@ async function summarizeWithLLM(
   messages: MessageRow[],
   callLLM: CallLLMFn,
   model: string,
+  signal?: AbortSignal,
 ): Promise<string | null> {
   // Build a textual representation of the conversation to summarize
   const conversationLines: string[] = [];
@@ -229,6 +236,7 @@ ${conversationText}
       purpose: 'compaction',
       messages: [{ role: 'user', content: summarizationPrompt }],
       model,
+      ...(signal ? { signal } : {}),
       systemPrompt: 'You are a conversation summarizer. First reason through the conversation in <analysis> tags, then produce a structured summary with exactly four markdown sections: ## Active Tasks, ## Resolved Topics, ## Key Facts, ## Current Work. Be factual and concise. Do not add commentary or preamble outside the sections.',
     });
 
@@ -245,6 +253,8 @@ ${conversationText}
     }
     return null;
   } catch (err) {
+    // A stopped turn is not a provider failure: no truncation fallback.
+    if (signal?.aborted) throw err;
     const errMsg = err instanceof Error ? err.message : String(err);
     log.warn({ err: errMsg }, 'LLM summarization failed, falling back to truncation');
     return null;
@@ -610,6 +620,7 @@ interface CompactionRun {
   memory?: CompactionMemoryStore;
   /** Set once a catch-up extraction ran: one per hard compaction, whatever the candidate count. */
   caughtUp?: boolean;
+  signal?: AbortSignal;
 }
 
 interface SummaryPlan {
@@ -645,6 +656,8 @@ async function planSummary(run: CompactionRun, olderMessages: MessageRow[], mess
     }, olderMessages, messages);
     run.caughtUp = run.caughtUp || resolved.caughtUp;
     memoryState = resolved.state;
+    // A stop during the catch-up extraction ends planning here.
+    run.signal?.throwIfAborted();
     if (resolved.covered) {
       log.info({ sessionId: run.sessionId, length: resolved.covered.notes.length }, 'Compaction: using session memory as summary (no expensive LLM call)');
       return { text: resolved.covered.notes, method: 'session-memory', memoryState: resolved.covered.state };
@@ -654,9 +667,10 @@ async function planSummary(run: CompactionRun, olderMessages: MessageRow[], mess
   const evictedOlder = evictToolResults(olderMessages);
   if (run.callLLM) {
     try {
-      const text = await summarizeWithLLM(evictedOlder, run.callLLM, run.modelId);
+      const text = await summarizeWithLLM(evictedOlder, run.callLLM, run.modelId, run.signal);
       if (text) return { text, method: 'llm-summary', memoryState };
     } catch (err) {
+      if (run.signal?.aborted) throw err;
       const errMsg = err instanceof Error ? err.message : String(err);
       log.warn({ err: errMsg }, 'LLM summarization threw, falling back to truncation');
     }
@@ -844,6 +858,8 @@ async function hardCompact(run: CompactionRun, overheadTokens: number | undefine
     rememberIneffective(sessionId, prefixKey);
     return { compacted: false, reason: COMPACTION_NOOP_REASONS.noReduction, tokens: oldTokens };
   }
+  // Last point a stop can prevent the rewrite; once it starts it completes.
+  run.signal?.throwIfAborted();
   forgetIneffective(sessionId);
   archiveMessages(run, plan.olderMessages);
   await rewriteSession(run, plan);
@@ -881,8 +897,9 @@ function compactionRun(
   sessionId: string, tenantId: string, modelId: string, messageStore: MessageStore,
   db: DatabaseAdapter | undefined, config: GatewayConfig, callLLM: CallLLMFn | undefined, scopeKey: string | null | undefined,
   memory: CompactionMemoryStore | undefined,
+  signal?: AbortSignal,
 ): CompactionRun {
-  return { sessionId, tenantId, modelId, messageStore, db, config, callLLM, scopeKey, memory, workspace: config.agent?.workspace || '' };
+  return { sessionId, tenantId, modelId, messageStore, db, config, callLLM, scopeKey, memory, signal, workspace: config.agent?.workspace || '' };
 }
 
 /**
@@ -906,7 +923,7 @@ export async function compactSession(
   scopeKey?: string | null,
   options: CompactionOptions = {},
 ): Promise<CompactionResult> {
-  const run = compactionRun(sessionId, tenantId, modelId, messageStore, db, config, callLLM, scopeKey, options.memory);
+  const run = compactionRun(sessionId, tenantId, modelId, messageStore, db, config, callLLM, scopeKey, options.memory, options.signal);
   return hardCompact(run, options.overheadTokens, false);
 }
 
@@ -984,7 +1001,7 @@ export async function checkAndCompact(
       const firstMsg = await messageStore.listBySession(sessionId, 1);
       resolvedTenantId = firstMsg[0]?.tenant_id ?? 'default';
     }
-    const run = compactionRun(sessionId, resolvedTenantId, modelId, messageStore, db, config, callLLM, scopeKey, options.memory);
+    const run = compactionRun(sessionId, resolvedTenantId, modelId, messageStore, db, config, callLLM, scopeKey, options.memory, options.signal);
     return hardCompact(run, overheadTokens, !options.manual);
   }
 

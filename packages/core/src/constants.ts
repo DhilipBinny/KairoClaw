@@ -327,3 +327,5 @@ export const REQUESTED_MODEL_UNAVAILABLE_TEXT = 'The requested model is not avai
 export const WEBCHAT_MODEL_CHANGED_MESSAGE = 'The model for this chat changed or is not available. Nothing was sent; check the model picker and send again.';
 /** `chat.error` code for a web turn refused before any model call because the chat's model changed. */
 export const WEBCHAT_MODEL_CHANGED_CODE = 'model_changed';
+/** Tool result returned to a provider's tool callback after the turn was stopped; the tool did not run. */
+export const SDK_TOOL_STOPPED_TEXT = 'The turn was stopped; this tool was not run.';

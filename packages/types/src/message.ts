@@ -200,6 +200,12 @@ export interface AgentCallbacks {
    * whatever was produced so far (with `aborted: true`).
    */
   signal?: AbortSignal;
+  /**
+   * Called once, when the turn is about to commit a completed result. Returns
+   * false when the turn was already stopped (it then finishes as stopped);
+   * after it returns true, stop requests report nothing to stop.
+   */
+  closeCancellation?: () => boolean;
 }
 
 /**

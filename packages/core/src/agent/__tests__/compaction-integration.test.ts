@@ -8,6 +8,7 @@ import os from 'node:os';
 import path from 'node:path';
 import type { ChatArgs, GatewayConfig, InboundMessage, ProviderResponse, ToolDefinition } from '@agw/types';
 import { deriveScopeKey } from '@agw/memory-engine';
+import { COMPACTION_STOPPED_TEXT } from '@agw/agent-core';
 import { createTestDb, type TestDb } from '../../db/__tests__/test-db.js';
 import { MessageRepository, type MessageRow } from '../../db/repositories/message.js';
 import { SessionRepository } from '../../db/repositories/session.js';
@@ -438,5 +439,61 @@ describe('reactive compaction that makes no change', () => {
 
     const state = await savedState('r1');
     expect([llm.calls.chat.length, llm.calls.memory.length, state.pending ?? false]).toEqual([2, 1, false]);
+  });
+});
+
+describe('a stop during summarization', () => {
+  /** Stops the turn when asked for a summary; the provider then rejects, as an aborted request does. */
+  function stoppingLLM(stop: AbortController) {
+    return vi.fn(async (args: ChatArgs) => {
+      if (args.purpose === 'compaction') { stop.abort(); throw new Error('aborted'); }
+      if (args.purpose === 'memory') return reply('not valid notes');
+      return reply('done');
+    });
+  }
+
+  const ids = async (sessionId: string) => (await rows(sessionId)).map((r) => r.id);
+
+  it('leaves the history unchanged instead of truncating it', async () => {
+    await createSession('x1', null);
+    await insertRows('x1', ROWS, { idBase: 3_000 });
+    const before = await ids('x1');
+    const stop = new AbortController();
+
+    const outcome = await compactSession('x1', TENANT, MODEL, db as never, config(), stoppingLLM(stop) as never, SCOPE, { signal: stop.signal })
+      .then(() => 'completed', () => 'rejected');
+
+    expect([outcome, await ids('x1')]).toEqual(['rejected', before]);
+  });
+
+  it('ends a turn stopped during pre-turn compaction with history unchanged and no answer', async () => {
+    await createSession('x2', null);
+    await insertRows('x2', ROWS, { idBase: 4_000 });
+    const before = await ids('x2');
+    const stop = new AbortController();
+    const llm = stoppingLLM(stop);
+
+    const result = await runAgent(
+      { text: 'continue', channel: 'telegram', chatId: 'telegram:1', chatType: 'private' } as InboundMessage, {},
+      { db: db as never, config: config(), session: (await sessions.getById('x2'))!, tenantId: TENANT, scopeKey: SCOPE, model: MODEL, tools: [], callLLM: llm, signal: stop.signal } as AgentContext,
+    );
+
+    const chatCalls = llm.mock.calls.filter(([a]) => a.purpose !== 'compaction' && a.purpose !== 'memory').length;
+    expect([result.aborted, chatCalls, await ids('x2')]).toEqual([true, 0, before]);
+  });
+
+  it('leaves the history unchanged when /compact is stopped', async () => {
+    await createSession('x3', null);
+    await insertRows('x3', ROWS, { idBase: 5_000 });
+    const before = await ids('x3');
+    const cfg = config({ [MODEL]: { contextWindow: MANUAL_COMPACT_WINDOW, maxOutputTokens: SMALL_OUTPUT_ALLOWANCE } });
+    const stop = new AbortController();
+
+    const result = await handleSlashCommand('/compact', '', {
+      db: db as never, config: cfg, session: (await sessions.getById('x3'))!, tenantId: TENANT, scopeKey: SCOPE,
+      callLLM: stoppingLLM(stop) as never, signal: stop.signal,
+    });
+
+    expect([result?.text, await ids('x3')]).toEqual([COMPACTION_STOPPED_TEXT, before]);
   });
 });

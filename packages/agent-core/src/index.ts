@@ -55,7 +55,7 @@ export { runModelCommand, describeSelection, type ModelCommandContext, type Mode
 export type { ModelSelection, ProviderAvailability } from './model-selection.js';
 
 // ── Slash Commands ───────────────────────────────────────
-export { handleSlashCommand } from './slash-commands.js';
+export { handleSlashCommand, isStopCommand } from './slash-commands.js';
 export type {
   DailyImageCount,
   SessionListEntry,
@@ -88,4 +88,4 @@ export type {
   AgentUsageRecorder,
   AgentToolCallRecorder,
 } from './stores.js';
-export { SESSION_MODEL_OVERRIDE_KEY } from './constants.js';
+export { COMPACTION_STOPPED_TEXT, NOTHING_TO_STOP_TEXT, SESSION_MODEL_OVERRIDE_KEY, STOP_REQUESTED_TEXT } from './constants.js';
