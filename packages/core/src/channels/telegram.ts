@@ -8,7 +8,7 @@
 
 import path from 'node:path';
 import { Bot, InputFile } from 'grammy';
-import { PENDING_SEEN_CAP, PENDING_PENDING_CAP, REPLY_TEXT_CHUNK_MAX_CHARS, TELEGRAM_IMAGE_DOCUMENT_EXTENSIONS } from '../constants.js';
+import { MESSAGING_SHUTDOWN_DRAIN_MS, MESSAGING_TOO_MANY_PENDING_TEXT, PENDING_SEEN_CAP, PENDING_PENDING_CAP, REPLY_TEXT_CHUNK_MAX_CHARS, TELEGRAM_IMAGE_DOCUMENT_EXTENSIONS } from '../constants.js';
 
 /** Telegram sendPhoto limit — images above this are sent as documents. */
 const PHOTO_SIZE_LIMIT = 10 * 1024 * 1024;
@@ -27,6 +27,9 @@ import { PendingSenderRepository } from '../db/repositories/pending-sender.js';
 import type { SecretsStore } from '../secrets/store.js';
 import type { Channel, AgentRunner } from './types.js';
 import { AgentQueue } from '../queue/index.js';
+import { ActiveTurns } from './active-turns.js';
+import { MessagingTurns } from './messaging-turns.js';
+import { isStopCommand, NOTHING_TO_STOP_TEXT, STOP_REQUESTED_TEXT } from '@agw/agent-core';
 import { splitMessage, appendModelIndicator, shouldShowModelIndicator, readBodyWithin } from './utils.js';
 import { markdownToTelegramHtml, thinkingToTelegramHtml } from './markdown.js';
 import { createModuleLogger, withTraceIdAsync } from '../observability/logger.js';
@@ -58,6 +61,12 @@ function withAttachment(chat: AdmittedChat, saved: SavedAttachment | null): Admi
 }
 
 const log = createModuleLogger('channel.telegram');
+/**
+ * Telegram turns, one at a time per conversation. Shared by every channel
+ * instance so a replacement (settings reload) waits for an old turn on the
+ * same conversation to finish.
+ */
+const telegramQueue = new AgentQueue();
 
 // ─── Helpers ────────────────────────────────────────────────
 
@@ -149,7 +158,7 @@ class TelegramChannel implements Channel {
   readonly name = 'telegram';
   private bot: Bot | null = null;
   private runner: AgentRunner | null = null;
-  private readonly queue = new AgentQueue();
+  private readonly turns: MessagingTurns;
   private readonly config: GatewayConfig;
   private readonly db: DatabaseAdapter;
   private readonly tenantId: string;
@@ -169,12 +178,16 @@ class TelegramChannel implements Channel {
   }>();
   private static readonly MEDIA_GROUP_DEBOUNCE_MS = 500;
 
-  constructor(config: GatewayConfig, db: DatabaseAdapter, tenantId: string, secretsStore?: SecretsStore) {
+  constructor(config: GatewayConfig, db: DatabaseAdapter, tenantId: string, secretsStore?: SecretsStore, activeTurns: ActiveTurns = new ActiveTurns()) {
     this.config = config;
     this.db = db;
     this.tenantId = tenantId;
     this.secretsStore = secretsStore;
     this.pendingSenders = new PendingSenderRepository(db);
+    this.turns = new MessagingTurns({
+      queue: telegramQueue, activeTurns,
+      onError: (err) => log.error({ err: err instanceof Error ? err.message : String(err) }, 'Telegram reply delivery failed'),
+    });
   }
 
   /**
@@ -206,6 +219,23 @@ class TelegramChannel implements Channel {
     } else {
       const timer = setTimeout(() => this.flushMediaGroup(key), TelegramChannel.MEDIA_GROUP_DEBOUNCE_MS);
       this.mediaGroupBuffer.set(key, { images: [image], caption, ctx, replyMessage, timer });
+    }
+  }
+
+  /**
+   * Handle, now, any album this sender is still collecting in this chat, so a
+   * message sent right after it (often about it) is queued after it.
+   */
+  private async flushAlbumsFrom(ctx: Context): Promise<void> {
+    if (ctx.chat?.id === undefined || ctx.from?.id === undefined) return;
+    const prefix = `${ctx.chat.id}:${ctx.from.id}:`;
+    for (const [key, group] of [...this.mediaGroupBuffer]) {
+      if (!key.startsWith(prefix)) continue;
+      clearTimeout(group.timer);
+      this.mediaGroupBuffer.delete(key);
+      await this.handleMediaGroup(group).catch((e: unknown) => {
+        log.error({ err: e instanceof Error ? e.message : String(e) }, 'Failed to handle media group');
+      });
     }
   }
 
@@ -278,6 +308,7 @@ class TelegramChannel implements Channel {
         '/new — Start fresh session (clears history)\n' +
         '/status — Show session info\n' +
         '/compact — Compress long conversations\n' +
+        '/stop — Stop the reply being written\n' +
         '/model — Show or switch AI model\n' +
         '/help — Show this list\n' +
         '/myid — Show your Telegram user ID\n\n' +
@@ -317,44 +348,60 @@ class TelegramChannel implements Channel {
       { command: 'new', description: 'Start fresh session (clears history)' },
       { command: 'status', description: 'Show session info' },
       { command: 'compact', description: 'Compress long conversations' },
+      { command: 'stop', description: 'Stop the reply being written' },
       { command: 'help', description: 'List available commands' },
       { command: 'myid', description: 'Show your Telegram user ID' },
       { command: 'groupid', description: 'Show this group\'s chat ID' },
     ]).catch(() => { /* non-critical */ });
 
     // ── Text messages ────────────────────────────
-    this.bot.on('message:text', (ctx) => this.handleMessage(ctx));
+    this.bot.on('message:text', async (ctx) => {
+      await this.flushAlbumsFrom(ctx);
+      await this.handleMessage(ctx);
+    });
 
     // ── Photo, document and voice messages ───────
     this.bot.on('message:photo', (ctx) => this.onPhoto(ctx));
     this.bot.on('message:document', (ctx) => this.onDocument(ctx));
-    this.bot.on('message:voice', (ctx) => this.onVoice(ctx));
+    this.bot.on('message:voice', async (ctx) => {
+      await this.flushAlbumsFrom(ctx);
+      await this.onVoice(ctx);
+    });
 
     // ── Error handler ────────────────────────────
     this.bot.catch((err) => {
       log.error({ err: err.message }, 'Grammy error');
     });
 
-    this.bot.start();
+    // Resolves when polling stops; a rejection is a polling failure.
+    Promise.resolve(this.bot.start()).catch((err: unknown) => {
+      log.error({ err: err instanceof Error ? err.message : String(err) }, 'Telegram polling stopped with an error');
+    });
     log.info('Telegram bot started');
   }
 
   async stop(): Promise<void> {
-    // Flush pending media groups before shutdown so images aren't lost
+    // Accept no more turns; queued ones that have not started never run.
+    this.turns.close();
+    // Albums still collecting are dropped; nothing was queued for them yet.
     for (const [id, group] of this.mediaGroupBuffer) {
       clearTimeout(group.timer);
       this.mediaGroupBuffer.delete(id);
     }
     this.mediaGroupBuffer.clear();
 
-    if (this.bot) {
+    const bot = this.bot;
+    this.bot = null;
+    if (bot) {
       try {
-        this.bot.stop();
-      } catch {
-        /* ignore */
+        await bot.stop();
+      } catch (err: unknown) {
+        log.warn({ err: err instanceof Error ? err.message : String(err) }, 'Telegram polling did not stop cleanly');
       }
-      this.bot = null;
     }
+    // Replies under way get a short time to finish and be delivered (their
+    // context keeps its own API client); the rest are then signalled to stop.
+    await this.turns.drain(MESSAGING_SHUTDOWN_DRAIN_MS);
   }
 
   // ── Attachments ──────────────────────────────────────
@@ -371,6 +418,7 @@ class TelegramChannel implements Channel {
       this.bufferMediaGroupImage(mediaGroupId, ctx, { fileId: largest.file_id, mimeType: 'image/jpeg' }, caption);
       return;
     }
+    await this.flushAlbumsFrom(ctx);
     const chat = await this.admitChat(ctx);
     if (!chat) return;
     const imageData = await this.downloadFileAsBase64(largest.file_id);
@@ -398,6 +446,7 @@ class TelegramChannel implements Channel {
       this.bufferMediaGroupImage(mediaGroupId, ctx, { fileId: doc.file_id, mimeType, filename: fileName }, caption);
       return;
     }
+    await this.flushAlbumsFrom(ctx);
     const chat = await this.admitChat(ctx);
     if (!chat) return;
     if (isImage) {
@@ -572,6 +621,19 @@ class TelegramChannel implements Channel {
       msgText = prefixInjectionWarning(msgText, injection.patterns);
     }
 
+    // The person who sent it, when Telegram says: a message sent on behalf of
+    // a chat (anonymous group admin, linked channel) names no one.
+    const actorId = ctx.message.sender_chat ? null : senderId;
+    // A typed /stop (text alone; never a caption, transcript or preview)
+    // stops this sender's running reply here without queueing behind it.
+    const botName = this.bot?.botInfo?.username;
+    if (overrideText === undefined && !images && isStopCommand(withoutBotMention(ctx.message.text ?? '', botName), botName)) {
+      const outcome = this.turns.stop('telegram', chat.chatId, actorId);
+      log.info({ outcome, chat: chatType }, 'Telegram stop');
+      await this.replyTo(ctx, chatType, outcome === 'stopping' ? STOP_REQUESTED_TEXT : NOTHING_TO_STOP_TEXT);
+      return;
+    }
+
     const replySource = extractReplySource(replyMessage ?? ctx.message, this.bot?.botInfo?.id);
     const replyContext = replySource
       ? await buildReplyContext(replySource, (fileId, maxBytes) => this.downloadFileAsBase64(fileId, maxBytes))
@@ -598,94 +660,90 @@ class TelegramChannel implements Channel {
       'Telegram message',
     );
 
-    // Send typing indicator, keep refreshing for long tool chains
-    let typingInterval: ReturnType<typeof setInterval> | undefined;
+    // Queued now, in arrival order; produced and delivered in the background
+    // so the next update (perhaps a /stop) is read meanwhile.
+    const showThinking = this.config.agent?.thinking?.showThinking?.telegram ?? false;
+    const thinking = { text: '', dirty: false };
+    const runner = this.runner;
+    if (!runner) return;
+    const outcome = this.turns.dispatch(
+      { channel: 'telegram', chatId: chat.chatId, actorId },
+      (hooks) => runner(inbound, {
+        onDelta: () => {},
+        onThinkingDelta: showThinking ? (delta: string) => { thinking.text += delta; thinking.dirty = true; } : undefined,
+        ...hooks,
+      }),
+      (result) => this.presentTurn(ctx, chatType, showThinking, thinking, result),
+    );
+    if (outcome === 'full') await this.replyTo(ctx, chatType, MESSAGING_TOO_MANY_PENDING_TEXT);
+    if (outcome === 'closed') log.info('Telegram message dropped: the channel is shutting down');
+    }); // withTraceIdAsync
+  }
+
+  /** Send a short reply, quoting the message in a group. */
+  private async replyTo(ctx: Context, chatType: 'private' | 'group', text: string): Promise<void> {
     try {
-      await ctx.replyWithChatAction('typing');
-      typingInterval = setInterval(() => {
-        ctx.replyWithChatAction('typing').catch(() => {});
-      }, 4_000);
-    } catch {
-      // Typing indicator is non-critical
-    }
+      await ctx.reply(text, chatType === 'group' && ctx.message ? { reply_parameters: { message_id: ctx.message.message_id } } : undefined);
+    } catch { /* non-critical */ }
+  }
 
-    const sessionKey = chat.chatId;
-
-    try {
-      const showThinking = this.config.agent?.thinking?.showThinking?.telegram ?? false;
-
-      // Live-updating thinking message state
-      let thinkingText = '';
-      let thinkingMsgId: number | null = null;
-      let thinkingDirty = false;
-      let thinkingInterval: ReturnType<typeof setInterval> | undefined;
-
-      if (showThinking) {
-        // Edit the thinking message every 2s to show progress
-        thinkingInterval = setInterval(async () => {
-          if (!thinkingDirty || !thinkingText) return;
-          thinkingDirty = false;
-          const display = thinkingToTelegramHtml(THINKING_LIVE_LABEL, thinkingText.slice(-THINKING_DISPLAY_CHARS));
-          try {
-            if (!thinkingMsgId) {
-              const sent = await ctx.reply(display, {
-                parse_mode: 'HTML',
-                reply_parameters:
-                  chatType === 'group' && ctx.message
-                    ? { message_id: ctx.message.message_id }
-                    : undefined,
-              });
-              thinkingMsgId = sent.message_id;
-            } else {
-              await ctx.api.editMessageText(ctx.chat!.id, thinkingMsgId, display, {
-                parse_mode: 'HTML',
-              });
-            }
-          } catch { /* rate limit or parse error — skip this update */ }
-        }, 2_000);
-      }
-
-      const result = await this.queue.enqueue(sessionKey, () =>
-        this.runner!(inbound, {
-          onDelta: () => {},
-          onThinkingDelta: showThinking ? (delta: string) => {
-            thinkingText += delta;
-            thinkingDirty = true;
-          } : undefined,
-        }),
-      );
-
-      // Clean up thinking interval and send final thinking state
-      if (thinkingInterval) clearInterval(thinkingInterval);
-      if (showThinking && thinkingText) {
-        log.info({ thinkingLen: thinkingText.length }, 'Telegram thinking complete');
-        log.debug({ thinking: thinkingText.slice(0, 2000) }, 'Telegram thinking content');
-      }
-      if (showThinking && thinkingText && thinkingMsgId) {
-        // Final edit with complete thinking
-        const finalThinking = thinkingToTelegramHtml(THINKING_DONE_LABEL, thinkingText.slice(-THINKING_DISPLAY_CHARS));
+  /**
+   * Show typing (and live thinking, when enabled) until the queued turn
+   * settles, then deliver its reply. Timers stop in every case.
+   */
+  private async presentTurn(
+    ctx: Context,
+    chatType: 'private' | 'group',
+    showThinking: boolean,
+    thinking: { text: string; dirty: boolean },
+    result: Promise<AgentResult>,
+  ): Promise<void> {
+    ctx.replyWithChatAction('typing').catch(() => {});
+    const typingInterval = setInterval(() => { ctx.replyWithChatAction('typing').catch(() => {}); }, 4_000);
+    const replyParams = chatType === 'group' && ctx.message ? { message_id: ctx.message.message_id } : undefined;
+    let thinkingMsgId: number | null = null;
+    // The live thinking update in flight, if any; awaited before the final one.
+    let thinkingSend: Promise<void> | null = null;
+    // Edit the thinking message every 2s to show progress.
+    const thinkingInterval = showThinking ? setInterval(() => {
+      if (thinkingSend || !thinking.dirty || !thinking.text) return;
+      thinking.dirty = false;
+      const display = thinkingToTelegramHtml(THINKING_LIVE_LABEL, thinking.text.slice(-THINKING_DISPLAY_CHARS));
+      thinkingSend = (async () => {
         try {
-          await ctx.api.editMessageText(ctx.chat!.id, thinkingMsgId, finalThinking, {
-            parse_mode: 'HTML',
-          });
+          if (!thinkingMsgId) {
+            const sent = await ctx.reply(display, { parse_mode: 'HTML', reply_parameters: replyParams });
+            thinkingMsgId = sent.message_id;
+          } else {
+            await ctx.api.editMessageText(ctx.chat!.id, thinkingMsgId, display, { parse_mode: 'HTML' });
+          }
+        } catch { /* rate limit or parse error — skip this update */ }
+      })().finally(() => { thinkingSend = null; });
+    }, 2_000) : undefined;
+
+    try {
+      const settled = await result;
+      if (thinkingInterval) clearInterval(thinkingInterval);
+      if (thinkingSend) await thinkingSend;
+      if (showThinking && thinking.text) {
+        log.info({ thinkingLen: thinking.text.length }, 'Telegram thinking complete');
+        log.debug({ thinking: thinking.text.slice(0, 2000) }, 'Telegram thinking content');
+      }
+      if (showThinking && thinking.text && thinkingMsgId) {
+        // Final edit with complete thinking
+        const finalThinking = thinkingToTelegramHtml(THINKING_DONE_LABEL, thinking.text.slice(-THINKING_DISPLAY_CHARS));
+        try {
+          await ctx.api.editMessageText(ctx.chat!.id, thinkingMsgId, finalThinking, { parse_mode: 'HTML' });
         } catch { /* non-critical */ }
-      } else if (showThinking && thinkingText && !thinkingMsgId) {
+      } else if (showThinking && thinking.text && !thinkingMsgId) {
         // Thinking finished before first interval tick — send it now
         try {
-          await sendWithRetry(ctx, thinkingToTelegramHtml(THINKING_DONE_LABEL, thinkingText.slice(0, THINKING_DISPLAY_CHARS)), {
-            parse_mode: 'HTML',
-            reply_parameters:
-              chatType === 'group' && ctx.message
-                ? { message_id: ctx.message.message_id }
-                : undefined,
+          await sendWithRetry(ctx, thinkingToTelegramHtml(THINKING_DONE_LABEL, thinking.text.slice(0, THINKING_DISPLAY_CHARS)), {
+            parse_mode: 'HTML', reply_parameters: replyParams,
           });
         } catch { /* non-critical */ }
       }
-
-      const replyParams = chatType === 'group' && ctx.message
-        ? { message_id: ctx.message.message_id }
-        : undefined;
-      await this.deliverReply(ctx, result, replyParams);
+      await this.deliverReply(ctx, settled, replyParams);
     } catch (e: unknown) {
       const errMsg = e instanceof Error ? e.message : String(e);
       log.error({ err: errMsg }, 'Telegram handler error');
@@ -695,9 +753,10 @@ class TelegramChannel implements Channel {
         /* ignore */
       }
     } finally {
-      if (typingInterval) clearInterval(typingInterval);
+      clearInterval(typingInterval);
+      if (thinkingInterval) clearInterval(thinkingInterval);
+      if (thinkingSend) await thinkingSend;
     }
-    }); // withTraceIdAsync
   }
 
   // ── File download ──────────────────────────────────────
@@ -882,6 +941,13 @@ class TelegramChannel implements Channel {
 /**
  * Create a Telegram channel instance.
  */
+/** The text with mentions of this bot removed, so "@bot /stop" reads as "/stop". */
+function withoutBotMention(text: string, botName: string | undefined): string {
+  if (!botName) return text;
+  const escaped = botName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return text.replace(new RegExp(`(^|\\s)@${escaped}(?=\\s|$)`, 'gi'), ' ').trim();
+}
+
 export interface TelegramChannelInstance extends Channel {
   sendToChat(text: string, chatId?: string): Promise<void>;
   sendMediaToChat(media: import('@agw/types').MediaAttachment[], text: string, chatId?: string): Promise<void>;
@@ -893,6 +959,7 @@ export function createTelegramChannel(
   db: DatabaseAdapter,
   tenantId: string,
   secretsStore?: SecretsStore,
+  activeTurns?: ActiveTurns,
 ): TelegramChannelInstance {
-  return new TelegramChannel(config, db, tenantId, secretsStore);
+  return new TelegramChannel(config, db, tenantId, secretsStore, activeTurns);
 }

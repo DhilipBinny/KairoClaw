@@ -44,6 +44,7 @@ No setup needed. Available at `http://localhost:18181` after starting the server
 - AI-generated image sending (inline from agent responses)
 - Allow-list filtering by user/group ID
 - Hot-reload — enable/disable from admin UI without restart
+- Stopping: a typed `/stop` stops the reply running in that chat at once, without waiting behind it. `/stop@botname` works only when it names this bot, and `@botname /stop` also works (useful in groups that require a mention). In a group it stops only a reply the same member asked for; a message sent on behalf of the group (an anonymous admin or a linked channel) cannot stop any reply. A caption or voice transcript reading `/stop` is an ordinary message, and text sent with images is never a command. The bot keeps reading messages while a reply runs; replies are delivered in the order the messages arrived, and an album is handled before a message sent right after it. Turning the channel off (or changing its settings) accepts no new messages, waits up to 5 seconds for replies under way, then stops the rest
 
 ### Configuration (Admin UI → Channels)
 
@@ -99,6 +100,7 @@ No setup needed. Available at `http://localhost:18181` after starting the server
 - Auto-reconnect with exponential backoff
 - LID-to-phone resolution (WhatsApp's linked identity system)
 - Allow-list filtering by phone number
+- Stopping: a typed `/stop` stops the reply running in that chat at once, without waiting behind it, including a reply to a message that arrived under the sender's linked identity (LID) when it maps to their number. In groups that require a mention, send `@<bot number> /stop` or reply to one of the assistant's messages with `/stop`. In a group it stops only a reply the same member asked for; a group message that names no sender cannot stop any reply. A caption or voice transcript reading `/stop` is an ordinary message, and text sent with images is never a command. Messages are read while a reply runs; replies are delivered in the order the messages arrived, to the address each came from, and images still being collected are handled before a message sent right after them. Turning the channel off accepts no new messages, waits up to 5 seconds for replies under way (over the still-open connection), then stops the rest
 - Hot-reload — enable/disable from admin UI without restart
 
 ### Configuration (Admin UI → Channels)
@@ -275,6 +277,7 @@ Live replies and scheduled (cron) delivery send files the same way.
 | Protocol | WebSocket | Official Bot API | Unofficial (Baileys) | REST (HTTP) |
 | Reliability | High | High | Medium (protocol changes) | High |
 | Rate limits | None (self-hosted) | Telegram limits | Aggressive WhatsApp limits | Configurable |
+| Typed `/stop` | Yes (other tabs; Stop button in the running tab) | Yes | Yes | Yes |
 
 ---
 

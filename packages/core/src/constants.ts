@@ -329,3 +329,9 @@ export const WEBCHAT_MODEL_CHANGED_MESSAGE = 'The model for this chat changed or
 export const WEBCHAT_MODEL_CHANGED_CODE = 'model_changed';
 /** Tool result returned to a provider's tool callback after the turn was stopped; the tool did not run. */
 export const SDK_TOOL_STOPPED_TEXT = 'The turn was stopped; this tool was not run.';
+/** Replies a messaging channel may have queued or running at once; more are turned away. */
+export const MESSAGING_MAX_PENDING_TURNS = 100;
+/** Reply when a messaging channel already has the maximum number of replies waiting. */
+export const MESSAGING_TOO_MANY_PENDING_TEXT = 'Too many messages are waiting for a reply. Please try again in a moment.';
+/** How long a messaging channel waits for its replies to finish when it shuts down. */
+export const MESSAGING_SHUTDOWN_DRAIN_MS = 5_000;

@@ -286,6 +286,9 @@ async function main(): Promise<void> {
 
   // 6d. Initialize provider registry with secrets store
   const providerRegistry = new ProviderRegistry(config);
+  // Replies running now, per conversation, shared by every channel so a typed
+  // /stop reaches them without queueing behind them.
+  const activeTurns = new ActiveTurns();
   providerRegistry.setSecretsStore(secretsStore);
 
   // 6e. Auto-fetch model capabilities from provider APIs (background, non-blocking)
@@ -797,7 +800,7 @@ async function main(): Promise<void> {
   const onConfigChange = async (dotPath: string, value: unknown) => {
     if (dotPath === 'channels.whatsapp.enabled') {
       if (value && !channelRegistry.whatsapp) {
-        const waChannel = createWhatsAppChannel(config, db, tenantId);
+        const waChannel = createWhatsAppChannel(config, db, tenantId, activeTurns);
         await waChannel.start(createRunner);
         waChannel.setAlertEmitter(emitFailure);
         channelRegistry.whatsapp = waChannel;
@@ -907,7 +910,7 @@ async function main(): Promise<void> {
     if (dotPath === 'channels.telegram.enabled') {
       const tgToken = secretsStore.get('channels.telegram', 'botToken') || config.channels.telegram.botToken;
       if (value && !channelRegistry.telegram && tgToken) {
-        const tgChannel = createTelegramChannel(config, db, tenantId, secretsStore);
+        const tgChannel = createTelegramChannel(config, db, tenantId, secretsStore, activeTurns);
         await tgChannel.start(createRunner);
         channelRegistry.telegram = tgChannel;
         tgAlertChannel.setSender((chatId, text) => channelRegistry.telegram!.sendToChat(text, chatId));
@@ -946,8 +949,6 @@ async function main(): Promise<void> {
   await server.register(registerBackgroundTaskRoutes);
   await server.register(registerAuditRoutes);
   await server.register(registerMCPRoutes, { auditService, mcpBridge });
-  // Replies running now, per conversation, so a typed /stop reaches them without queueing.
-  const activeTurns = new ActiveTurns();
   await server.register(chatRoutes, {
     runner: createRunner,
     tenantId,
@@ -1098,14 +1099,14 @@ async function main(): Promise<void> {
   // Start Telegram (if enabled — check secrets store first, then config)
   const startupTgToken = secretsStore.get('channels.telegram', 'botToken') || config.channels?.telegram?.botToken;
   if (config.channels?.telegram?.enabled && startupTgToken) {
-    const tgChannel = createTelegramChannel(config, db, tenantId, secretsStore);
+    const tgChannel = createTelegramChannel(config, db, tenantId, secretsStore, activeTurns);
     await tgChannel.start(createRunner);
     channelRegistry.telegram = tgChannel;
   }
 
   // Start WhatsApp (if enabled)
   if (config.channels?.whatsapp?.enabled) {
-    const waChannel = createWhatsAppChannel(config, db, tenantId);
+    const waChannel = createWhatsAppChannel(config, db, tenantId, activeTurns);
     await waChannel.start(createRunner);
     channelRegistry.whatsapp = waChannel;
   }

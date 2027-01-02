@@ -41,6 +41,17 @@ function channel(whatsapp: Record<string, unknown> = {}): Internals {
   ch.runner = vi.fn(async () => ({ text: '' }));
   ch.connectedPhone = OWN_PHONE;
   ch.ownJid = `${OWN_PHONE}@s.whatsapp.net`;
+  return settlesReplies(ch);
+}
+
+/** Replies run in the background; make each handled message wait for its reply, as these tests check it. */
+function settlesReplies(ch: Internals): Internals {
+  const internal = ch as unknown as { handleMessage: Internals['handleMessage']; turns: { drain(ms: number): Promise<void> } };
+  const handle = internal.handleMessage.bind(ch);
+  internal.handleMessage = async (...args: Parameters<Internals['handleMessage']>) => {
+    await handle(...args);
+    await internal.turns.drain(5_000);
+  };
   return ch;
 }
 

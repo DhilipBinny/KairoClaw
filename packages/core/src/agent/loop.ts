@@ -322,7 +322,8 @@ async function runSlashCommand(
   reqLog: RunState['reqLog'],
 ): Promise<AgentResult | null> {
   const trimmed = commandText(inbound.text, context);
-  if (context.ephemeral || !trimmed.startsWith('/')) return null;
+  // Text sent with images is a caption, never a command.
+  if (context.ephemeral || inbound.images?.length || !trimmed.startsWith('/')) return null;
   const { db, config, tenantId, userId } = context;
   // A relinked sender's old row belongs to another account: its settings neither apply nor change.
   const foreign = isForeignPrivateSession(context.session, context, inbound);
