@@ -100,3 +100,21 @@ describe('a command stopped before it starts', () => {
     expect([result.aborted, await storedMessages()]).toEqual([true, 1]);
   });
 });
+
+describe('a caption sent with images', () => {
+  it('is never run as a command', async () => {
+    await db.run(`INSERT INTO messages (session_id, tenant_id, role, content) VALUES (?, 'test-tenant', 'user', 'keep me')`, [sessionId]);
+    const session = (await db.get<AgentContext['session']>('SELECT * FROM sessions WHERE id = ?', [sessionId]))!;
+    const callLLM = vi.fn(async () => ({ text: 'a cat', usage: { inputTokens: 1, outputTokens: 1 } }) as unknown as ProviderResponse);
+    const inbound = {
+      text: '/reset', channel: 'web', chatId: 'web:u1:main', chatType: 'private', images: [{ data: 'aW1n', mimeType: 'image/png' }],
+    } as InboundMessage;
+
+    const result = await runAgent(inbound, {}, {
+      db: db as never, config: config(false), session, tenantId: 'test-tenant', ephemeral: false, tools: [],
+      callLLM, signal: new AbortController().signal, isProviderAvailable: () => true,
+    } as AgentContext);
+
+    expect([result.text, callLLM.mock.calls.length > 0, await storedMessages() > 1]).toEqual(['a cat', true, true]);
+  });
+});

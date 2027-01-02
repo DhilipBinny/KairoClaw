@@ -10,6 +10,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {
   PENDING_SEEN_CAP, PENDING_PENDING_CAP, WHATSAPP_JID_USER_PATTERN, WHATSAPP_VERSION_FETCH_TIMEOUT_MS,
+  MESSAGING_SHUTDOWN_DRAIN_MS,
+  MESSAGING_TOO_MANY_PENDING_TEXT,
 } from '../constants.js';
 
 /** WhatsApp image size limit — larger images sent as documents to avoid upload failures. */
@@ -39,6 +41,9 @@ import type { DatabaseAdapter } from '../db/index.js';
 import { PendingSenderRepository } from '../db/repositories/pending-sender.js';
 import type { Channel, AgentRunner } from './types.js';
 import { AgentQueue } from '../queue/index.js';
+import { ActiveTurns } from './active-turns.js';
+import { MessagingTurns } from './messaging-turns.js';
+import { isStopCommand, NOTHING_TO_STOP_TEXT, STOP_REQUESTED_TEXT } from '@agw/agent-core';
 import { splitMessage, appendModelIndicator, shouldShowModelIndicator } from './utils.js';
 import { markdownToWhatsAppFmt } from './markdown.js';
 import { prepareReplyMedia, sendPreparedReply, type ReplyTransport } from './reply-media.js';
@@ -50,6 +55,12 @@ import { safeInboundExtension, saveInboundMedia, type SavedAttachment } from '..
 import { sanitizeInput, detectPromptInjection, prefixInjectionWarning } from '@agw/security';
 
 const log = createModuleLogger('channel.whatsapp');
+/**
+ * WhatsApp turns, one at a time per conversation. Shared by every channel
+ * instance so a replacement (settings reload) waits for an old turn on the
+ * same conversation to finish.
+ */
+const whatsappQueue = new AgentQueue();
 
 /** Shared silent logger for Baileys (suppresses all library log output). */
 const silentLogger = {
@@ -78,7 +89,11 @@ class WhatsAppChannel implements Channel {
   readonly name = 'whatsapp';
   private sock: WASocket | null = null;
   private runner: AgentRunner | null = null;
-  private readonly queue = new AgentQueue();
+  private readonly turns: MessagingTurns;
+  /** Incoming batches and image flushes, handled one at a time in arrival order. */
+  private ingress: Promise<void> = Promise.resolve();
+  /** Set by stop(): this instance reads, reconnects and admits nothing more. */
+  private retired = false;
   private readonly config: GatewayConfig;
   private readonly db: DatabaseAdapter;
   private readonly tenantId: string;
@@ -132,8 +147,11 @@ class WhatsAppChannel implements Channel {
     const quoteId = quote ? (quote.stanzaId ?? '') : undefined;
     let existing = this.imageBuffer.get(senderJid);
     if (existing && quoteId !== undefined && existing.quoteId !== undefined && existing.quoteId !== quoteId) {
-      clearTimeout(existing.timer);
-      this.flushImageBuffer(senderJid);
+      // The earlier batch is taken out now, so the new one starts empty.
+      const earlier = existing;
+      clearTimeout(earlier.timer);
+      this.imageBuffer.delete(senderJid);
+      this.enterIngress(() => this.handleImageBatch(senderJid, earlier));
       existing = undefined;
     }
     const timer = setTimeout(() => this.flushImageBuffer(senderJid), WhatsAppChannel.IMAGE_BATCH_DEBOUNCE_MS);
@@ -148,22 +166,46 @@ class WhatsAppChannel implements Channel {
     }
   }
 
+  /** The debounce ended: handle the batch in its place among incoming messages. */
   private flushImageBuffer(senderJid: string): void {
+    this.enterIngress(() => this.flushImagesNow(senderJid));
+  }
+
+  /** Handle a sender's buffered images now (no-op when none are waiting). */
+  private async flushImagesNow(senderJid: string): Promise<void> {
     const batch = this.imageBuffer.get(senderJid);
     if (!batch) return;
+    clearTimeout(batch.timer);
     this.imageBuffer.delete(senderJid);
+    await this.handleImageBatch(senderJid, batch);
+  }
 
+  private async handleImageBatch(
+    senderJid: string,
+    batch: { images: Array<{ data: string; mimeType: string; filename?: string }>; caption: string; msg: WAMessage; replyMsg?: WAMessage },
+  ): Promise<void> {
     const text = batch.caption || `What's in ${batch.images.length === 1 ? 'this image' : `these ${batch.images.length} images`}?`;
-    this.handleMessage(batch.msg, text, batch.images, batch.replyMsg).catch((e) => {
+    await this.handleMessage(batch.msg, text, batch.images, batch.replyMsg).catch((e) => {
       log.error({ err: e instanceof Error ? e.message : String(e), senderJid }, 'Failed to handle image batch');
     });
   }
 
-  constructor(config: GatewayConfig, db: DatabaseAdapter, tenantId: string) {
+  /** Run `work` after everything that arrived before it. */
+  private enterIngress(work: () => Promise<void>): void {
+    this.ingress = this.ingress.then(() => (this.retired ? undefined : work())).catch((e: unknown) => {
+      log.error({ err: e instanceof Error ? e.message : String(e) }, 'WhatsApp message handling failed');
+    });
+  }
+
+  constructor(config: GatewayConfig, db: DatabaseAdapter, tenantId: string, activeTurns: ActiveTurns = new ActiveTurns()) {
     this.config = config;
     this.db = db;
     this.tenantId = tenantId;
     this.pendingSenders = new PendingSenderRepository(db);
+    this.turns = new MessagingTurns({
+      queue: whatsappQueue, activeTurns,
+      onError: (err) => log.error({ err: err instanceof Error ? err.message : String(err) }, 'WhatsApp reply delivery failed'),
+    });
     const stateDir = config._stateDir || path.join(process.env.HOME || '/tmp', '.agw');
     this.authDir = path.join(stateDir, 'whatsapp');
   }
@@ -174,6 +216,7 @@ class WhatsAppChannel implements Channel {
   }
 
   private async connect(): Promise<void> {
+    if (this.retired) return;
     // Ensure auth directory exists
     fs.mkdirSync(this.authDir, { recursive: true });
 
@@ -190,19 +233,24 @@ class WhatsAppChannel implements Channel {
       log.warn({ reason: resolved.reason }, 'WhatsApp: could not confirm live protocol version, using Baileys default');
     }
 
-    this.sock = makeWASocket({
+    // Stopped while the connection was being prepared.
+    if (this.retired) return;
+    const sock = makeWASocket({
       auth: state,
       printQRInTerminal: false,
       ...(version ? { version } : {}),
       browser: ['Kairo', 'Chrome', '145.0.0'],
       logger: silentLogger,
     });
+    this.sock = sock;
 
     // Save credentials on update
     this.sock.ev.on('creds.update', saveCreds);
 
     // Handle connection events
     this.sock.ev.on('connection.update', (update) => {
+      // A retired instance or a replaced socket never reconnects or updates state.
+      if (this.retired || this.sock !== sock) return;
       const { connection, lastDisconnect, qr } = update;
       log.info({ connection, hasQR: !!qr, keys: Object.keys(update) }, 'WhatsApp connection.update');
 
@@ -300,36 +348,20 @@ class WhatsAppChannel implements Channel {
     this.sock.ev.on('contacts.update', (updates) => this.rememberLidMappings(updates));
 
     // Handle incoming messages
-    this.sock.ev.on('messages.upsert', async (upsert) => {
-      log.debug({ type: upsert.type, count: upsert.messages.length }, 'WhatsApp: messages.upsert event');
-      // Process both 'notify' (real-time) and 'append' (some group messages arrive as append)
-      // For 'append', only process messages from the last 60 seconds to avoid replaying history
-      if (upsert.type !== 'notify' && upsert.type !== 'append') return;
-      const now = Math.floor(Date.now() / 1000);
-      const isAppend = upsert.type === 'append';
-
-      for (const msg of upsert.messages) {
-        // For 'append' type, skip messages older than 60 seconds (history sync, not real-time)
-        if (isAppend && msg.messageTimestamp) {
-          const ts = typeof msg.messageTimestamp === 'number'
-            ? msg.messageTimestamp
-            : Number(msg.messageTimestamp);
-          if (ts > 0 && now - ts > 60) continue;
-        }
-        try {
-          await this.handleMessage(msg);
-        } catch (e: unknown) {
-          const errMsg = e instanceof Error ? e.message : String(e);
-          log.error({ err: errMsg }, 'WhatsApp message handler error');
-        }
-      }
+    this.sock.ev.on('messages.upsert', (upsert) => {
+      // Batches can arrive while an earlier one is still being read; they are
+      // handled in arrival order so replies are queued in that order too.
+      this.enterIngress(() => this.onUpsert(upsert));
     });
 
     log.info('WhatsApp channel starting...');
   }
 
   async stop(): Promise<void> {
-    // Clear pending image buffers to prevent timer leaks and data loss
+    // Read, admit and reconnect nothing more; queued turns that have not started never run.
+    this.retired = true;
+    this.turns.close();
+    // Images still collecting are dropped; nothing was queued for them yet.
     for (const [key, batch] of this.imageBuffer) {
       clearTimeout(batch.timer);
       this.imageBuffer.delete(key);
@@ -340,19 +372,49 @@ class WhatsAppChannel implements Channel {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
     }
-    if (this.sock) {
+    // Replies under way get a short time to finish and be delivered over the
+    // still-open socket; the rest are then signalled to stop.
+    await this.turns.drain(MESSAGING_SHUTDOWN_DRAIN_MS);
+    const sock = this.sock;
+    this.sock = null;
+    if (sock) {
       try {
-        this.sock.end(undefined);
-      } catch {
-        /* ignore */
+        sock.end(undefined);
+      } catch (err: unknown) {
+        log.warn({ err: err instanceof Error ? err.message : String(err) }, 'WhatsApp socket did not close cleanly');
       }
-      this.sock = null;
     }
     this.connectionStatus = 'disconnected';
     this.currentQR = null;
   }
 
   // ── Message handling ─────────────────────────────────────
+
+  /** Read one batch of incoming messages, in order. Each returns once its reply is queued. */
+  private async onUpsert(upsert: { type: string; messages: WAMessage[] }): Promise<void> {
+    log.debug({ type: upsert.type, count: upsert.messages.length }, 'WhatsApp: messages.upsert event');
+    // Process both 'notify' (real-time) and 'append' (some group messages arrive as append)
+    // For 'append', only process messages from the last 60 seconds to avoid replaying history
+    if (upsert.type !== 'notify' && upsert.type !== 'append') return;
+    const now = Math.floor(Date.now() / 1000);
+    const isAppend = upsert.type === 'append';
+
+    for (const msg of upsert.messages) {
+      // For 'append' type, skip messages older than 60 seconds (history sync, not real-time)
+      if (isAppend && msg.messageTimestamp) {
+        const ts = typeof msg.messageTimestamp === 'number'
+          ? msg.messageTimestamp
+          : Number(msg.messageTimestamp);
+        if (ts > 0 && now - ts > 60) continue;
+      }
+      try {
+        await this.handleMessage(msg);
+      } catch (e: unknown) {
+        const errMsg = e instanceof Error ? e.message : String(e);
+        log.error({ err: errMsg }, 'WhatsApp message handler error');
+      }
+    }
+  }
 
   private async handleMessage(
     msg: WAMessage,
@@ -361,7 +423,7 @@ class WhatsAppChannel implements Channel {
     replyMessage?: WAMessage,
   ): Promise<void> {
     return withTraceIdAsync(async () => {
-    if (!this.runner || !this.sock) return;
+    if (!this.runner || !this.sock || this.retired) return;
     if (!msg.message || !msg.key.remoteJid) return;
 
     const jid = msg.key.remoteJid;
@@ -525,11 +587,17 @@ class WhatsAppChannel implements Channel {
     // View-once content is never read or passed on.
     if (unwrapped.viewOnce) return;
     const contentType = unwrapped.type;
+    // Images this sender is still collecting go first: a message right after
+    // them (often about them) is queued after them.
+    const bufferKey = isGroup ? `${jid}:${senderPhone}` : jid;
+    if (overrideText === undefined && contentType !== 'imageMessage') await this.flushImagesNow(bufferKey);
     // Log raw message keys for debugging image+mention issues
     const msgKeys = Object.keys(msg.message);
     log.debug({ contentType, msgKeys }, 'WhatsApp: message content type');
     let msgText = '';
     let images: Array<{ data: string; mimeType: string; filename?: string }> | undefined;
+    // The text is what the sender typed (not a caption, preview or transcript).
+    let typedText = false;
 
     // When called from image batch flush, skip content-type parsing
     if (overrideText !== undefined && preloadedImages) {
@@ -537,9 +605,11 @@ class WhatsAppChannel implements Channel {
       images = preloadedImages;
     } else if (contentType === 'conversation') {
       msgText = content.conversation || '';
+      typedText = true;
     } else if (contentType === 'extendedTextMessage') {
       // A quoted image is passed as reply context below, never as the user's own attachment.
       msgText = content.extendedTextMessage?.text || '';
+      typedText = true;
     } else if (contentType === 'imageMessage') {
       const imgMsg = content.imageMessage!;
       const caption = imgMsg.caption || '';
@@ -551,8 +621,7 @@ class WhatsAppChannel implements Channel {
         const base64 = Buffer.from(buffer).toString('base64');
         const mimeType = imgMsg.mimetype || 'image/jpeg';
         // Buffer for multi-image batching — flush after debounce.
-        // Key by chat:sender to avoid cross-user batching in groups.
-        const bufferKey = isGroup ? `${jid}:${senderPhone}` : jid;
+        // Keyed by chat:sender to avoid cross-user batching in groups.
         this.bufferImage(bufferKey, msg, { data: base64, mimeType }, caption);
         return;
       } catch (_e: unknown) {
@@ -656,6 +725,20 @@ class WhatsAppChannel implements Channel {
       msgText = prefixInjectionWarning(msgText, injection.patterns);
     }
 
+    // Who sent it: the resolved phone, else the raw sender address. A group
+    // message without a participant names no one, so no /stop can claim it.
+    const actorId = isGroup ? (msg.key.participant ? (senderPhone || senderJid) : null) : (senderPhone || jid);
+    // A typed /stop (a mention of this account may precede it) stops this
+    // sender's running reply here without queueing behind it.
+    if (typedText && isStopCommand(await this.withoutOwnMention(msgText))) {
+      const outcome = this.turns.stop('whatsapp', conversation.chatId, actorId);
+      log.info({ outcome, chat: isGroup ? 'group' : 'private' }, 'WhatsApp stop');
+      try {
+        await this.sock?.sendMessage(jid, { text: outcome === 'stopping' ? STOP_REQUESTED_TEXT : NOTHING_TO_STOP_TEXT });
+      } catch { /* non-critical */ }
+      return;
+    }
+
     // Get sender name from push name or phone
     const senderName = msg.pushName || senderPhone || 'Unknown';
 
@@ -682,81 +765,80 @@ class WhatsAppChannel implements Channel {
       'WhatsApp message',
     );
 
-    // Send composing indicator
-    try {
-      await this.sock.sendPresenceUpdate('composing', jid);
-    } catch {
-      // Non-critical
+    // Queued now on the resolved conversation (the same key the runner and
+    // /stop use), in arrival order; produced and delivered in the background
+    // so later messages in this batch (perhaps a /stop) are read meanwhile.
+    // Replies go to the address the message came from.
+    const showThinking = this.config.agent?.thinking?.showThinking?.whatsapp ?? false;
+    const thinking = { text: '', dirty: false };
+    const runner = this.runner;
+    const outcome = this.turns.dispatch(
+      { channel: 'whatsapp', chatId: conversation.chatId, actorId },
+      (hooks) => runner(inbound, {
+        onDelta: () => {},
+        onThinkingDelta: showThinking ? (delta: string) => { thinking.text += delta; thinking.dirty = true; } : undefined,
+        ...hooks,
+      }),
+      (result) => this.presentTurn(jid, showThinking, thinking, result),
+    );
+    if (outcome === 'full') {
+      try { await this.sock?.sendMessage(jid, { text: MESSAGING_TOO_MANY_PENDING_TEXT }); } catch { /* non-critical */ }
     }
+    if (outcome === 'closed') log.info('WhatsApp message dropped: the channel is shutting down');
+    }); // withTraceIdAsync
+  }
 
-    const sessionKey = `whatsapp:${jid}`;
+  /**
+   * Show "composing" (and live thinking, when enabled) until the queued turn
+   * settles, then deliver its reply to `jid`. Timers stop in every case.
+   */
+  private async presentTurn(
+    jid: string,
+    showThinking: boolean,
+    thinking: { text: string; dirty: boolean },
+    result: Promise<AgentResult>,
+  ): Promise<void> {
+    await this.sock?.sendPresenceUpdate('composing', jid).catch(() => {});
+    let thinkingKey: { remoteJid: string; id: string; fromMe: boolean } | null = null;
+    // The live thinking update in flight, if any; awaited before the final one.
+    let thinkingSend: Promise<void> | null = null;
+    // Send or edit the thinking message every 2s to show progress.
+    const thinkingInterval = showThinking ? setInterval(() => {
+      const sock = this.sock;
+      if (thinkingSend || !thinking.dirty || !thinking.text || !sock) return;
+      thinking.dirty = false;
+      const display = `_Thinking..._\n\n${thinking.text.slice(-3000)}`;
+      thinkingSend = (async () => {
+        try {
+          if (!thinkingKey) {
+            const sent = await sock.sendMessage(jid, { text: display });
+            if (sent?.key) thinkingKey = { remoteJid: jid, id: sent.key.id!, fromMe: true };
+          } else {
+            await sock.sendMessage(jid, { text: display, edit: thinkingKey });
+          }
+        } catch { /* rate limit or error — skip this update */ }
+      })().finally(() => { thinkingSend = null; });
+    }, 2_000) : undefined;
 
     try {
-      const showThinking = this.config.agent?.thinking?.showThinking?.whatsapp ?? false;
-
-      // Live-updating thinking message state
-      let thinkingText = '';
-      let thinkingKey: { remoteJid: string; id: string; fromMe: boolean } | null = null;
-      let thinkingDirty = false;
-      let thinkingInterval: ReturnType<typeof setInterval> | undefined;
-
-      if (showThinking) {
-        // Send or edit the thinking message every 2s to show progress
-        thinkingInterval = setInterval(async () => {
-          if (!thinkingDirty || !thinkingText || !this.sock) return;
-          thinkingDirty = false;
-          const display = `_Thinking..._\n\n${thinkingText.slice(-3000)}`;
-          try {
-            if (!thinkingKey) {
-              const sent = await this.sock.sendMessage(jid, { text: display });
-              if (sent?.key) {
-                thinkingKey = { remoteJid: jid, id: sent.key.id!, fromMe: true };
-              }
-            } else {
-              await this.sock.sendMessage(jid, { text: display, edit: thinkingKey });
-            }
-          } catch { /* rate limit or error — skip this update */ }
-        }, 2_000);
-      }
-
-      const result = await this.queue.enqueue(sessionKey, () =>
-        this.runner!(inbound, {
-          onDelta: () => {},
-          onThinkingDelta: showThinking ? (delta: string) => {
-            thinkingText += delta;
-            thinkingDirty = true;
-          } : undefined,
-        }),
-      );
-
-      // Clean up thinking interval and send final thinking state
+      const settled = await result;
       if (thinkingInterval) clearInterval(thinkingInterval);
-      if (showThinking && thinkingText) {
-        log.info({ thinkingLen: thinkingText.length }, 'WhatsApp thinking complete');
-        log.debug({ thinking: thinkingText.slice(0, 2000) }, 'WhatsApp thinking content');
+      if (thinkingSend) await thinkingSend;
+      if (showThinking && thinking.text) {
+        log.info({ thinkingLen: thinking.text.length }, 'WhatsApp thinking complete');
+        log.debug({ thinking: thinking.text.slice(0, 2000) }, 'WhatsApp thinking content');
       }
-      if (showThinking && thinkingText && thinkingKey) {
-        const finalThinking = `_Thinking:_\n\n${thinkingText.slice(-3000)}`;
+      if (showThinking && thinking.text && thinkingKey) {
         try {
-          await this.sock?.sendMessage(jid, { text: finalThinking, edit: thinkingKey });
+          await this.sock?.sendMessage(jid, { text: `_Thinking:_\n\n${thinking.text.slice(-3000)}`, edit: thinkingKey });
         } catch { /* non-critical */ }
-      } else if (showThinking && thinkingText && !thinkingKey) {
+      } else if (showThinking && thinking.text && !thinkingKey) {
         // Thinking finished before first interval tick — send it now
         try {
-          await this.sock?.sendMessage(jid, {
-            text: `_Thinking:_\n\n${thinkingText.slice(0, 3000)}`,
-          });
+          await this.sock?.sendMessage(jid, { text: `_Thinking:_\n\n${thinking.text.slice(0, 3000)}` });
         } catch { /* non-critical */ }
       }
-
-      // Clear composing
-      try {
-        await this.sock?.sendPresenceUpdate('paused', jid);
-      } catch {
-        // Non-critical
-      }
-
-      await this.deliverReply(jid, result);
+      await this.deliverReply(jid, settled);
     } catch (e: unknown) {
       const errMsg = e instanceof Error ? e.message : String(e);
       log.error({ err: errMsg }, 'WhatsApp handler error');
@@ -765,8 +847,20 @@ class WhatsAppChannel implements Channel {
       } catch {
         /* ignore */
       }
+    } finally {
+      if (thinkingInterval) clearInterval(thinkingInterval);
+      if (thinkingSend) await thinkingSend;
+      await this.sock?.sendPresenceUpdate('paused', jid).catch(() => {});
     }
-    }); // withTraceIdAsync
+  }
+
+  /** The text with mentions of this account (its number or own LID) removed, so "@bot /stop" reads as "/stop". */
+  private async withoutOwnMention(text: string): Promise<string> {
+    if (!text.includes('@')) return text;
+    const ownPhone = this.connectedPhone || (this.ownJid ? phoneFromJid(this.ownJid) : '');
+    const sessionLid = this.sock?.user?.lid ? jidDecode(this.sock.user.lid)?.user : undefined;
+    const ids = [ownPhone, sessionLid, await this.readOwnLid(ownPhone)].filter((id): id is string => !!id);
+    return ids.reduce((t, id) => t.split(`@${id}`).join(' '), text).trim();
   }
 
   // ── Media download ──────────────────────────────────────
@@ -1026,6 +1120,7 @@ export function createWhatsAppChannel(
   config: GatewayConfig,
   db: DatabaseAdapter,
   tenantId: string,
+  activeTurns?: ActiveTurns,
 ): WhatsAppChannelInstance {
-  return new WhatsAppChannel(config, db, tenantId);
+  return new WhatsAppChannel(config, db, tenantId, activeTurns);
 }

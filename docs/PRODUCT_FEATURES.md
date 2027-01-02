@@ -95,7 +95,7 @@ The core of KairoClaw — a multi-round agent that calls LLMs, executes tools, a
 | `/model [provider/model \| auto]` | Show or switch this chat's model (`auto` returns it to routing or the primary). A linked account can change its own private chat; in a group only a linked admin can. An administrator force model overrides every choice |
 | `/sessions` | In a private chat with a linked account: list your own recent sessions with channel, last activity and first message (up to 20; admins see everyone's on the Sessions page) |
 | `/help` | List commands |
-| `/stop` | Stop the reply running in this conversation (web chat and REST API; it does not wait behind the reply) |
+| `/stop` | Stop the reply running in this conversation, on every channel (it does not wait behind the reply) |
 
 ### System Prompt
 Built from workspace persona files, automatically loaded:

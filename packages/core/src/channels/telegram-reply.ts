@@ -53,7 +53,8 @@ function imageOf(reply: NonNullable<Message['reply_to_message']>): ReplyImageSou
  */
 export function isAddressedToBot(message: Message, replyMessage: Message | undefined, bot: { id: number; username?: string }): boolean {
   const text = message.text || message.caption || '';
-  if (bot.username && text.includes(`@${bot.username}`)) return true;
+  // Telegram usernames are case-insensitive.
+  if (bot.username && text.toLowerCase().includes(`@${bot.username.toLowerCase()}`)) return true;
   return (replyMessage ?? message).reply_to_message?.from?.id === bot.id;
 }
 
