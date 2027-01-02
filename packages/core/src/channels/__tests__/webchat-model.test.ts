@@ -274,6 +274,6 @@ describe('checkExpectedModel', () => {
   });
 
   it('merges the stored choice into new-session metadata', () => {
-    expect(withModelChoice({ scope: 'x' }, OTHER)).toEqual({ scope: 'x', model_override: OTHER });
+    expect(withModelChoice({ scope: 'x' }, OTHER)).toEqual({ scope: 'x', model_override: OTHER, model_override_confirmed: OTHER });
   });
 });

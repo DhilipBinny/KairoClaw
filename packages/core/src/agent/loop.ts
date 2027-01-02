@@ -369,7 +369,7 @@ async function runSlashCommand(
   if (slashResult.reset && !(await discardHandoffOnReset(sessionRepo, context.session, reqLog))) {
     return { text: SESSION_RESET_INCOMPLETE_TEXT, slashResult: true, error: true };
   }
-  return { text: slashResult.text, slashResult: true };
+  return { text: slashResult.text, slashResult: true, ...(slashResult.aborted ? { aborted: true } : {}) };
 }
 
 // ─── Stage: SessionStart hooks ───────────────────────────────

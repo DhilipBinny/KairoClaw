@@ -9,7 +9,7 @@
  */
 
 import type { GatewayConfig, ModelChoiceMode } from '@agw/types';
-import { DEFAULT_MODEL_CHOICE, MODEL_CHOICE_MODES, MODEL_CHOICE_ROLES_ALL, SESSION_MODEL_OVERRIDE_KEY } from './constants.js';
+import { DEFAULT_MODEL_CHOICE, MODEL_CHOICE_MODES, MODEL_CHOICE_ROLES_ALL, SESSION_MODEL_CONFIRMED_KEY, SESSION_MODEL_OVERRIDE_KEY } from './constants.js';
 
 /** Whether a provider prefix has credentials; supplied by the host's provider registry. */
 export type ProviderAvailability = (prefix: string) => boolean;
@@ -97,17 +97,49 @@ export function forcedModel(config: GatewayConfig): string | null {
   return force || null;
 }
 
-/** The model a conversation pinned, read defensively from its metadata JSON. */
-export function readModelOverride(metadata: string | null | undefined): string | null {
+/**
+ * Whether a conversation's stored choice counts: `true`, `false` (paused by the
+ * model choice setting), or `'if-confirmed'` (a group's: only a choice saved
+ * under the current rules counts; see `SESSION_MODEL_CONFIRMED_KEY`).
+ */
+export type PinRule = boolean | 'if-confirmed';
+
+function readMetadata(metadata: string | null | undefined): Record<string, unknown> | null {
   if (!metadata) return null;
   try {
     const parsed: unknown = JSON.parse(metadata);
-    if (!parsed || typeof parsed !== 'object') return null;
-    const value = (parsed as Record<string, unknown>)[SESSION_MODEL_OVERRIDE_KEY];
-    return typeof value === 'string' && value.trim() ? value.trim() : null;
+    return parsed && typeof parsed === 'object' ? parsed as Record<string, unknown> : null;
   } catch {
     return null;
   }
+}
+
+function trimmedString(value: unknown): string | null {
+  return typeof value === 'string' && value.trim() ? value.trim() : null;
+}
+
+/** The model a conversation pinned, read defensively from its metadata JSON. */
+export function readModelOverride(metadata: string | null | undefined): string | null {
+  return trimmedString(readMetadata(metadata)?.[SESSION_MODEL_OVERRIDE_KEY]);
+}
+
+/** Whether the conversation's pinned model was saved under the current rules. */
+export function isModelOverrideConfirmed(metadata: string | null | undefined): boolean {
+  const meta = readMetadata(metadata);
+  const override = trimmedString(meta?.[SESSION_MODEL_OVERRIDE_KEY]);
+  return !!override && trimmedString(meta?.[SESSION_MODEL_CONFIRMED_KEY]) === override;
+}
+
+/** Store `model` as the conversation's confirmed choice (metadata mutator). */
+export function storeModelChoice(meta: Record<string, unknown>, model: string): void {
+  meta[SESSION_MODEL_OVERRIDE_KEY] = model;
+  meta[SESSION_MODEL_CONFIRMED_KEY] = model;
+}
+
+/** Remove the conversation's choice (metadata mutator). */
+export function clearModelChoice(meta: Record<string, unknown>): void {
+  delete meta[SESSION_MODEL_OVERRIDE_KEY];
+  delete meta[SESSION_MODEL_CONFIRMED_KEY];
 }
 
 /** Whether a conversation may run on `model` now: configured and its provider reachable. */
@@ -121,17 +153,20 @@ export function isModelUsable(model: string, config: GatewayConfig, isProviderAv
  * is reported, and stays stored so it applies again once it is available.
  * `pinApplies` is false when the model choice setting no longer lets this
  * chat's choice count (see `roleMayChooseModel`): it is paused the same way.
+ * With `'if-confirmed'` an unconfirmed choice is ignored (see `PinRule`).
  */
 export function selectModel(
   config: GatewayConfig,
   sessionMetadata: string | null | undefined,
   isProviderAvailable?: ProviderAvailability,
-  pinApplies = true,
+  pinApplies: PinRule = true,
 ): ModelSelection {
   const forced = forcedModel(config);
   if (forced) return { source: 'forced', model: forced };
   const override = readModelOverride(sessionMetadata);
   if (!override) return { source: 'auto' };
+  // An unconfirmed group choice is dormant: it is not this chat's choice at all.
+  if (pinApplies === 'if-confirmed' && !isModelOverrideConfirmed(sessionMetadata)) return { source: 'auto' };
   if (!pinApplies) return { source: 'auto', pausedOverride: override };
   if (isModelUsable(override, config, isProviderAvailable)) return { source: 'session', model: override };
   return { source: 'auto', staleOverride: override };
