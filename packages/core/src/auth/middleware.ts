@@ -15,6 +15,8 @@ export interface AuthUser {
   name: string;
   role: 'admin' | 'user' | 'viewer';
   elevated: boolean;
+  /** Stored hash of the API key that authenticated the request (never the key itself). */
+  credentialHash?: string;
 }
 
 // Extend Fastify request type
@@ -136,6 +138,7 @@ export const authPlugin = fp<{ db: DatabaseAdapter; auditService?: AuditService;
       name: user.name,
       role: user.role as 'admin' | 'user' | 'viewer',
       elevated: !!user.elevated,
+      ...(user.api_key_hash ? { credentialHash: user.api_key_hash } : {}),
     };
     request.tenantId = user.tenant_id;
 

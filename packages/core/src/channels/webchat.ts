@@ -14,6 +14,8 @@ import type { InboundMessage, GatewayConfig } from '@agw/types';
 import type { DatabaseAdapter } from '../db/index.js';
 import type { AgentRunner } from './types.js';
 import { AgentQueue } from '../queue/index.js';
+import { ActiveTurns, TurnCancellation } from './active-turns.js';
+import { isStopCommand, NOTHING_TO_STOP_TEXT, STOP_REQUESTED_TEXT } from '@agw/agent-core';
 import { SessionRepository } from '../db/repositories/session.js';
 import { MessageRepository } from '../db/repositories/message.js';
 import { sessionTitle } from '../agent/session-title.js';
@@ -36,6 +38,8 @@ import {
   WEBCHAT_INPUT_REJECTED,
   WEBCHAT_FILE_ONLY_PROMPT,
   WEBCHAT_FILES_REJECTED_MESSAGE,
+  WEBCHAT_MODEL_CHANGED_MESSAGE,
+  WEBCHAT_MODEL_CHANGED_CODE,
   WEBCHAT_ATTACHMENTS_MAX,
   WEBCHAT_IMAGES_MAX,
   WEBCHAT_ATTACHMENT_MAX_BYTES,
@@ -63,6 +67,7 @@ const clients = new Map<WebSocket, { sessionKey: string; clientId: string; role:
 // Per-user session scoping helpers live in webchat-session.ts (re-exported for existing callers).
 export { webChatId, sessionKeyFromWebChatId, isValidSessionKey, ownsWebSession } from './webchat-session.js';
 import { webChatId, sessionKeyFromWebChatId, isValidSessionKey, ownsWebSession, resolveWebSelection } from './webchat-session.js';
+import { changeWebModel, checkExpectedModel, liveSession, readExpectedModel, readWebModelState, type WebModelDeps } from './webchat-model.js';
 
 /**
  * The client's correlation id for one send, as an object to spread into the
@@ -172,6 +177,12 @@ export interface WebchatPluginOptions {
   secretsStore?: { get: (ns: string, key: string) => string | undefined };
   /** Tenant the agent runner serves. Accounts of any other tenant are refused. */
   tenantId?: string;
+  /** Provider credential check, for the model picker. */
+  isProviderAvailable?: (prefix: string) => boolean;
+  /** Resolves once the provider list is loaded, so the picker sees every configured key. */
+  providersReady?: () => Promise<void>;
+  /** Running replies shared with other channels, so a typed /stop reaches them. */
+  activeTurns?: ActiveTurns;
 }
 
 /**
@@ -179,10 +190,12 @@ export interface WebchatPluginOptions {
  */
 export const webchatPlugin: FastifyPluginAsync<WebchatPluginOptions> = async (app, opts) => {
   const { db, config, runner, secretsStore } = opts;
+  const activeTurns = opts.activeTurns ?? new ActiveTurns();
   const tenantId = opts.tenantId || (config as unknown as Record<string, unknown>).tenantId as string || 'default';
   const queue = new AgentQueue();
   const sessionRepo = new SessionRepository(db);
   const messageRepo = new MessageRepository(db);
+  const modelDeps: WebModelDeps = { config, sessions: sessionRepo, tenantId, isProviderAvailable: opts.isProviderAvailable };
 
   // @fastify/websocket is registered at server level (index.ts)
   app.get('/ws', { websocket: true }, (socket: WebSocket, _req: FastifyRequest) => {
@@ -218,6 +231,8 @@ export const webchatPlugin: FastifyPluginAsync<WebchatPluginOptions> = async (ap
     // Conversation this connection sends to: chosen by chat.select, or by the
     // first chat.send for clients that never select.
     let boundSessionKey: string | null = null;
+    /** Selection id of the latest confirmed writable selection; model frames must name it. */
+    let boundSelectionId: string | null = null;
     // The selected conversation can be read but not continued (see resolveWebSelection).
     let viewReadOnly = false;
     // Only the latest chat.select may change the binding. Numbered when the
@@ -227,7 +242,7 @@ export const webchatPlugin: FastifyPluginAsync<WebchatPluginOptions> = async (ap
     let selectsConversations = false;
     // In-flight agent runs for THIS connection, keyed by runId, so a chat.stop
     // (or disconnect) can cancel them (#181).
-    const activeRuns = new Map<string, AbortController>();
+    const activeRuns = new Map<string, TurnCancellation>();
 
     // Per-connection chat rate limit (30 messages/minute)
     const CHAT_RATE_LIMIT = 30;
@@ -279,8 +294,9 @@ export const webchatPlugin: FastifyPluginAsync<WebchatPluginOptions> = async (ap
     /** Stop serving this socket at once: no pushes, no new or running turns. */
     function retire(): void {
       closed = true;
+      boundSelectionId = null;
       clients.delete(socket);
-      for (const ac of activeRuns.values()) ac.abort();
+      for (const run of activeRuns.values()) run.stop();
       activeRuns.clear();
     }
 
@@ -348,7 +364,7 @@ export const webchatPlugin: FastifyPluginAsync<WebchatPluginOptions> = async (ap
      * its account valid. Throws to skip the turn; a failed lookup closes the
      * socket without passing database details to the client.
      */
-    async function admitQueuedTurn(signal: AbortSignal): Promise<void> {
+    async function admitQueuedTurn(): Promise<void> {
       let valid: boolean;
       try {
         valid = await accountStillValid();
@@ -357,7 +373,7 @@ export const webchatPlugin: FastifyPluginAsync<WebchatPluginOptions> = async (ap
         throw new Error(WEBCHAT_TEMPORARY_FAILURE_MESSAGE);
       }
       // Re-read after the await: teardown may have happened meanwhile.
-      if (!valid || closed || signal.aborted || socket.readyState !== 1) {
+      if (!valid || closed || socket.readyState !== 1) {
         throw new Error(WEBCHAT_CONNECTION_CLOSED_MESSAGE);
       }
     }
@@ -378,11 +394,13 @@ export const webchatPlugin: FastifyPluginAsync<WebchatPluginOptions> = async (ap
       // A newer selection or a close while we looked it up wins.
       if (seq !== selectSeq || closed) return;
       if (!result.ok) {
+        boundSelectionId = null;
         safeSend({ type: 'chat.select.error', selectionId, message: result.message, requestId });
         return;
       }
       viewReadOnly = !result.writable;
       boundSessionKey = result.writable ? result.sessionKey : null;
+      boundSelectionId = result.writable ? selectionId : null;
       // Read-only views receive no run events; an empty routing key matches nothing.
       const routingKey = result.writable ? `${clientId}:${result.sessionKey}` : '';
       clients.set(socket, { sessionKey: routingKey, clientId, role: clientRole });
@@ -394,6 +412,48 @@ export const webchatPlugin: FastifyPluginAsync<WebchatPluginOptions> = async (ap
         writable: result.writable,
         requestId,
       });
+    }
+
+    /**
+     * Show (chat.model) or change (chat.model.set) the open conversation's
+     * model. Served only for the latest confirmed writable selection. A change
+     * waits in the conversation's queue behind any turn already queued there.
+     * A message still being prepared can land after it; the message's model
+     * check then refuses it rather than running on a model the sender did not see.
+     */
+    async function handleModelFrame(msg: Record<string, unknown>, requestId: string): Promise<void> {
+      const modelReqId = typeof msg.modelReqId === 'string' ? msg.modelReqId : null;
+      const selectionId = typeof msg.selectionId === 'string' ? msg.selectionId : null;
+      const reply = (fields: Record<string, unknown>) => safeSend({ type: 'chat.model.result', modelReqId, selectionId, requestId, ...fields });
+      const caller = () => ({
+        clientId, signedIn: userResolved,
+        boundSessionKey: selectionId !== null && selectionId === boundSelectionId ? boundSessionKey : null,
+      });
+      try {
+        await opts.providersReady?.();
+        if (msg.type === 'chat.model') {
+          reply(await readWebModelState(modelDeps, caller(), msg.sessionKey));
+          return;
+        }
+        const key = typeof msg.sessionKey === 'string' ? msg.sessionKey : '';
+        const change = await queue.enqueue(`${clientId}:${key}`, async () => {
+          // It may have waited behind a reply: the socket and account must still hold.
+          if (closed || !(await accountStillValid())) return null;
+          return changeWebModel(modelDeps, caller(), msg.sessionKey, msg.model, msg.sessionId);
+        });
+        if (!change) return;
+        reply({ ...change.state, ...(change.refused ? { refused: true, message: change.message } : {}) });
+      } catch (err) {
+        log.error({ err: err instanceof Error ? err.message : String(err), requestId }, 'WebChat model request failed');
+        reply({ sessionKey: msg.sessionKey, available: false, failed: true, refused: true, message: WEBCHAT_TEMPORARY_FAILURE_MESSAGE });
+      }
+    }
+
+    /** Whether the chat still runs on the model the sender's picker showed. */
+    async function shownModelStillHolds(senderId: string, sessionKey: string, expected: { model: string; sessionId: string | null }): Promise<boolean> {
+      await opts.providersReady?.();
+      const row = liveSession(await sessionRepo.findByChat(tenantId, 'web', webChatId(senderId, sessionKey)), config);
+      return checkExpectedModel(expected, row, senderId, config, opts.isProviderAvailable).ok;
     }
 
     /** Send a conversation's stored messages (chat.history). */
@@ -562,6 +622,19 @@ export const webchatPlugin: FastifyPluginAsync<WebchatPluginOptions> = async (ap
               return;
             }
 
+            // A typed /stop (text alone: no files or inline images) cancels this
+            // sender's running reply in the conversation now, instead of queueing behind it. Answered with a
+            // control frame: it starts no run and finishes no reply bubble.
+            const hasImages = Array.isArray(msg.images) && msg.images.length > 0;
+            if (!hasFiles && !hasImages && isStopCommand(cleanText)) {
+              const outcome = activeTurns.stop('web', webChatId(senderId, sessionKey), senderId);
+              safeSend({
+                type: 'chat.control', sessionKey, clientMsgId, requestId,
+                text: outcome === 'stopping' ? STOP_REQUESTED_TEXT : NOTHING_TO_STOP_TEXT,
+              });
+              return;
+            }
+
             // Load the sender's media and screen the user's text together with
             // attachment previews: both are model input. A files-only message
             // asks the model to look at them (no caption is shown).
@@ -594,6 +667,15 @@ export const webchatPlugin: FastifyPluginAsync<WebchatPluginOptions> = async (ap
               return;
             }
 
+            // The model the sender's picker showed; the runner refuses the turn if the chat's differs.
+            const expectedModel = readExpectedModel(msg.model, msg.modelSessionId, senderSignedIn);
+            // Checked now too, so a stale picker is refused before acknowledgement
+            // (the browser restores the draft); the runner checks again when the turn runs.
+            if (expectedModel && !(await shownModelStillHolds(senderId, sessionKey, expectedModel))) {
+              refuse(WEBCHAT_MODEL_CHANGED_MESSAGE, sessionKey);
+              return;
+            }
+
             const inbound: InboundMessage = {
               text: turn.text,
               channel: 'web',
@@ -602,14 +684,15 @@ export const webchatPlugin: FastifyPluginAsync<WebchatPluginOptions> = async (ap
               userId: senderId,
               senderName: 'User',
               ...(turn.images.length > 0 ? { images: turn.images } : {}),
+              ...(expectedModel ? { expectedModel } : {}),
             };
 
             // The socket may have closed while the message was prepared; its
             // close handler has already cancelled runs, so start none.
             if (closed) return;
             const runId = crypto.randomUUID().slice(0, 8);
-            const abort = new AbortController();
-            activeRuns.set(runId, abort);
+            const cancel = new TurnCancellation();
+            activeRuns.set(runId, cancel);
             safeSend({ type: 'chat.ack', runId, sessionKey, clientMsgId, requestId });
 
             // Broadcast typing only to THIS client's connections on the
@@ -621,53 +704,67 @@ export const webchatPlugin: FastifyPluginAsync<WebchatPluginOptions> = async (ap
               // Serialize per SCOPED session (#178): two different users sharing
               // a sessionKey name (e.g. 'main') must not queue behind each other.
               const result = await queue.enqueue(scopedKey, async () => {
+                // Stopped while it waited: it never runs.
+                if (cancel.signal.aborted) return { text: null, aborted: true };
                 // Re-check at dequeue: the account may have changed while queued.
-                await admitQueuedTurn(abort.signal);
-                return runner(inbound, {
-                  signal: abort.signal,
-                  onDelta: (delta: string) => {
-                    safeSend({
-                      type: 'chat.delta',
-                      runId,
-                      sessionKey,
-                      text: delta,
-                      requestId,
-                    });
-                  },
-                  onThinkingDelta: (config.agent?.thinking?.enabled && showThinking) ? (delta: string) => {
-                    safeSend({
-                      type: 'chat.thinking',
-                      runId,
-                      sessionKey,
-                      text: delta,
-                      requestId,
-                    });
-                  } : undefined,
-                  onToolStart: (name: string, args: Record<string, unknown>) => {
-                    safeSend({
-                      type: 'chat.tool',
-                      runId,
-                      sessionKey,
-                      status: 'start',
-                      name,
-                      args: Object.keys(args || {}),
-                      requestId,
-                    });
-                  },
-                  onToolEnd: (name: string, resultPreview: string) => {
-                    safeSend({
-                      type: 'chat.tool',
-                      runId,
-                      sessionKey,
-                      status: 'end',
-                      name,
-                      preview: (resultPreview || '').slice(0, 200),
-                      requestId,
-                    });
-                  },
-                });
+                await admitQueuedTurn();
+                if (cancel.signal.aborted) return { text: null, aborted: true };
+                const active = activeTurns.start({ channel: 'web', chatId: String(inbound.chatId), actorId: senderId }, cancel);
+                try {
+                  return await runner(inbound, {
+                    signal: cancel.signal,
+                    closeCancellation: () => cancel.close(),
+                    onDelta: (delta: string) => {
+                      safeSend({
+                        type: 'chat.delta',
+                        runId,
+                        sessionKey,
+                        text: delta,
+                        requestId,
+                      });
+                    },
+                    onThinkingDelta: (config.agent?.thinking?.enabled && showThinking) ? (delta: string) => {
+                      safeSend({
+                        type: 'chat.thinking',
+                        runId,
+                        sessionKey,
+                        text: delta,
+                        requestId,
+                      });
+                    } : undefined,
+                    onToolStart: (name: string, args: Record<string, unknown>) => {
+                      safeSend({
+                        type: 'chat.tool',
+                        runId,
+                        sessionKey,
+                        status: 'start',
+                        name,
+                        args: Object.keys(args || {}),
+                        requestId,
+                      });
+                    },
+                    onToolEnd: (name: string, resultPreview: string) => {
+                      safeSend({
+                        type: 'chat.tool',
+                        runId,
+                        sessionKey,
+                        status: 'end',
+                        name,
+                        preview: (resultPreview || '').slice(0, 200),
+                        requestId,
+                      });
+                    },
+                  });
+                } finally {
+                  active.release();
+                }
               });
 
+              // Refused before any model call (the chat's model changed after acknowledgement).
+              if (result.modelMismatch) {
+                safeSend({ type: 'chat.error', runId, sessionKey, clientMsgId, code: WEBCHAT_MODEL_CHANGED_CODE, message: result.text, requestId });
+                return;
+              }
               safeSend({
                 type: 'chat.done',
                 runId,
@@ -704,16 +801,23 @@ export const webchatPlugin: FastifyPluginAsync<WebchatPluginOptions> = async (ap
             break;
           }
 
+          // ── Model picker ─────────────────────
+          case 'chat.model':
+          case 'chat.model.set': {
+            await handleModelFrame(msg, requestId);
+            break;
+          }
+
           // ── Stop an in-flight run (#181) ─────
           case 'chat.stop': {
             const stopId = typeof msg.runId === 'string' ? msg.runId : undefined;
             let stopped = 0;
+            // Counts only replies newly stopped (not already stopping or finishing).
             if (stopId) {
-              const ac = activeRuns.get(stopId);
-              if (ac) { ac.abort(); stopped = 1; }
+              if (activeRuns.get(stopId)?.stop()) stopped = 1;
             } else {
               // No runId → stop everything in flight on this connection.
-              for (const ac of activeRuns.values()) { ac.abort(); stopped++; }
+              for (const run of activeRuns.values()) { if (run.stop()) stopped++; }
             }
             safeSend({ type: 'chat.stopped', runId: stopId, stopped, requestId });
             break;
@@ -820,10 +924,11 @@ export const webchatPlugin: FastifyPluginAsync<WebchatPluginOptions> = async (ap
     // ── Cleanup ──────────────────────────────────
     socket.on('close', () => {
       closed = true;
+      boundSelectionId = null;
       clearInterval(keepalive);
       clients.delete(socket);
       // Cancel any in-flight runs so a disconnect doesn't keep burning tokens (#181).
-      for (const ac of activeRuns.values()) ac.abort();
+      for (const run of activeRuns.values()) run.stop();
       activeRuns.clear();
       log.debug({ clientId }, 'WebChat client disconnected');
     });

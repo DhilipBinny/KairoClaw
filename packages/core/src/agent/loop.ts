@@ -39,11 +39,15 @@ import {
   renderToolResultForLLM,
   sanitizeMessagesForLog,
   rowToMessage,
+  selectModel,
+  forcedModel,
+  isModelUsable,
+  hasModelOverridePrefix,
 } from '@agw/agent-core';
 import { checkAndCompact, compactSession, type CompactionResult } from './compaction.js';
 import { handleSlashCommand } from './slash-commands.js';
-import { derivePrivateActor } from './private-actor.js';
-import { IMAGE_GEN_TOOL_NAME, MAX_TOOL_RESULT_CHARS, MAX_TOTAL_TOOL_RESULTS, TOOL_LOOP_THRESHOLD, SESSION_RESET_INCOMPLETE_TEXT } from '../constants.js';
+import { derivePrivateActor, isForeignPrivateSession, mayChangeSessionModel } from './private-actor.js';
+import { IMAGE_GEN_TOOL_NAME, MAX_TOOL_RESULT_CHARS, MAX_TOTAL_TOOL_RESULTS, TOOL_LOOP_THRESHOLD, SESSION_RESET_INCOMPLETE_TEXT, REQUESTED_MODEL_UNAVAILABLE_TEXT, SDK_TOOL_STOPPED_TEXT } from '../constants.js';
 import { SubAgentRegistry } from './subagent-registry.js';
 import { authorizeAttachment } from '../media/reply-attachment.js';
 import { addHistoryMediaNotes, generatedMediaRef, mediaNote, saveUploadedImages, type MediaRef, type MediaScope } from './media-refs.js';
@@ -180,6 +184,8 @@ export interface AgentContext {
    * stops promptly and returns the partial result with `aborted: true`.
    */
   signal?: AbortSignal;
+  /** See `AgentCallbacks.closeCancellation`: closes the stop window before a completed result is committed. */
+  closeCancellation?: () => boolean;
 }
 
 /** Observability callbacks fired around each round. */
@@ -200,6 +206,8 @@ interface ParsedToolCall {
 interface RunState {
   inbound: InboundMessage;
   model: string;
+  /** Model that produced the last successful response (differs from `model` after failover). */
+  servedModel?: string;
   messages: Message[];
   tools: ToolDefinition[];
   systemPrompt: import('@agw/types').StructuredSystemPrompt;
@@ -246,6 +254,15 @@ function storedUserText(inbound: InboundMessage, supportsVision: boolean): strin
   return typeof content === 'string' ? content : inbound.text;
 }
 
+/** Result of a turn stopped before it stored or spent anything. */
+function stoppedBeforeStart(): AgentResult { return { text: null, aborted: true }; }
+
+/** Close the stop window before committing; false when the turn was already stopped. */
+function closeStopWindow(context: AgentContext): boolean {
+  if (context.closeCancellation) return context.closeCancellation();
+  return !context.signal?.aborted;
+}
+
 // ─── Stage: Model routing ────────────────────────────────────
 
 async function resolveModel(
@@ -253,9 +270,27 @@ async function resolveModel(
   context: AgentContext,
 ): Promise<{ model: string; inbound: InboundMessage; tier?: RoutingTier }> {
   if (context.model) return { model: context.model, inbound };
-  if (context.config.agent?.routing?.enabled) {
+  const metadata = isForeignPrivateSession(context.session, context, inbound) ? null : context.session.metadata;
+  const selection = selectModel(context.config, metadata, context.isProviderAvailable);
+  if (selection.source === 'forced') return { model: selection.model, inbound, tier: 'forced' };
+  if (selection.source === 'auto' && selection.staleOverride) {
+    log.warn({ model: selection.staleOverride, category: 'routing' }, 'Chosen model unavailable; using Auto');
+  }
+  const routingOn = !!context.config.agent?.routing?.enabled;
+  // A model the API request named outranks inline tiers and the chat's choice
+  // (runAgent already refused the turn if it is no longer usable).
+  if (inbound.requestedModel) {
+    const text = routingOn && hasModelOverridePrefix(inbound.text) ? stripModelOverride(inbound.text) : inbound.text;
+    return { model: inbound.requestedModel, inbound: { ...inbound, text } };
+  }
+  // An inline tier (@opus) outranks the chat's choice for this one message.
+  if (selection.source === 'session' && !(routingOn && hasModelOverridePrefix(inbound.text))) {
+    return { model: selection.model, inbound };
+  }
+  if (routingOn) {
     const previousTier = context.ephemeral ? undefined : routingTierMemory.get(routingMemoryKey(context.tenantId, context.session.id));
-    const result = await routeModel(inbound, context.callLLM, context.config, context.isProviderAvailable, previousTier);
+    const callLLM: typeof context.callLLM = (a) => context.callLLM({ ...a, signal: context.signal });
+    const result = await routeModel(inbound, callLLM, context.config, context.isProviderAvailable, previousTier);
     log.info({ tier: result.tier, reason: result.reason, stage: result.stage, model: result.model, category: 'routing' }, 'Model routed');
     if (result.stage === 'rule' && result.reason.startsWith('user override')) {
       return { model: result.model, inbound: { ...inbound, text: stripModelOverride(inbound.text) }, tier: result.tier };
@@ -263,6 +298,50 @@ async function resolveModel(
     return { model: result.model, inbound, tier: result.tier };
   }
   return { model: context.config.model.primary, inbound };
+}
+
+/**
+ * The typed text a command is read from. Where routing would strip an inline
+ * tier (routing on, nothing pinned or forced), `@opus /reset` is still `/reset`.
+ */
+function commandText(text: string, context: AgentContext): string {
+  const routingOn = !!context.config.agent?.routing?.enabled;
+  if (!routingOn || context.model || forcedModel(context.config) || !hasModelOverridePrefix(text)) return text.trim();
+  return stripModelOverride(text).trim();
+}
+
+/**
+ * Run a typed slash command for this turn, or return null when the message is
+ * not one. Per-conversation routing memory is cleared when the conversation
+ * is reset or its model choice changes.
+ */
+async function runSlashCommand(
+  inbound: InboundMessage,
+  context: AgentContext,
+  sessionRepo: SessionRepository | null,
+  reqLog: RunState['reqLog'],
+): Promise<AgentResult | null> {
+  const trimmed = commandText(inbound.text, context);
+  // Text sent with images is a caption, never a command.
+  if (context.ephemeral || inbound.images?.length || !trimmed.startsWith('/')) return null;
+  const { db, config, tenantId, userId } = context;
+  // A relinked sender's old row belongs to another account: its settings neither apply nor change.
+  const foreign = isForeignPrivateSession(context.session, context, inbound);
+  const session = foreign ? { ...context.session, metadata: '{}' } : context.session;
+  const [cmd, ...rest] = trimmed.split(/\s+/);
+  const slashResult = await handleSlashCommand(cmd!, rest.join(' '), {
+    db, config, session, tenantId, userId, callLLM: context.callLLM, scopeKey: context.scopeKey, signal: context.signal,
+    actor: derivePrivateActor(context, inbound),
+    isProviderAvailable: context.isProviderAvailable,
+    canChangeModel: !foreign && mayChangeSessionModel(context, inbound),
+  });
+  if (!slashResult) return null;
+  // A cleared or re-pointed conversation must not carry the old task's tier into its first "yes".
+  if (slashResult.reset || slashResult.modelChanged) routingTierMemory.clear(routingMemoryKey(tenantId, context.session.id));
+  if (slashResult.reset && !(await discardHandoffOnReset(sessionRepo, context.session, reqLog))) {
+    return { text: SESSION_RESET_INCOMPLETE_TEXT, slashResult: true, error: true };
+  }
+  return { text: slashResult.text, slashResult: true };
 }
 
 // ─── Stage: SessionStart hooks ───────────────────────────────
@@ -370,9 +449,11 @@ function createSdkToolExecutor(s: RunState, context: AgentContext, callbacks: Ag
       s.reqLog.error({ tool: name, category: 'security' }, 'Blocked egress tool call: arguments contain a secret');
       return blocked;
     }
+    // A stopped turn starts no more tools, even from a late provider callback.
+    if (context.signal?.aborted) return JSON.stringify({ error: SDK_TOOL_STOPPED_TEXT });
     try {
-      const result = await execute(name, args, { session: context.session, user: context.user, scopeKey: context.scopeKey } as any);
-      await collectToolMedia(result, name, s, context, callbacks);
+      const result = await execute(name, args, { session: context.session, user: context.user, scopeKey: context.scopeKey, signal: context.signal } as any);
+      if (!context.signal?.aborted) await collectToolMedia(result, name, s, context, callbacks);
       return typeof result === 'string' ? result : JSON.stringify(result);
     } catch (e) {
       return JSON.stringify({ error: `Tool execution failed: ${e instanceof Error ? e.message : String(e)}` });
@@ -832,10 +913,13 @@ async function firstRoundTools(context: AgentContext): Promise<ToolDefinition[]>
 async function preTurnCompact(context: AgentContext, model: string, overheadTokens: number, reqLog: RunState['reqLog']): Promise<CompactionResult | null> {
   const { session, db, config, tenantId, scopeKey } = context;
   try {
-    const result = await checkAndCompact(session.id, model, db, config, context.callLLM, tenantId, scopeKey, { overheadTokens });
+    const callLLM: typeof context.callLLM = (a) => context.callLLM({ ...a, signal: context.signal });
+    const result = await checkAndCompact(session.id, model, db, config, callLLM, tenantId, scopeKey, { overheadTokens, signal: context.signal });
     if (!result.compacted && result.reason) reqLog.info({ reason: result.reason }, 'Pre-turn compaction made no change');
     return result;
   } catch (e: unknown) {
+    // Stopped mid-summary: history is unchanged; the caller sees the stop next.
+    if (context.signal?.aborted) return { compacted: false };
     reqLog.warn({ err: e instanceof Error ? e.message : String(e) }, 'Compaction check failed');
     return null;
   }
@@ -852,7 +936,7 @@ async function reactiveCompact(s: RunState, context: AgentContext): Promise<void
     systemPrompt: s.systemPrompt, tools: s.tools, caps: s.caps, thinking: s.thinkingConfig,
     replyContext: s.inbound.replyContext && { ...s.inbound.replyContext, images: undefined },
   });
-  const result = await compactSession(session.id, tenantId, s.model, db, config, (a) => context.callLLM({ ...a, signal: context.signal }), context.scopeKey, { overheadTokens });
+  const result = await compactSession(session.id, tenantId, s.model, db, config, (a) => context.callLLM({ ...a, signal: context.signal }), context.scopeKey, { overheadTokens, signal: context.signal });
   // A no-op left the table (and this turn's user-message id) untouched.
   if (result.compacted) {
     await reloadAfterRewrite(s, context);
@@ -921,40 +1005,40 @@ export async function runAgent(
   const onThinkingDelta = rawOnThinkingDelta
     ? (d: string) => { thinkingRedactor?.push(d); }
     : undefined;
-  const { db, config, session, tenantId, userId } = context;
+  const { db, config, session, tenantId } = context;
   const ephemeral = context.ephemeral ?? false;
   const requestId = getTraceId() ?? `req-${crypto.randomUUID().slice(0, 12)}`;
   const maxToolRounds = config.agent?.maxToolRounds || 25;
 
-  // ── Model routing ───────────────────────────────────────
-  const routing = await resolveModel(inboundParam, context);
-  const model = routing.model;
-  let inbound = routing.inbound;
-
-  const reqLog = log.child({ requestId, sessionId: session.id, channel: inbound.channel, model, ephemeral });
+  const baseLog = log.child({ requestId, sessionId: session.id, channel: inboundParam.channel, ephemeral });
   const sessionRepo = !ephemeral ? new SessionRepository(db) : null;
   const messageRepo = !ephemeral ? new MessageRepository(db) : null;
   const toolCallRepo = !ephemeral ? new ToolCallRepository(db) : null;
 
   // ── Slash commands ──────────────────────────────────────
-  const trimmed = inbound.text.trim();
-  if (!ephemeral && trimmed.startsWith('/')) {
-    const [cmd, ...rest] = trimmed.split(/\s+/);
-    const slashResult = await handleSlashCommand(cmd!, rest.join(' '), {
-      db, config, session, tenantId, userId, callLLM: context.callLLM, scopeKey: context.scopeKey,
-      actor: derivePrivateActor(context, inbound),
-    });
-    if (slashResult) {
-      // A cleared conversation must not carry the old task's tier into its first "yes".
-      if (slashResult.reset) {
-        routingTierMemory.clear(routingMemoryKey(tenantId, session.id));
-        if (!(await discardHandoffOnReset(sessionRepo, session, reqLog))) return { text: SESSION_RESET_INCOMPLETE_TEXT, slashResult: true, error: true };
-      }
-      return { text: slashResult.text, slashResult: true };
-    }
+  // Handled before routing, so a command never pays for a classifier call.
+  // Stopped before it started (while queued): run no command, store nothing, call no model.
+  if (context.signal?.aborted) return stoppedBeforeStart();
+  const slash = await runSlashCommand(inboundParam, context, sessionRepo, baseLog);
+  if (slash) return slash;
+  if (!inboundParam.text.trim()) return { text: null };
+
+  // A model the API request named may have become unusable while it waited.
+  // Refuse rather than let routing or a stored choice pick a different (maybe costlier) one.
+  const requested = inboundParam.requestedModel;
+  if (requested && !context.model && !forcedModel(config) && !isModelUsable(requested, config, context.isProviderAvailable)) {
+    baseLog.warn({ model: requested, category: 'routing' }, 'Requested model no longer available; turn refused');
+    return { text: REQUESTED_MODEL_UNAVAILABLE_TEXT, error: true };
   }
 
-  if (!trimmed) return { text: null };
+  // ── Model routing ───────────────────────────────────────
+  const routing = await resolveModel(inboundParam, context);
+  if (context.signal?.aborted) return stoppedBeforeStart();
+  const model = routing.model;
+  let inbound = routing.inbound;
+  // A bare inline tier ("@opus ") leaves nothing to answer.
+  if (!inbound.text.trim()) return { text: null };
+  const reqLog = baseLog.child({ model });
 
   // ── Load history + build prompt ─────────────────────────
   const caps = getModelCapabilities(model, config);
@@ -993,6 +1077,9 @@ export async function runAgent(
     }
   }
 
+  // Stopped during compaction: nothing more to prepare.
+  if (context.signal?.aborted) return stoppedBeforeStart();
+
   // ── Session memory ──────────────────────────────────────
   // Read after compaction, from the stored row when compaction may have saved
   // a new cursor, not from the row this run started with.
@@ -1023,6 +1110,8 @@ export async function runAgent(
   const messages = normalizeMessages(history, userContent);
   // The quote and saved-path note are for the model only; the stored message is what the user sent.
   const persistText = storedUserText(inbound, caps.supportsVision);
+  // Stopped during setup (classifier, compaction, hooks): the message is not stored.
+  if (context.signal?.aborted) return stoppedBeforeStart();
   const userMsgResult = messageRepo ? await messageRepo.create({
     sessionId: session.id, tenantId, role: 'user', content: persistText,
     metadata: JSON.stringify({
@@ -1135,6 +1224,7 @@ export async function runAgent(
             reqLog.warn({ err: compactErr instanceof Error ? compactErr.message : String(compactErr) }, 'Stage 2 compaction failed');
           }
         }
+        if (context.signal?.aborted) { s.aborted = true; break; }
 
         // Stage 3: Retry
         try {
@@ -1185,6 +1275,7 @@ export async function runAgent(
     }
 
     // Track tokens + log
+    s.servedModel = response.servedModel || model;
     const inTok = response.usage?.inputTokens ?? 0;
     const outTok = response.usage?.outputTokens ?? 0;
     s.totalInputTokens += inTok;
@@ -1250,22 +1341,29 @@ export async function runAgent(
   // Release any held-back tail so the live stream shows the complete reply.
   // Skipped on abort (the partial text is returned via streamedParts) and
   // suppressed by the emit guard if an injection was detected mid-turn (#185).
-  if (!s.aborted) {
-    streamRedactor?.flush();
-    thinkingRedactor?.flush();
-  }
-  context.signal?.removeEventListener('abort', onParentAbort);
   // On cancellation, kill any in-flight sub-agents before draining so they
-  // don't keep burning tokens after the parent turn was stopped.
+  // don't keep burning tokens after the parent turn was stopped. The abort
+  // listener stays attached through the drain, so a stop during it still
+  // reaches the children.
   if (s.aborted && s.subagentRegistry.size > 0) {
     const killed = s.subagentRegistry.abortAll();
     if (killed > 0) reqLog.info({ killed }, 'Cancelled in-flight sub-agents after abort');
   }
   if (s.subagentRegistry.size > 0) await s.subagentRegistry.drainAll();
+  context.signal?.removeEventListener('abort', onParentAbort);
+  // Commit point: from here the turn completes, so a later stop has nothing to stop.
+  if (!s.aborted && !closeStopWindow(context)) s.aborted = true;
+  if (!s.aborted) {
+    streamRedactor?.flush();
+    thinkingRedactor?.flush();
+  }
   if (s.aborted) {
     // Preserve any partial text streamed before cancellation so the result
     // isn't lossy for non-streaming consumers.
     if (!s.fullText) s.fullText = streamedParts.join('');
+    // Files a stopped turn produced are not delivered or stored as results.
+    s.collectedMedia = [];
+    s.generatedMediaRefs = [];
     reqLog.info({ round: s.round }, 'Agent turn cancelled');
   }
   if (s.round >= maxToolRounds) s.fullText += '\n\nReached maximum tool call rounds.';
@@ -1313,7 +1411,8 @@ export async function runAgent(
     if (routing.tier) routingTierMemory.set(tierKey, routing.tier);
     else routingTierMemory.clear(tierKey);
   }
-  triggerMemoryExtraction(s, context);
+  // A stopped turn starts no new background work.
+  if (!s.aborted) triggerMemoryExtraction(s, context);
 
   return {
     text: s.fullText || null,
@@ -1321,7 +1420,8 @@ export async function runAgent(
     usage: { inputTokens: s.totalInputTokens, outputTokens: s.totalOutputTokens },
     ...(s.collectedMedia.length > 0 ? { media: s.collectedMedia } : {}),
     ...(s.aborted ? { aborted: true } : {}),
-    model,
+    // The model indicator names what actually answered; the chat's choice is unchanged.
+    model: s.servedModel ?? model,
     userRole: context.user?.role,
   };
 }

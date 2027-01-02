@@ -31,7 +31,7 @@ import { MCPBridge } from './mcp/bridge.js';
 import { registerAllPlugins, reloadPlugins, loadPlugins } from './plugins/index.js';
 import { MediaStore } from './media/store.js';
 import { createMediaUrlSigner, deriveMediaSigningKey } from './media/signing.js';
-import { setApiKeyPepper, deriveApiKeyPepper } from './auth/keys.js';
+import { setApiKeyPepper, deriveApiKeyPepper, isCredentialCurrent } from './auth/keys.js';
 import { SecretsStore } from './secrets/store.js';
 import { migrateToSecretsStore } from './secrets/migrate.js';
 import { resolveMasterKey } from './secrets/crypto.js';
@@ -42,7 +42,7 @@ import { ProgressBus, ResultBudget, LoopDetector, ResultStorage } from '@agw/too
 import { backgroundTaskRegistry } from './agent/background-task-registry.js';
 import { SessionRepository } from './db/repositories/session.js';
 import { ensureScopeDir, migrateScopesToUserUUID, migrateToSharedDir, setTokenEstimatorLogger } from '@agw/memory-engine';
-import { setMessagesLogger, setPromptLogger } from '@agw/agent-core';
+import { setMessagesLogger, setPromptLogger, isModelUsable } from '@agw/agent-core';
 import { CronScheduler } from './cron/scheduler.js';
 import { loadCronOutputHistory, saveCronOutput, createRecordThemeTool } from './cron/output-history.js';
 import { ALERT_TYPES } from '@agw/types';
@@ -102,8 +102,10 @@ import { registerWhatsAppRoutes } from './routes/whatsapp.js';
 import { registerChannelRoutes } from './routes/channels.js';
 import { registerUserRoutes } from './routes/users.js';
 import { webchatPlugin } from './channels/webchat.js';
+import { ActiveTurns } from './channels/active-turns.js';
+import { checkExpectedModel, withModelChoice } from './channels/webchat-model.js';
 import { AuditService } from './security/audit.js';
-import { CRON_CHAT_PREFIX, DAILY_INTERVAL_MS, IMAGE_GEN_TOOL_NAME, SQLITE_BACKUP_RETENTION, SQLITE_BACKUP_STARTUP_DELAY_MS } from './constants.js';
+import { API_ACCOUNT_UNAVAILABLE_TEXT, WEBCHAT_MODEL_CHANGED_MESSAGE, CRON_CHAT_PREFIX, DAILY_INTERVAL_MS, IMAGE_GEN_TOOL_NAME, SQLITE_BACKUP_RETENTION, SQLITE_BACKUP_STARTUP_DELAY_MS } from './constants.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const monorepoRoot = path.resolve(__dirname, '..', '..', '..');
@@ -285,6 +287,9 @@ async function main(): Promise<void> {
 
   // 6d. Initialize provider registry with secrets store
   const providerRegistry = new ProviderRegistry(config);
+  // Replies running now, per conversation, shared by every channel so a typed
+  // /stop reaches them without queueing behind them.
+  const activeTurns = new ActiveTurns();
   providerRegistry.setSecretsStore(secretsStore);
 
   // 6e. Auto-fetch model capabilities from provider APIs (background, non-blocking)
@@ -471,6 +476,13 @@ async function main(): Promise<void> {
     inbound: InboundMessage,
     callbacks?: AgentCallbacks,
   ): Promise<AgentResult> => {
+    // Model checks below (shown web model, session choice, routing) read
+    // providers synchronously; wait for a complete list (first use, or a
+    // reinit after a settings change).
+    await providerRegistry.ready();
+    // Stopped while it waited: nothing is created, stored or spent.
+    if (callbacks?.signal?.aborted) return { text: null, aborted: true };
+
     // Resolve or create a session for this chat
     const chatIdStr = String(inbound.chatId);
 
@@ -485,6 +497,13 @@ async function main(): Promise<void> {
     // sender in a group chat, so personal limits cannot be bypassed in groups.
     // System jobs and unlinked senders bill to the workspace only.
     const billingUserId = resolvedUser?.id;
+
+    // API turns always belong to an account; one that is gone (deactivated, or
+    // moved while the request waited) must not fall through to an anonymous turn.
+    if (inbound.channel === 'api' && !resolvedUser) {
+      _agentLog.warn({ category: 'security' }, 'Refusing an API turn whose account is no longer active');
+      return { text: API_ACCOUNT_UNAVAILABLE_TEXT, error: true };
+    }
 
     // Derive scope key for memory isolation:
     // - Group chats → group scope (shared group memory)
@@ -519,6 +538,21 @@ async function main(): Promise<void> {
       sessionRow = undefined;
     }
 
+    // Web turns run only on the model the sender's picker showed (changed in
+    // another tab, or lost with an expired session, means refuse before spending).
+    const expectation = checkExpectedModel(
+      inbound.expectedModel, sessionRow ?? null, validUserId, config, (prefix) => providerRegistry.hasProviderSync(prefix),
+    );
+    if (!expectation.ok) {
+      _agentLog.info({ channel: inbound.channel, category: 'routing' }, 'Refusing a turn whose shown model no longer matches the chat');
+      return { text: WEBCHAT_MODEL_CHANGED_MESSAGE, error: true, modelMismatch: true };
+    }
+
+    // Stopped while the session was looked up: create nothing. Past this point
+    // a replaced session's memory extraction still runs, as no later message
+    // would trigger it again.
+    if (callbacks?.signal?.aborted) return { text: null, aborted: true };
+
     if (!sessionRow) {
       const sessionId = crypto.randomUUID();
       sessionRow = await sessionRepo.create({
@@ -528,7 +562,7 @@ async function main(): Promise<void> {
         channel: inbound.channel,
         chatId: chatIdStr,
         // Records its scope, and after automatic expiry which session it continues (#347).
-        metadata: sessionCreationMetadata(rollover?.expiredSessionId ?? null, inbound.channel, scopeKey),
+        metadata: withModelChoice(sessionCreationMetadata(rollover?.expiredSessionId ?? null, inbound.channel, scopeKey), expectation.store),
       });
       // Audit: session.create
       try {
@@ -675,6 +709,7 @@ async function main(): Promise<void> {
     const turnCallLLM = createRecordingCaller(usageRecording, { ...turnUsage, defaultPurpose: 'chat' });
     const subagentCallLLM = createRecordingCaller(usageRecording, { ...turnUsage, defaultPurpose: 'subagent' });
 
+
     try {
     const result = await runAgent(inbound, callbacks || {}, {
       db,
@@ -693,6 +728,7 @@ async function main(): Promise<void> {
       // Cancellation: a channel (e.g. webchat chat.stop) passes an AbortSignal
       // via callbacks; thread it so kill/stop actually halts the loop (#181).
       signal: callbacks?.signal,
+      closeCancellation: callbacks?.closeCancellation,
       callLLM: turnCallLLM,
       isProviderAvailable: (prefix) => providerRegistry.hasProviderSync(prefix),
       tools: initialTools,
@@ -774,7 +810,7 @@ async function main(): Promise<void> {
   const onConfigChange = async (dotPath: string, value: unknown) => {
     if (dotPath === 'channels.whatsapp.enabled') {
       if (value && !channelRegistry.whatsapp) {
-        const waChannel = createWhatsAppChannel(config, db, tenantId);
+        const waChannel = createWhatsAppChannel(config, db, tenantId, activeTurns);
         await waChannel.start(createRunner);
         waChannel.setAlertEmitter(emitFailure);
         channelRegistry.whatsapp = waChannel;
@@ -893,7 +929,7 @@ async function main(): Promise<void> {
     if (dotPath === 'channels.telegram.enabled') {
       const tgToken = secretsStore.get('channels.telegram', 'botToken') || config.channels.telegram.botToken;
       if (value && !channelRegistry.telegram && tgToken) {
-        const tgChannel = createTelegramChannel(config, db, tenantId, secretsStore);
+        const tgChannel = createTelegramChannel(config, db, tenantId, secretsStore, activeTurns);
         await tgChannel.start(createRunner);
         channelRegistry.telegram = tgChannel;
         tgAlertChannel.setSender((chatId, text) => channelRegistry.telegram!.sendToChat(text, chatId));
@@ -933,7 +969,16 @@ async function main(): Promise<void> {
   await server.register(registerBackgroundTaskRoutes);
   await server.register(registerAuditRoutes);
   await server.register(registerMCPRoutes, { auditService, mcpBridge });
-  await server.register(chatRoutes, { runner: createRunner, tenantId });
+  await server.register(chatRoutes, {
+    runner: createRunner,
+    tenantId,
+    activeTurns,
+    isCredentialCurrent: (user) => isCredentialCurrent(db, user),
+    isModelAvailable: async (model) => {
+      await providerRegistry.ready();
+      return isModelUsable(model, config, (prefix) => providerRegistry.hasProviderSync(prefix));
+    },
+  });
   await server.register(registerWorkspaceRoutes);
   await server.register(registerSystemRoutes, { providerRegistry, secretsStore });
   await server.register(registerCompatibleProviderRoutes, { providerRegistry, secretsStore, auditService });
@@ -1035,7 +1080,11 @@ async function main(): Promise<void> {
   });
 
   // 14a. Register WebSocket (webchat) plugin
-  await server.register(webchatPlugin, { db, config, runner: createRunner, secretsStore, tenantId });
+  await server.register(webchatPlugin, {
+    db, config, runner: createRunner, secretsStore, tenantId, activeTurns,
+    isProviderAvailable: (prefix) => providerRegistry.hasProviderSync(prefix),
+    providersReady: () => providerRegistry.ready(),
+  });
 
   // 14b. Register browser bridge WebSocket (for Chrome extension remote browsing)
   try {
@@ -1070,14 +1119,14 @@ async function main(): Promise<void> {
   // Start Telegram (if enabled — check secrets store first, then config)
   const startupTgToken = secretsStore.get('channels.telegram', 'botToken') || config.channels?.telegram?.botToken;
   if (config.channels?.telegram?.enabled && startupTgToken) {
-    const tgChannel = createTelegramChannel(config, db, tenantId, secretsStore);
+    const tgChannel = createTelegramChannel(config, db, tenantId, secretsStore, activeTurns);
     await tgChannel.start(createRunner);
     channelRegistry.telegram = tgChannel;
   }
 
   // Start WhatsApp (if enabled)
   if (config.channels?.whatsapp?.enabled) {
-    const waChannel = createWhatsAppChannel(config, db, tenantId);
+    const waChannel = createWhatsAppChannel(config, db, tenantId, activeTurns);
     await waChannel.start(createRunner);
     channelRegistry.whatsapp = waChannel;
   }

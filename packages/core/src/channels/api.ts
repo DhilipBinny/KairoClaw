@@ -8,11 +8,15 @@
  */
 
 import type { FastifyPluginAsync, FastifyRequest, FastifyReply } from 'fastify';
-import type { InboundMessage, ChatRequest, ChatResponse, MediaAttachment } from '@agw/types';
+import type { InboundMessage, ChatRequest, ChatResponse, MediaAttachment, AgentCallbacks, AgentResult } from '@agw/types';
+import type { AuthUser } from '../auth/middleware.js';
 import type { AgentRunner } from './types.js';
 import { createModuleLogger, withTraceIdAsync, getTraceId } from '../observability/logger.js';
-import { sanitizeInput, detectPromptInjection, prefixInjectionWarning } from '@agw/security';
+import { sanitizeInput, detectPromptInjection, prefixInjectionWarning, INPUT_MAX_LENGTH } from '@agw/security';
 import { AgentQueue } from '../queue/index.js';
+import { API_MODEL_MAX_LENGTH, defaultApiChatId, resolveApiChatId } from './session-key.js';
+import { isStopCommand, NOTHING_TO_STOP_TEXT, STOP_REQUESTED_TEXT } from '@agw/agent-core';
+import { ActiveTurns, TurnCancellation } from './active-turns.js';
 
 const log = createModuleLogger('system');
 const apiQueue = new AgentQueue();
@@ -68,11 +72,14 @@ const chatBodySchema = {
   type: 'object' as const,
   required: ['message'],
   properties: {
-    message: { type: 'string' as const, minLength: 1, maxLength: 100_000 },
-    sessionId: { type: 'string' as const },
-    model: { type: 'string' as const },
+    message: { type: 'string' as const, minLength: 1, maxLength: INPUT_MAX_LENGTH * 2 },
+    sessionId: { type: 'string' as const, minLength: 1, maxLength: 200 },
+    model: { type: 'string' as const, minLength: 1, maxLength: API_MODEL_MAX_LENGTH },
   },
 };
+
+/** Body fields that must arrive as strings (schema validation would coerce numbers and arrays). */
+const STRING_BODY_FIELDS = ['message', 'sessionId', 'model'] as const;
 
 /**
  * Attachments as returned to API clients. The conversation scope an attachment
@@ -88,13 +95,194 @@ export interface ChatApiOptions {
   runner: AgentRunner;
   /** Tenant the agent runner serves. Accounts of any other tenant are refused. */
   tenantId: string;
+  /**
+   * Whether the credential that authenticated a request is still valid (same
+   * account, tenant and key, account active). Checked again when a queued
+   * request reaches the front. Without it, every request is refused.
+   */
+  isCredentialCurrent?: (user: AuthUser) => Promise<boolean>;
+  /**
+   * Whether a model a request names can be used now (configured and its
+   * provider reachable). Without it, requests naming a model are refused.
+   */
+  isModelAvailable?: (model: string) => Promise<boolean>;
+  /** Running replies shared with other channels, so a typed /stop reaches them. */
+  activeTurns?: ActiveTurns;
+}
+
+/** A request that passed the checks that need no waiting, ready to queue. */
+interface ApiTurn {
+  inbound: InboundMessage;
+  /** A standalone typed /stop: stops the conversation's running reply instead of queueing. */
+  stop: boolean;
+  /** Conversation key, echoed to the client as `sessionId`. */
+  chatId: string;
+  requestId: string;
+  user: AuthUser;
+}
+
+/** Why a queued request was refused when it reached the front. */
+interface Refusal {
+  status: number;
+  error: string;
+}
+
+/** The client disconnected while its request waited in the queue. */
+const CLIENT_GONE: Refusal = { status: 499, error: 'Client closed request' };
+
+function refuse(reply: FastifyReply, status: number, error: string): null {
+  reply.code(status).send({ error, statusCode: status });
+  return null;
+}
+
+/** The message text as it will run, or an error. Refused rather than cut, like web chat. */
+function cleanMessage(raw: string): { text: string } | { error: string } {
+  const tooLong = `Message too long (max ${INPUT_MAX_LENGTH.toLocaleString('en-US')} characters)`;
+  // The raw bound keeps cleanup cheap; the final bound applies after it (normalization can lengthen text).
+  if (raw.length > INPUT_MAX_LENGTH * 2) return { error: tooLong };
+  const text = sanitizeInput(raw, Number.MAX_SAFE_INTEGER).trim();
+  if (text.length > INPUT_MAX_LENGTH) return { error: tooLong };
+  if (!text) return { error: 'Empty message' };
+  return { text };
+}
+
+/**
+ * Checks that need no waiting: rate limit, conversation key, message text and
+ * screening. Sends the error reply and returns null when the request is refused.
+ */
+function prepareApiTurn(request: FastifyRequest, reply: FastifyReply, mode: 'sse' | 'sync'): ApiTurn | null {
+  const body = request.body as ChatRequest;
+  const user = request.user!;
+  const requestId = getTraceId()!;
+
+  const rateCheck = checkRateLimit(user.id, request.ip);
+  if (!rateCheck.allowed) {
+    log.warn({ userId: user.id, ip: request.ip, requestId, mode }, 'Chat rate limit exceeded');
+    reply.code(429).send({ error: 'Too many requests. Please try again later.', retryAfterMs: rateCheck.retryAfterMs, statusCode: 429 });
+    return null;
+  }
+
+  const chatId = resolveApiChatId(user.id, body.sessionId);
+  if (!chatId) return refuse(reply, 400, 'Invalid sessionId: use a key of letters, digits, "_", "-" or "." (up to 64 characters)');
+  const model = body.model?.trim();
+  if (model === '') return refuse(reply, 400, 'Model not available');
+
+  const cleaned = cleanMessage(body.message);
+  if ('error' in cleaned) return refuse(reply, 400, cleaned.error);
+  let text = cleaned.text;
+  const injection = detectPromptInjection(text);
+  if (injection.suspicious) {
+    log.warn({ patterns: injection.patterns, severity: injection.maxSeverity, requestId, mode }, 'Prompt injection patterns detected (api)');
+    if (injection.maxSeverity === 'block') return refuse(reply, 400, 'Message rejected: suspicious input pattern detected');
+    text = prefixInjectionWarning(text, injection.patterns);
+  }
+
+  log.info({ requestId, userId: user.id, len: text.length, mode, keyed: chatId !== defaultApiChatId(user.id), model }, 'REST chat');
+  return {
+    stop: isStopCommand(text),
+    inbound: {
+      text, channel: 'api', chatId, chatType: 'private', userId: user.id,
+      senderName: user.name || 'API User',
+      ...(model ? { requestedModel: model } : {}),
+    },
+    chatId,
+    requestId,
+    user,
+  };
+}
+
+/**
+ * Checks made when the request reaches the front of its conversation's queue,
+ * so a revoked key or a model that became unavailable while it waited never runs.
+ */
+async function admitQueuedTurn(turn: ApiTurn, opts: ChatApiOptions): Promise<Refusal | null> {
+  if (!opts.isCredentialCurrent || !(await opts.isCredentialCurrent(turn.user))) {
+    log.warn({ requestId: turn.requestId, userId: turn.user.id, category: 'security' }, 'Queued REST chat refused: credential no longer valid');
+    return { status: 401, error: 'Unauthorized' };
+  }
+  const model = turn.inbound.requestedModel;
+  if (model && !(opts.isModelAvailable && await opts.isModelAvailable(model))) {
+    return { status: 400, error: 'Model not available' };
+  }
+  return null;
+}
+
+/**
+ * Queue a turn on its conversation and run it once admitted. `onAdmitted` runs
+ * just before the agent starts (the stream opens there); false skips the turn. Requests on the same
+ * conversation keep their order because every check that waits runs in the queue.
+ */
+function runQueued(
+  turn: ApiTurn,
+  opts: ChatApiOptions & { activeTurns: ActiveTurns },
+  cancel: TurnCancellation,
+  callbacks: AgentCallbacks,
+  onAdmitted?: () => boolean,
+): Promise<{ refusal: Refusal } | { result: AgentResult }> {
+  return apiQueue.enqueue(turn.chatId, async () => {
+    const refusal = await admitQueuedTurn(turn, opts);
+    if (refusal) return { refusal };
+    if (cancel.signal.aborted || (onAdmitted && !onAdmitted())) return { refusal: CLIENT_GONE };
+    const active = opts.activeTurns.start({ channel: 'api', chatId: turn.chatId, actorId: turn.user.id }, cancel);
+    try {
+      return { result: await opts.runner(turn.inbound, { ...callbacks, signal: cancel.signal, closeCancellation: () => cancel.close() }) };
+    } finally {
+      active.release();
+    }
+  });
+}
+
+/**
+ * Signal the caller's running reply in this conversation (typed /stop). The
+ * credential is checked again first, as the request may have been
+ * authenticated before its key was revoked. Returns the reply text, or a refusal.
+ */
+async function stopRunning(turn: ApiTurn, opts: ChatApiOptions, activeTurns: ActiveTurns): Promise<{ text: string } | { refusal: Refusal }> {
+  if (!opts.isCredentialCurrent || !(await opts.isCredentialCurrent(turn.user))) {
+    log.warn({ requestId: turn.requestId, userId: turn.user.id, category: 'security' }, 'REST chat stop refused: credential no longer valid');
+    return { refusal: { status: 401, error: 'Unauthorized' } };
+  }
+  const outcome = activeTurns.stop('api', turn.chatId, turn.user.id);
+  log.info({ requestId: turn.requestId, userId: turn.user.id, outcome }, 'REST chat stop');
+  return { text: outcome === 'stopping' ? STOP_REQUESTED_TEXT : NOTHING_TO_STOP_TEXT };
+}
+
+/**
+ * Stop the turn when the response closes before it was ended (the client went
+ * away), including a connection already gone when this is called. Reading the
+ * whole request body is not a disconnect. Returns the listener's remover.
+ */
+function stopOnDisconnect(reply: FastifyReply, cancel: TurnCancellation): () => void {
+  const onClose = () => { if (!reply.raw.writableEnded) cancel.stop(); };
+  reply.raw.on('close', onClose);
+  if (reply.raw.destroyed || reply.raw.socket?.destroyed) onClose();
+  return () => { reply.raw.off('close', onClose); };
+}
+
+/** Fields shared by the sync reply and the stream's done event. */
+function replyFields(turn: ApiTurn, result: AgentResult) {
+  return {
+    sessionId: turn.chatId,
+    ...(result.model ? { model: result.model } : {}),
+    ...(result.aborted ? { aborted: true } : {}),
+    ...(result.media && result.media.length > 0 ? { media: apiMedia(result.media) } : {}),
+  };
 }
 
 /**
  * Register REST chat endpoints.
  */
 export const registerChatRoutes: FastifyPluginAsync<ChatApiOptions> = async (app, opts) => {
-  const { runner, tenantId } = opts;
+  const { tenantId } = opts;
+  const activeTurns = opts.activeTurns ?? new ActiveTurns();
+  const runOpts = { ...opts, activeTurns };
+
+  // Reject non-string fields before schema validation can coerce them (123 → "123").
+  app.addHook('preValidation', async (request, reply) => {
+    const body = request.body as Record<string, unknown> | null;
+    const wrong = STRING_BODY_FIELDS.find((f) => body && body[f] !== undefined && typeof body[f] !== 'string');
+    if (wrong) return reply.code(400).send({ error: `${wrong} must be a string`, statusCode: 400 });
+  });
 
   // The runner serves one tenant: refuse anyone it can't attribute to it
   // before any chat work or rate-limit accounting happens.
@@ -108,111 +296,52 @@ export const registerChatRoutes: FastifyPluginAsync<ChatApiOptions> = async (app
     '/api/v1/chat',
     { schema: { body: chatBodySchema } },
     async (request: FastifyRequest, reply: FastifyReply) => withTraceIdAsync(async () => {
-      const body = request.body as ChatRequest;
-      const userId = request.user?.id || 'anonymous';
-      const requestId = getTraceId()!;
+      const turn = prepareApiTurn(request, reply, 'sse');
+      if (!turn) return reply;
+      const { requestId } = turn;
 
-      // Per-user rate limiting
-      const rateCheck = checkRateLimit(userId, request.ip);
-      if (!rateCheck.allowed) {
-        log.warn({ userId, ip: request.ip, requestId }, 'Chat rate limit exceeded');
-        return reply.code(429).send({
-          error: 'Too many requests. Please try again later.',
-          retryAfterMs: rateCheck.retryAfterMs,
-          statusCode: 429,
-        });
-      }
-
-      // Input sanitization & prompt injection detection
-      let sanitizedText = sanitizeInput(body.message.trim());
-      const injection = detectPromptInjection(sanitizedText);
-      if (injection.suspicious) {
-        log.warn({ patterns: injection.patterns, severity: injection.maxSeverity, requestId }, 'Prompt injection patterns detected (api SSE)');
-        if (injection.maxSeverity === 'block') {
-          reply.code(400).send({ error: 'Message rejected: suspicious input pattern detected' });
-          return;
-        }
-        sanitizedText = prefixInjectionWarning(sanitizedText, injection.patterns);
-      }
-
-      const inbound: InboundMessage = {
-        text: sanitizedText,
-        channel: 'api',
-        chatId: `api:${userId}`,
-        chatType: 'private',
-        userId,
-        senderName: request.user?.name || 'API User',
+      // The client going away stops the turn (queued: it never runs; running: it is cancelled).
+      const cancel = new TurnCancellation();
+      const stopWatching = stopOnDisconnect(reply, cancel);
+      let streaming = false;
+      const sendSSE = (event: string, data: unknown): void => {
+        if (reply.raw.writableEnded || reply.raw.destroyed) return;
+        try { reply.raw.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`); } catch { /* client disconnected */ }
+      };
+      const openStream = (): boolean => {
+        if (cancel.signal.aborted) return false;
+        reply.hijack();
+        reply.raw.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache', Connection: 'keep-alive', 'X-Request-Id': requestId });
+        streaming = true;
+        return true;
       };
 
-      if (!inbound.text) {
-        return reply.code(400).send({ error: 'Empty message', statusCode: 400 });
-      }
-
-      log.info({ requestId, userId: inbound.userId, len: inbound.text.length }, 'REST chat (SSE)');
-
-      // Set SSE headers
-      reply.raw.writeHead(200, {
-        'Content-Type': 'text/event-stream',
-        'Cache-Control': 'no-cache',
-        Connection: 'keep-alive',
-        'X-Request-Id': requestId,
-      });
-
-      function sendSSE(event: string, data: unknown): void {
-        try {
-          reply.raw.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
-        } catch {
-          /* client disconnected */
-        }
-      }
-
-      let aborted = false;
-      request.raw.on('close', () => {
-        aborted = true;
-      });
-
       try {
-        const result = await apiQueue.enqueue(String(inbound.chatId), () => runner(inbound, {
-          onDelta: (delta: string) => {
-            if (!aborted) {
-              sendSSE('delta', { text: delta, requestId });
-            }
-          },
-          onToolStart: (name: string, args: Record<string, unknown>) => {
-            if (!aborted) {
-              sendSSE('tool_start', { name, args: Object.keys(args || {}), requestId });
-            }
-          },
-          onToolEnd: (name: string, resultPreview: string) => {
-            if (!aborted) {
-              sendSSE('tool_end', { name, preview: (resultPreview || '').slice(0, 200), requestId });
-            }
-          },
-        }));
-
-        if (!aborted) {
-          sendSSE('done', {
-            text: result.text || '',
-            usage: result.usage,
-            ...(result.media && result.media.length > 0 ? { media: apiMedia(result.media) } : {}),
-            requestId,
-          });
+        if (turn.stop) {
+          const stop = await stopRunning(turn, opts, activeTurns);
+          if ('refusal' in stop) return reply.code(stop.refusal.status).send({ error: stop.refusal.error, statusCode: stop.refusal.status });
+          if (openStream()) sendSSE('done', { text: stop.text, sessionId: turn.chatId, usage: { inputTokens: 0, outputTokens: 0 }, requestId });
+          return reply;
         }
+        const outcome = await runQueued(turn, runOpts, cancel, {
+          onDelta: (delta: string) => sendSSE('delta', { text: delta, requestId }),
+          onToolStart: (name: string, args: Record<string, unknown>) => sendSSE('tool_start', { name, args: Object.keys(args || {}), requestId }),
+          onToolEnd: (name: string, resultPreview: string) => sendSSE('tool_end', { name, preview: (resultPreview || '').slice(0, 200), requestId }),
+        }, openStream);
+        if ('refusal' in outcome) return reply.code(outcome.refusal.status).send({ error: outcome.refusal.error, statusCode: outcome.refusal.status });
+        const { result } = outcome;
+        sendSSE('done', { text: result.text || '', ...replyFields(turn, result), usage: result.usage, requestId });
       } catch (e: unknown) {
-        const errMsg = e instanceof Error ? e.message : String(e);
-        log.error({ err: errMsg, requestId }, 'REST chat SSE error');
-        if (!aborted) {
-          sendSSE('error', { message: errMsg, requestId });
-        }
+        log.error({ err: e instanceof Error ? e.message : String(e), requestId }, 'REST chat SSE error');
+        if (!streaming) return reply.code(500).send({ error: 'Internal server error', statusCode: 500 });
+        sendSSE('error', { message: 'Internal server error', requestId });
       } finally {
-        if (!aborted) {
-          try {
-            reply.raw.end();
-          } catch {
-            /* ignore */
-          }
+        stopWatching();
+        if (streaming && !reply.raw.destroyed) {
+          try { reply.raw.end(); } catch { /* ignore */ }
         }
       }
+      return reply;
     }),
   );
 
@@ -221,62 +350,32 @@ export const registerChatRoutes: FastifyPluginAsync<ChatApiOptions> = async (app
     '/api/v1/chat/sync',
     { schema: { body: chatBodySchema } },
     async (request: FastifyRequest, reply: FastifyReply) => withTraceIdAsync(async () => {
-      const body = request.body as ChatRequest;
-      const userId = request.user?.id || 'anonymous';
-      const requestId = getTraceId()!;
-
-      // Per-user rate limiting
-      const rateSyncCheck = checkRateLimit(userId, request.ip);
-      if (!rateSyncCheck.allowed) {
-        log.warn({ userId, ip: request.ip, requestId }, 'Chat rate limit exceeded (sync)');
-        return reply.code(429).send({
-          error: 'Too many requests. Please try again later.',
-          retryAfterMs: rateSyncCheck.retryAfterMs,
-          statusCode: 429,
-        });
+      const turn = prepareApiTurn(request, reply, 'sync');
+      if (!turn) return reply;
+      if (turn.stop) {
+        const stop = await stopRunning(turn, opts, activeTurns);
+        if ('refusal' in stop) return reply.code(stop.refusal.status).send({ error: stop.refusal.error, statusCode: stop.refusal.status });
+        const response: ChatResponse = { text: stop.text, sessionId: turn.chatId, usage: { inputTokens: 0, outputTokens: 0 } };
+        return reply.send(response);
       }
 
-      // Input sanitization & prompt injection detection
-      let sanitizedTextSync = sanitizeInput(body.message.trim());
-      const injectionSync = detectPromptInjection(sanitizedTextSync);
-      if (injectionSync.suspicious) {
-        log.warn({ patterns: injectionSync.patterns, severity: injectionSync.maxSeverity, requestId }, 'Prompt injection patterns detected (api sync)');
-        if (injectionSync.maxSeverity === 'block') {
-          return reply.code(400).send({ error: 'Message rejected: suspicious input pattern detected' });
-        }
-        sanitizedTextSync = prefixInjectionWarning(sanitizedTextSync, injectionSync.patterns);
-      }
-
-      const inbound: InboundMessage = {
-        text: sanitizedTextSync,
-        channel: 'api',
-        chatId: `api:${userId}`,
-        chatType: 'private',
-        userId,
-        senderName: request.user?.name || 'API User',
-      };
-
-      if (!inbound.text) {
-        return reply.code(400).send({ error: 'Empty message', statusCode: 400 });
-      }
-
-      log.info({ requestId, userId: inbound.userId, len: inbound.text.length }, 'REST chat (sync)');
-
+      const cancel = new TurnCancellation();
+      const stopWatching = stopOnDisconnect(reply, cancel);
       try {
-        const result = await apiQueue.enqueue(String(inbound.chatId), () => runner(inbound));
-
+        const outcome = await runQueued(turn, runOpts, cancel, {});
+        if ('refusal' in outcome) return reply.code(outcome.refusal.status).send({ error: outcome.refusal.error, statusCode: outcome.refusal.status });
+        const { result } = outcome;
         const response: ChatResponse = {
           text: result.text || null,
-          sessionId: `api:${userId}`,
+          ...replyFields(turn, result),
           usage: result.usage || { inputTokens: 0, outputTokens: 0 },
-          ...(result.media && result.media.length > 0 ? { media: apiMedia(result.media) } : {}),
         };
-
         return reply.send(response);
       } catch (e: unknown) {
-        const errMsg = e instanceof Error ? e.message : String(e);
-        log.error({ err: errMsg, requestId }, 'REST chat sync error');
+        log.error({ err: e instanceof Error ? e.message : String(e), requestId: turn.requestId }, 'REST chat sync error');
         return reply.code(500).send({ error: 'Internal server error', statusCode: 500 });
+      } finally {
+        stopWatching();
       }
     }),
   );

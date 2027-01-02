@@ -54,9 +54,12 @@ export interface LoginResponse {
 export interface ChatRequest {
   /** The user's message text. */
   message: string;
-  /** Session ID to continue (omit to auto-resolve). */
+  /**
+   * Conversation to continue: omit for the account's default conversation, or
+   * send a key (letters, digits, `_`, `-`, `.`; up to 64) or an id returned earlier.
+   */
   sessionId?: string;
-  /** Model override for this request. */
+  /** Model for this one message; must be one of the configured models with a reachable provider. */
   model?: string;
 }
 
@@ -66,8 +69,12 @@ export interface ChatRequest {
 export interface ChatResponse {
   /** The assistant's reply text. */
   text: string | null;
-  /** Session ID for the conversation. */
+  /** Conversation id; send it back as `sessionId` to continue this conversation. */
   sessionId: string;
+  /** Model that produced the reply (after any failover). */
+  model?: string;
+  /** The reply was stopped (typed `/stop` or client disconnect); `text` is what was written before it stopped. */
+  aborted?: boolean;
   /** Token usage for this turn. */
   usage: {
     inputTokens: number;

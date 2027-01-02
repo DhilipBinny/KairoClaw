@@ -17,7 +17,7 @@ async function startAs(user: { id: string; tenantId: string } | undefined): Prom
   app.addHook('onRequest', async (request) => {
     if (user) request.user = { ...user, name: 'u', role: 'user', elevated: false };
   });
-  await app.register(registerChatRoutes, { runner, tenantId: 'test-tenant' });
+  await app.register(registerChatRoutes, { runner, tenantId: 'test-tenant', isCredentialCurrent: async () => true });
   await app.ready();
 }
 

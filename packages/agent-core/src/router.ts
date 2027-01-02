@@ -14,6 +14,7 @@
 import type { InboundMessage, GatewayConfig, ChatArgs, ProviderResponse, RoutingConfig } from '@agw/types';
 import type { AgwLogger } from '@agw/types';
 import { noopLogger } from '@agw/types';
+import { forcedModel, isProviderConfigured } from './model-selection.js';
 
 // ── Logger (module-level setter) ─────────────────────────────
 let log: AgwLogger = noopLogger;
@@ -67,7 +68,7 @@ const CONTINUATION_PATTERN = /^(ok|okay|sure|yes|yeah|yep|yup|no|nope|go\s*ahead
 const INHERITABLE_TIERS = new Set<RoutingTier>(['standard', 'powerful']);
 
 /** User model override prefix pattern. */
-const MODEL_OVERRIDE_PATTERN = /^@(haiku|sonnet|opus)\s+/i;
+const MODEL_OVERRIDE_PATTERN = /^@(haiku|sonnet|opus)(?:\s+|$)/i;
 
 /** Imperative action verbs that indicate a real task, not a casual short message. */
 const IMPERATIVE_RE = /^(translate|summarize|summarise|explain|analyze|analyse|compare|create|write|generate|build|implement|design|fix|debug|refactor|review|research|find|search|calculate|convert|extract|list|describe|outline)\b/i;
@@ -202,40 +203,6 @@ Reply with ONE word only: SIMPLE, STANDARD, or COMPLEX.`,
 // ─── Model Resolution ──────────────────────────────────────
 
 /**
- * Check if the provider for a model ID is available.
- * Model IDs follow the "provider/model-name" convention.
- *
- * Uses isProviderAvailable (from ProviderRegistry) when available — covers all
- * 3 credential sources: SecretsStore, env vars, and direct config.
- * Falls back to checking config.providers directly (covers env var + direct config).
- * Returns true for unknown providers — let callWithFailover handle them.
- */
-function isProviderConfigured(
-  modelId: string,
-  config: GatewayConfig,
-  isProviderAvailable?: (prefix: string) => boolean,
-): boolean {
-  const provider = modelId.split('/')[0];
-  if (!provider) return true;
-
-  // Preferred: ProviderRegistry already resolved all 3 credential sources
-  if (isProviderAvailable) return isProviderAvailable(provider);
-
-  // Fallback: check config directly (covers env var + direct config, not SecretsStore)
-  const providers = config.providers;
-  switch (provider) {
-    case 'anthropic':
-      return !!(providers.anthropic?.apiKey?.trim() || providers.anthropic?.apiKeyFile?.trim());
-    case 'openai':
-      return !!(providers.openai?.apiKey?.trim() || providers.openai?.apiKeyFile?.trim() || providers.openai?.baseUrl?.trim());
-    case 'ollama':
-      return !!(providers.ollama?.baseUrl?.trim());
-    default:
-      return true;
-  }
-}
-
-/**
  * Resolve model ID for a tier.
  * Uses the configured fast/powerful model if set AND its provider is available.
  * Falls back to primary model in all other cases — no hardcoded Anthropic defaults.
@@ -271,7 +238,12 @@ function resolveModelForTier(
  * Returns the cleaned text (without the prefix).
  */
 export function stripModelOverride(text: string): string {
-  return text.replace(MODEL_OVERRIDE_PATTERN, '');
+  return MODEL_OVERRIDE_PATTERN.test(text.trimStart()) ? text.trimStart().replace(MODEL_OVERRIDE_PATTERN, '') : text;
+}
+
+/** Whether the message starts with an inline tier override such as `@opus`. */
+export function hasModelOverridePrefix(text: string): boolean {
+  return MODEL_OVERRIDE_PATTERN.test(text.trimStart());
 }
 
 /**
@@ -300,8 +272,8 @@ export async function routeModel(
   }
 
   // ── Force model override → bypass all routing ──
-  const forceModel = routing.forceModel;
-  if (forceModel && forceModel.trim()) {
+  const forceModel = forcedModel(config);
+  if (forceModel) {
     return { model: forceModel, tier: 'forced', reason: 'force override', stage: 'force' };
   }
 

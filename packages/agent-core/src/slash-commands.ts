@@ -16,7 +16,9 @@ import {
   type MessageStore,
   type CompactionResult,
 } from './compaction.js';
-import { SESSION_CHANNEL_LABELS, SESSION_LIST_FALLBACK_TIMEZONE, SESSIONS_PRIVATE_ACCOUNT_REQUIRED_TEXT } from './constants.js';
+import { baseModel, selectModel, type ProviderAvailability } from './model-selection.js';
+import { describeSelection, runModelCommand } from './model-command.js';
+import { COMPACTION_STOPPED_TEXT, NOTHING_TO_STOP_TEXT, SESSION_CHANNEL_LABELS, SESSION_LIST_FALLBACK_TIMEZONE, SESSIONS_PRIVATE_ACCOUNT_REQUIRED_TEXT } from './constants.js';
 
 // ── Session store interface (subset of SessionRepository) ────
 export interface SessionLister {
@@ -42,6 +44,8 @@ export interface SessionListEntry {
 }
 
 export interface SlashCommandContext {
+  /** The turn's cancellation; a stopped `/compact` says it changed nothing. */
+  signal?: AbortSignal;
   messageStore: MessageStore;
   sessionStore: SessionLister;
   config: GatewayConfig;
@@ -66,6 +70,13 @@ export interface SlashCommandContext {
    * compaction that never uses the session notes.
    */
   compact?: () => Promise<CompactionResult>;
+  /** Provider credential check from the host's registry, for `/model` and `/status`. */
+  isProviderAvailable?: ProviderAvailability;
+  /**
+   * Whether the caller may change this conversation's model. The host grants
+   * it to the owner of a private chat and to a linked admin in a group.
+   */
+  canChangeModel?: boolean;
 }
 
 /** Result of a slash command. */
@@ -73,6 +84,8 @@ export interface SlashCommandResult {
   text: string;
   /** The conversation was cleared (/new, /reset): per-conversation state should be dropped too. */
   reset?: boolean;
+  /** The conversation's model choice changed: per-conversation routing memory is stale. */
+  modelChanged?: boolean;
 }
 
 const SLASH_COMMANDS: Record<string, string> = {
@@ -85,6 +98,20 @@ const SLASH_COMMANDS: Record<string, string> = {
   '/help': 'help',
   '/sessions': 'sessions',
 };
+
+const STOP_COMMAND_PATTERN = /^\/stop(?:@([A-Za-z0-9_]{1,64}))?$/i;
+
+/**
+ * Whether a message is a standalone typed `/stop`. `/stop@name` counts only
+ * when `botName` is given and matches (case-insensitive), as Telegram
+ * addresses commands to one bot in a group.
+ */
+export function isStopCommand(text: string, botName?: string): boolean {
+  const match = STOP_COMMAND_PATTERN.exec(text.trim());
+  if (!match) return false;
+  const addressed = match[1];
+  return !addressed || (!!botName && addressed.toLowerCase() === botName.toLowerCase());
+}
 
 /**
  * Parse and execute a slash command.
@@ -115,14 +142,16 @@ export async function handleSlashCommand(
   }
 
   if (action === 'stop') {
-    return { text: 'Stopped.' };
+    // Channels stop a running reply before queueing; a /stop that reaches the
+    // turn queue ran after the previous reply had finished.
+    return { text: NOTHING_TO_STOP_TEXT };
   }
 
   if (action === 'compact') {
     try {
       const result = context.compact
         ? await context.compact()
-        : await checkAndCompact(session.id, config.model.primary, messageStore, undefined, config, context.callLLM, context.tenantId);
+        : await checkAndCompact(session.id, baseModel(selectModel(config, session.metadata, context.isProviderAvailable), config), messageStore, undefined, config, context.callLLM, context.tenantId);
       if (result.compacted) {
         const methodLabel = result.method === 'soft-clean' ? 'Soft clean' : 'Compacted';
         return {
@@ -133,39 +162,21 @@ export async function handleSlashCommand(
         text: `No compaction needed (${(result.tokens ?? 0).toLocaleString()} tokens, threshold: ${(result.threshold ?? 0).toLocaleString()})`,
       };
     } catch (e: unknown) {
+      if (context.signal?.aborted) return { text: COMPACTION_STOPPED_TEXT };
       const msg = e instanceof Error ? e.message : String(e);
       return { text: `Compaction error: ${msg}` };
     }
   }
 
   if (action === 'model') {
-    const newModel = text.trim();
-    if (!newModel) {
-      let metadata: Record<string, unknown> = {};
-      try { metadata = JSON.parse(session.metadata || '{}'); } catch { /* corrupt metadata, use empty */ }
-      const sessionOverride = metadata.model_override || null;
-      return {
-        text: `Current model: \`${sessionOverride || config.model.primary}\`${sessionOverride ? ' (session override)' : ''}\nUsage: \`/model provider/model-name\``,
-      };
-    }
-    // Validate against known models from fallback chain + primary + routing models
-    const routing = config.agent?.routing;
-    const knownModels = [
-      config.model.primary,
-      ...(config.model.fallbackChain || []),
-      ...(routing?.fastModel ? [routing.fastModel] : []),
-      ...(routing?.powerfulModel ? [routing.powerfulModel] : []),
-    ].filter(Boolean);
-    if (!knownModels.includes(newModel)) {
-      return {
-        text: `Unknown model: \`${newModel}\`\nAvailable: ${knownModels.map(m => `\`${m}\``).join(', ')}`,
-      };
-    }
-    // Store per-session override in metadata instead of mutating global config
-    await sessionStore.mutateMetadata(session.id, (meta) => { meta.model_override = newModel; }, { touch: true });
-    return {
-      text: `Model switched for this session: \`${newModel}\``,
-    };
+    return runModelCommand(text, {
+      config,
+      sessionId: session.id,
+      sessionMetadata: session.metadata,
+      mutateMetadata: (id, mutate, opts) => sessionStore.mutateMetadata(id, mutate, opts),
+      isProviderAvailable: context.isProviderAvailable,
+      canChangeModel: context.canChangeModel,
+    });
   }
 
   if (action === 'help') {
@@ -174,7 +185,7 @@ export async function handleSlashCommand(
         `**Available Commands**\n` +
         `- \`/new\` — Reset session\n` +
         `- \`/status\` — Show session status\n` +
-        `- \`/model [provider/model]\` — Switch model\n` +
+        `- \`/model [provider/model | auto]\` — Show or switch this chat's model\n` +
         `- \`/compact\` — Force context compaction\n` +
         `- \`/sessions\` — List your sessions (private chat)\n` +
         `- \`/stop\` — Stop current generation\n` +
@@ -224,8 +235,8 @@ async function formatStatus(context: SlashCommandContext): Promise<string> {
   const { messageStore, config, session } = context;
   const messages = await messageStore.listBySession(session.id);
   const tokenEst = estimateMessageTokens(messages);
-  const modelName = config.model?.primary || 'default';
-  const compaction = await needsCompaction(session.id, modelName, messageStore, config);
+  const selection = selectModel(config, session.metadata, context.isProviderAvailable);
+  const compaction = await needsCompaction(session.id, baseModel(selection, config), messageStore, config);
   const images = await readImageUsage(context);
   return (
     `**Session Status**\n` +
@@ -235,7 +246,7 @@ async function formatStatus(context: SlashCommandContext): Promise<string> {
     `- Messages: ${messages.length}\n` +
     `- Tokens (est): ${tokenEst.toLocaleString()}\n` +
     `- Tokens: ${(session.input_tokens || 0).toLocaleString()} in / ${(session.output_tokens || 0).toLocaleString()} out\n` +
-    `- Model: ${modelName}\n` +
+    `- Model: ${describeSelection(selection, config)}\n` +
     `- Compaction: ${compaction.needed ? 'needed' : 'ok'}\n` +
     (images ? `- Images today: ${images.count}/${images.limit} (UTC)\n` : '') +
     `- Updated: ${session.updated_at}`

@@ -316,3 +316,22 @@ export const SCHEDULED_CHANNEL_NOT_CONNECTED = {
   telegram: 'Telegram channel is not connected',
   whatsapp: 'WhatsApp not connected (status: disconnected)',
 } as const;
+
+/** Reply to an API turn whose account stopped being active while the request waited. */
+export const API_ACCOUNT_UNAVAILABLE_TEXT = 'This account is no longer active.';
+
+/** Reply when a model the request named is no longer available when the turn runs. */
+export const REQUESTED_MODEL_UNAVAILABLE_TEXT = 'The requested model is not available. Nothing was sent to a model.';
+
+/** Web chat reply when the model the picker showed is not the chat's model any more. Nothing was sent to a model. */
+export const WEBCHAT_MODEL_CHANGED_MESSAGE = 'The model for this chat changed or is not available. Nothing was sent; check the model picker and send again.';
+/** `chat.error` code for a web turn refused before any model call because the chat's model changed. */
+export const WEBCHAT_MODEL_CHANGED_CODE = 'model_changed';
+/** Tool result returned to a provider's tool callback after the turn was stopped; the tool did not run. */
+export const SDK_TOOL_STOPPED_TEXT = 'The turn was stopped; this tool was not run.';
+/** Replies a messaging channel may have queued or running at once; more are turned away. */
+export const MESSAGING_MAX_PENDING_TURNS = 100;
+/** Reply when a messaging channel already has the maximum number of replies waiting. */
+export const MESSAGING_TOO_MANY_PENDING_TEXT = 'Too many messages are waiting for a reply. Please try again in a moment.';
+/** How long a messaging channel waits for its replies to finish when it shuts down. */
+export const MESSAGING_SHUTDOWN_DRAIN_MS = 5_000;

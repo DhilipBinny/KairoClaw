@@ -17,6 +17,8 @@ KairoClaw supports four messaging channels: **Web Chat**, **Telegram**, **WhatsA
 - Image support (paste/upload)
 - File upload (PDF, documents, audio, video — via attach button)
 - Multi-session support
+- Stopping: the Stop button cancels the reply it belongs to, including one still waiting its turn (it then never runs). Typing `/stop` (text alone, no attachments) stops the reply running in that chat from any other tab or device signed in to the same account, without waiting behind it; the answer (`Stopping…` or `No active generation.`) is shown but not stored. The tab running the reply keeps its composer locked until it ends, so use the Stop button there. A stop that arrives once the reply is being saved finds nothing to stop, and the reply completes normally. Files a stopped reply produced are not delivered.
+- Model picker in the chat header: Auto (routing or the primary model) or one of the configured chat models, per chat. It stores the same choice as `/model`, so either can change it and both show the result. A new chat keeps the pick until its first message, which stores it. Every message carries the model the picker showed; if the chat's model changed meanwhile (another tab, an expired session), the message is refused before anything is sent to a model, so a reply never runs on a model you did not see. The picker is disabled while a reply runs, and sending waits while a change is saved. Models whose provider has no credentials are shown as unavailable; models two providers serve under the same name show their provider. The picker is locked when the administrator fixed the model, for the shared gateway token, and on chats the account does not own; read-only views show no picker.
 
 ### Constraints
 - Authenticated via API key (each user has their own key)
@@ -42,6 +44,7 @@ No setup needed. Available at `http://localhost:18181` after starting the server
 - AI-generated image sending (inline from agent responses)
 - Allow-list filtering by user/group ID
 - Hot-reload — enable/disable from admin UI without restart
+- Stopping: a typed `/stop` stops the reply running in that chat at once, without waiting behind it. `/stop@botname` works only when it names this bot, and `@botname /stop` also works (useful in groups that require a mention). In a group it stops only a reply the same member asked for; a message sent on behalf of the group (an anonymous admin or a linked channel) cannot stop any reply. A caption or voice transcript reading `/stop` is an ordinary message, and text sent with images is never a command. The bot keeps reading messages while a reply runs; replies are delivered in the order the messages arrived, and an album is handled before a message sent right after it. Turning the channel off (or changing its settings) accepts no new messages, waits up to 5 seconds for replies under way, then stops the rest
 
 ### Configuration (Admin UI → Channels)
 
@@ -97,6 +100,7 @@ No setup needed. Available at `http://localhost:18181` after starting the server
 - Auto-reconnect with exponential backoff
 - LID-to-phone resolution (WhatsApp's linked identity system)
 - Allow-list filtering by phone number
+- Stopping: a typed `/stop` stops the reply running in that chat at once, without waiting behind it, including a reply to a message that arrived under the sender's linked identity (LID) when it maps to their number. In groups that require a mention, send `@<bot number> /stop` or reply to one of the assistant's messages with `/stop`. In a group it stops only a reply the same member asked for; a group message that names no sender cannot stop any reply. A caption or voice transcript reading `/stop` is an ordinary message, and text sent with images is never a command. Messages are read while a reply runs; replies are delivered in the order the messages arrived, to the address each came from, and images still being collected are handled before a message sent right after them. Turning the channel off accepts no new messages, waits up to 5 seconds for replies under way (over the still-open connection), then stops the rest
 - Hot-reload — enable/disable from admin UI without restart
 
 ### Configuration (Admin UI → Channels)
@@ -198,13 +202,37 @@ All requests require a Bearer token (API key) in the `Authorization` header:
 Authorization: Bearer <your-api-key>
 ```
 
+### Request body
+
+| Field | Required | Description |
+|-------|----------|-------------|
+| `message` | yes | The message text, up to 50,000 characters after cleanup. Longer messages are refused, not cut. |
+| `sessionId` | no | Conversation to continue. Omit it for the account's default conversation (`api:<accountId>`). Send your own key (letters, digits, `_`, `-`, `.`; up to 64 characters) to keep a separate conversation; it becomes `api:<accountId>:<key>`. An id returned earlier is also accepted. Ids of other accounts and anything else are refused with 400. |
+| `model` | no | Model for this one message. It must be one of the configured models (primary, fallbacks, routing models) with a reachable provider, or the request is refused with 400. It outranks the conversation's `/model` choice and inline tiers such as `@opus`, but not an administrator's force model. It does not change the conversation's stored choice. |
+
+All three fields must be JSON strings; numbers and arrays are refused rather than converted. Refusals happen before any stream event is sent.
+
+Requests on the same conversation run one at a time, in the order they arrived. When a request reaches the front of that queue, its API key and model are checked again: a request whose key was revoked or replaced, or whose account was deactivated, while it waited is refused (401). So is one whose model stopped being available (400). A request is never moved to a different model because its own became unavailable.
+
+Slash commands such as `/status` or `/compact` ignore `model`. `/compact` summarizes with the conversation's own model.
+
+### Stopping a reply
+
+Send `/stop` as the message, to either endpoint, with the same `sessionId` as the running request. It does not queue: it stops that conversation's running reply at once and answers `Stopping…`, or `No active generation.` when nothing is running there (or the reply is already stopping). It stops only replies started by the same account, and the API key is checked again before it acts (401 if it is no longer valid). Closing the connection also stops the request: a running reply is cancelled, and a request still waiting in the queue never runs. A stopped reply's response (if the client is still connected) carries `aborted: true` and the text written before it stopped, without files. A stop during a history summary leaves the history as it was. Work a tool already finished is not undone.
+
+Named conversations keep separate histories, but they share the account's memory, files and spending limits. Conversations run in parallel, and a spending limit is checked against spend already recorded, so parallel turns close to a limit can go slightly over it.
+
+### Response
+
+The sync response and the stream's final `done` event include `sessionId` (send it back to continue), and `aborted: true` when the reply was stopped. When a model produced the reply they also include `model`: the model that answered, after any failover. Replies that need no model, such as `/status`, leave `model` out. Server errors return a generic message.
+
 ### Features
 - Streaming responses (SSE) and synchronous responses (blocking JSON)
 - Tool calls (agent tools are available through the API)
-- File attachments (base64-encoded in request body)
+- Several conversations per account through `sessionId` keys
 
 ### Constraints
-- No group chat concept — each API key maps to a single user/session context
+- No group chat concept — every conversation belongs to the calling account
 - No push notifications — client must poll or hold an SSE connection open
 
 ---
@@ -249,6 +277,7 @@ Live replies and scheduled (cron) delivery send files the same way.
 | Protocol | WebSocket | Official Bot API | Unofficial (Baileys) | REST (HTTP) |
 | Reliability | High | High | Medium (protocol changes) | High |
 | Rate limits | None (self-hosted) | Telegram limits | Aggressive WhatsApp limits | Configurable |
+| Typed `/stop` | Yes (other tabs; Stop button in the running tab) | Yes | Yes | Yes |
 
 ---
 
@@ -310,7 +339,7 @@ The approve endpoint automatically detects groups vs individuals:
 | `/help` | DM | List commands | Yes |
 | `/myid` | DM | Show your user ID + allowlist instructions | Yes |
 | `/groupid` | Group | Show group chat ID + allowlist instructions | Yes |
-| `/model` | DM / Group | Show or switch the current model | No (not registered) |
+| `/model` | DM / Group | Show or switch this chat's model; `/model auto` clears the choice. Changing it needs a linked account (a linked admin in groups) | No (not registered) |
 
 ### Abuse Scenario (1M bots hitting your endpoint)
 

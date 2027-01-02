@@ -105,6 +105,19 @@ export interface InboundMessage {
    * one account's file content never enters another account's turn.
    */
   attachmentScope?: string;
+  /**
+   * Model the caller asked for on this one message. Set only by the REST API
+   * after checking it; the runner checks it again when the turn runs, and an
+   * administrator's force model still wins.
+   */
+  requestedModel?: string;
+  /**
+   * Model the sender's picker showed for this chat (`auto` for none), and the
+   * session it showed it for (null for a chat not started). Set only by web
+   * chat. The turn is refused, with no model call, when the chat's actual
+   * choice differs; a message that starts a new session stores the model.
+   */
+  expectedModel?: { model: string; sessionId: string | null };
 }
 
 /** A quoted message attached to an inbound message. */
@@ -187,6 +200,12 @@ export interface AgentCallbacks {
    * whatever was produced so far (with `aborted: true`).
    */
   signal?: AbortSignal;
+  /**
+   * Called once, when the turn is about to commit a completed result. Returns
+   * false when the turn was already stopped (it then finishes as stopped);
+   * after it returns true, stop requests report nothing to stop.
+   */
+  closeCancellation?: () => boolean;
 }
 
 /**
@@ -208,6 +227,8 @@ export interface AgentResult {
   slashResult?: boolean;
   /** `true` if an error occurred. */
   error?: boolean;
+  /** Refused before any model call: the model the sender saw is not the chat's model any more. */
+  modelMismatch?: boolean;
   /** Media attachments collected from tool results (via `_media` convention). */
   media?: MediaAttachment[];
   /** Model ID used for this turn (for model indicator feature). */

@@ -75,3 +75,48 @@ describe('SendTracker', () => {
     expect([tracker.hasDraft('b'), tracker.takeDraft('a')?.text]).toEqual([false, 'half written']);
   });
 });
+
+describe('SendTracker.returnAccepted', () => {
+  it('gives an accepted message back to its chat when its run did no work', () => {
+    const tracker = new SendTracker();
+    tracker.start(send('m1', 'main'));
+    tracker.acknowledge('m1', 'run-1');
+
+    tracker.returnAccepted('run-1');
+
+    expect([tracker.takeDraft('main')?.text, tracker.runFor('main')]).toEqual([send('m1', 'main').draft.text, null]);
+  });
+
+  it('keeps a draft already waiting in that chat', () => {
+    const tracker = new SendTracker();
+    tracker.start(send('m1', 'main'));
+    tracker.acknowledge('m1', 'run-1');
+    tracker.park('main', { text: 'newer' });
+
+    tracker.returnAccepted('run-1');
+
+    expect(tracker.takeDraft('main')?.text).toBe('newer');
+  });
+
+  it('gives nothing back once the run has ended normally', () => {
+    const tracker = new SendTracker();
+    tracker.start(send('m1', 'main'));
+    tracker.acknowledge('m1', 'run-1');
+    tracker.endRun('run-1');
+
+    tracker.returnAccepted('run-1');
+
+    expect(tracker.hasDraft('main')).toBe(false);
+  });
+});
+
+describe('SendTracker.settle', () => {
+  it('ends a message answered directly, keeping no draft and no run', () => {
+    const tracker = new SendTracker();
+    tracker.start(send('m1', 'main'));
+
+    tracker.settle('m1');
+
+    expect([tracker.isSending('main'), tracker.hasDraft('main'), tracker.runFor('main')]).toEqual([false, false, null]);
+  });
+});

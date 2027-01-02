@@ -9,6 +9,7 @@ import { toHistoryMessages } from '$lib/chat-history';
 import { getAccountEpoch, getAccountId, onAccountReset, readSessionKey, saveSessionKey } from '$lib/account';
 import {
   CHAT_HISTORY_LIMIT,
+  CHAT_MODEL_CHANGED_CODE,
   CHAT_NOT_CONNECTED_MESSAGE,
   CHAT_OPENING_MESSAGE,
   CHAT_READ_ONLY_MESSAGE,
@@ -112,7 +113,7 @@ export function getCurrentSessionKey(): string { return _selection.sessionKey; }
 export function getCurrentSessionId(): string | null { return _selection.sessionId; }
 export function getSelection(): Selection { return _selection; }
 export function getIsConnected(): boolean { return _connected; }
-export function getCanSend(): boolean { return canSend(_selection, _connected, _isStreaming || isSendingHere()); }
+export function getCanSend(): boolean { return canSend(_selection, _connected, _isStreaming || isSendingHere()) && !modelChangePending(); }
 /** The composer is locked: a reply is running or a message awaits its answer. */
 export function getIsBusy(): boolean { return _isStreaming || isSendingHere(); }
 /** The open chat's history could not be loaded; sending stays off until it is. */
@@ -148,6 +149,27 @@ let _takeComposer: (() => SentDraft | null) | null = null;
 
 export function setComposerSource(take: (() => SentDraft | null) | null): void {
   _takeComposer = take;
+}
+
+/** What the model picker tells the chat: the model it shows, and whether a change is in flight. */
+export interface ModelHooks {
+  /**
+   * Model shown for the chat (`auto` for none) and the session it was shown
+   * for, or null when the picker has no state for it.
+   */
+  shownModel(sessionKey: string): { model: string; sessionId: string | null } | null;
+  /** The open chat's model is being read or changed: sending waits for it. */
+  changePending(): boolean;
+}
+
+let _modelHooks: ModelHooks | null = null;
+
+export function setModelHooks(hooks: ModelHooks | null): void {
+  _modelHooks = hooks;
+}
+
+function modelChangePending(): boolean {
+  return _modelHooks?.changePending() ?? false;
 }
 
 /**
@@ -489,6 +511,17 @@ export function initChatListeners(): void {
 
   _unsubscribers.push(
     ws.on('chat.error', (msg) => {
+      // Accepted, then refused before any model call (the chat's model changed):
+      // the message goes back to its chat so it can be sent again.
+      if (msg.code === CHAT_MODEL_CHANGED_CODE && typeof msg.runId === 'string') {
+        const wasCurrent = msg.runId === _currentRunId;
+        const returned = _sends.returnAccepted(msg.runId);
+        sendsChanged();
+        if (returned) _messages = _messages.filter((m) => m.id !== returned.bubbleId);
+        if (wasCurrent) { clearRunState(); _error = String(msg.message ?? ''); }
+        reloadIfStale();
+        return;
+      }
       if (typeof msg.runId === 'string' && msg.runId !== _currentRunId) {
         const key = endRun(msg);
         if (key !== null) _staleChats.add(key);
@@ -509,6 +542,19 @@ export function initChatListeners(): void {
       _error = msg.message as string;
       clearRunState();
       reloadIfStale();
+    })
+  );
+
+  _unsubscribers.push(
+    // A control command (typed /stop) answered at once: no run, no stored reply.
+    ws.on('chat.control', (msg) => {
+      const settled = _sends.settle(msg.clientMsgId);
+      if (!settled) return;
+      sendsChanged();
+      if (settled.sessionKey !== _selection.sessionKey || !ownsOpenChat()) return;
+      _messages = [..._messages, {
+        id: `msg-${++_msgCounter}`, role: 'assistant', content: String(msg.text ?? ''), timestamp: Date.now(),
+      }];
     })
   );
 
@@ -687,17 +733,21 @@ export function sendMessage(
     _error = sendBlockReason() ?? _error;
     return false;
   }
+  // A model change still in flight: the message would race it.
+  if (modelChangePending()) return false;
   // Build display text with file references
   const fileLine = files?.length ? files.map((f) => `[${f.name}]`).join(' ') : '';
   const displayText = [fileLine, text].filter(Boolean).join('\n');
 
   const clientMsgId = `m-${Date.now().toString(36)}-${++_clientMsgCounter}`;
+  const shownModel = _modelHooks?.shownModel(_selection.sessionKey) ?? null;
   const written = ws.send({
     type: 'chat.send',
     clientMsgId,
     text,
     sessionKey: _selection.sessionKey,
     ...(files?.length ? { files } : {}),
+    ...(shownModel ? { model: shownModel.model, modelSessionId: shownModel.sessionId } : {}),
   });
   if (!written) {
     _error = CHAT_NOT_CONNECTED_MESSAGE;

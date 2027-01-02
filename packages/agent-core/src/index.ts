@@ -35,13 +35,27 @@ export {
   classifyByRules,
   classifyByLLM,
   stripModelOverride,
+  hasModelOverridePrefix,
   routeModel,
   setRouterLogger,
 } from './router.js';
 export type { RoutingTier, RoutingResult } from './router.js';
 
+// ── Model Selection ──────────────────────────────────────
+export {
+  selectableModels,
+  forcedModel,
+  readModelOverride,
+  isModelUsable,
+  isProviderConfigured,
+  selectModel,
+  baseModel,
+} from './model-selection.js';
+export { runModelCommand, describeSelection, type ModelCommandContext, type ModelCommandResult } from './model-command.js';
+export type { ModelSelection, ProviderAvailability } from './model-selection.js';
+
 // ── Slash Commands ───────────────────────────────────────
-export { handleSlashCommand } from './slash-commands.js';
+export { handleSlashCommand, isStopCommand } from './slash-commands.js';
 export type {
   DailyImageCount,
   SessionListEntry,
@@ -74,3 +88,4 @@ export type {
   AgentUsageRecorder,
   AgentToolCallRecorder,
 } from './stores.js';
+export { COMPACTION_STOPPED_TEXT, NOTHING_TO_STOP_TEXT, SESSION_MODEL_OVERRIDE_KEY, STOP_REQUESTED_TEXT } from './constants.js';
