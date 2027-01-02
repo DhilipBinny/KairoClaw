@@ -130,6 +130,18 @@ export const CHAT_IMAGE_EXTENSIONS: Readonly<Record<string, string>> = {
   'image/png': 'png', 'image/jpeg': 'jpg', 'image/webp': 'webp', 'image/gif': 'gif',
 };
 export const DEFAULT_CHAT_IMAGE_MIME = 'image/jpeg';
+/** Extension (with its dot) an inbound channel file may keep in its server-generated name. */
+export const INBOUND_MEDIA_EXTENSION = /^\.[a-z0-9]{1,10}$/;
+/** Extension for an inbound file whose own extension is missing or unsafe. */
+export const INBOUND_MEDIA_FALLBACK_EXTENSION = '.bin';
+/** Saved inbound files are readable by the server user only. */
+export const INBOUND_MEDIA_FILE_MODE = 0o600;
+/** Workspace-relative paths shown to the agent in file previews are limited to these characters (scope keys use `:` and `@`). */
+export const PREVIEW_SAFE_REL_PATH = /^[\w\-./:@]+$/;
+/** File extensions of a Telegram document that is read as an image. */
+export const TELEGRAM_IMAGE_DOCUMENT_EXTENSIONS: readonly string[] = ['.jpg', '.jpeg', '.png', '.gif', '.webp'];
+/** Reply when a turn's saved file belongs to a scope the conversation no longer resolves to. */
+export const ATTACHMENT_SCOPE_CHANGED_REPLY = 'Your file could not be processed because your account link changed. Please send it again.';
 /** Most earlier images the agent is reminded of (with their saved paths) when history is loaded. */
 export const HISTORY_MEDIA_NOTES_MAX = 10;
 /** Most images from the previous turn shown to the model again on the next message. */
@@ -189,6 +201,15 @@ export const USAGE_DAYS_MAX = 366;
 /** Session list page size: default and upper bound for the `limit` query value. */
 export const SESSION_LIST_DEFAULT = 50;
 export const SESSION_LIST_MAX = 200;
+/** Channels of sub-agent and scheduled sessions, never shown in a session list. */
+export const HIDDEN_SESSION_CHANNELS: readonly string[] = ['internal', 'cron'];
+/** Channels where a person chats directly; only these can carry a private session-list caller. */
+export const INTERACTIVE_CHANNELS: readonly string[] = ['web', 'api', 'telegram', 'whatsapp'];
+/**
+ * Channels whose inbound user id is a trusted account id (set by auth or by
+ * the scheduler). Any other channel's sender id is matched only via sender links.
+ */
+export const ACCOUNT_ID_CHANNELS: readonly string[] = ['web', 'api', 'internal', 'cron', 'heartbeat'];
 
 /** Random bytes in an uploaded file name so two uploads never collide. */
 export const UPLOAD_NAME_RANDOM_BYTES = 6;

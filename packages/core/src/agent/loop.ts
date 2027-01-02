@@ -42,6 +42,7 @@ import {
 } from '@agw/agent-core';
 import { checkAndCompact, compactSession, type CompactionResult } from './compaction.js';
 import { handleSlashCommand } from './slash-commands.js';
+import { derivePrivateActor } from './private-actor.js';
 import { IMAGE_GEN_TOOL_NAME, MAX_TOOL_RESULT_CHARS, MAX_TOTAL_TOOL_RESULTS, TOOL_LOOP_THRESHOLD, SESSION_RESET_INCOMPLETE_TEXT } from '../constants.js';
 import { SubAgentRegistry } from './subagent-registry.js';
 import { addHistoryMediaNotes, generatedMediaRef, mediaNote, saveUploadedImages, type MediaRef, type MediaScope } from './media-refs.js';
@@ -931,6 +932,7 @@ export async function runAgent(
     const [cmd, ...rest] = trimmed.split(/\s+/);
     const slashResult = await handleSlashCommand(cmd!, rest.join(' '), {
       db, config, session, tenantId, userId, callLLM: context.callLLM, scopeKey: context.scopeKey,
+      actor: derivePrivateActor(context, inbound),
     });
     if (slashResult) {
       // A cleared conversation must not carry the old task's tier into its first "yes".

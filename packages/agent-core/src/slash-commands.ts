@@ -16,10 +16,10 @@ import {
   type MessageStore,
   type CompactionResult,
 } from './compaction.js';
+import { SESSIONS_PRIVATE_ACCOUNT_REQUIRED_TEXT } from './constants.js';
 
 // ── Session store interface (subset of SessionRepository) ────
 export interface SessionLister {
-  listByTenant(tenantId: string, limit?: number): Promise<SessionRow[]>;
   /** Read-modify-write metadata under the session's lock; `touch` marks it as chat activity. */
   mutateMetadata(id: string, mutate: (meta: Record<string, unknown>) => void, opts?: { touch?: boolean }): Promise<unknown>;
 }
@@ -33,6 +33,11 @@ export interface SlashCommandContext {
   tenantId: string;
   userId?: string;
   callLLM?: CallLLMFn;
+  /**
+   * Sessions the verified caller may see, already bound by the host to the
+   * tenant and the caller's account. Absent means `/sessions` is refused.
+   */
+  listVisibleSessions?: () => Promise<SessionRow[]>;
   /**
    * Host-provided compaction for `/compact`, carrying the database, memory
    * scope and session-memory coverage. Without it `/compact` runs a bare
@@ -165,22 +170,25 @@ export async function handleSlashCommand(
         `- \`/status\` — Show session status\n` +
         `- \`/model [provider/model]\` — Switch model\n` +
         `- \`/compact\` — Force context compaction\n` +
-        `- \`/sessions\` — List active sessions\n` +
+        `- \`/sessions\` — List your sessions (private chat)\n` +
         `- \`/stop\` — Stop current generation\n` +
         `- \`/help\` — Show this help`,
     };
   }
 
   if (action === 'sessions') {
-    const sessions = await sessionStore.listByTenant(context.tenantId);
-    const lines = sessions.map((s) => {
-      const totalTokens = (s.input_tokens || 0) + (s.output_tokens || 0);
-      return `- \`${s.channel}:${s.chat_id ?? 'main'}\` — ${s.turns || 0} turns, ${totalTokens} tokens`;
-    });
-    return {
-      text: `**Active Sessions** (${sessions.length})\n${lines.join('\n') || 'None'}`,
-    };
+    if (!context.listVisibleSessions) return { text: SESSIONS_PRIVATE_ACCOUNT_REQUIRED_TEXT };
+    return { text: formatSessionList(await context.listVisibleSessions()) };
   }
 
   return null;
+}
+
+/** Render the `/sessions` reply for sessions the caller is allowed to see. */
+function formatSessionList(sessions: SessionRow[]): string {
+  const lines = sessions.map((s) => {
+    const totalTokens = (s.input_tokens || 0) + (s.output_tokens || 0);
+    return `- \`${s.channel}:${s.chat_id ?? 'main'}\` — ${s.turns || 0} turns, ${totalTokens} tokens`;
+  });
+  return `**Active Sessions** (${sessions.length})\n${lines.join('\n') || 'None'}`;
 }
