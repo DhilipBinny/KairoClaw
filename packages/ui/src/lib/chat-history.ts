@@ -3,8 +3,10 @@
  * (`chat.history.result`) and over REST when switching sessions. Attachments
  * come from the shared display contract (parseDisplayMedia in @agw/types),
  * the same rule the server uses to keep attachment-only replies visible.
+ * Tool-result rows and blank tool_use envelopes are dropped by the shared
+ * isVisibleHistoryRow rule, since the REST session route returns every row.
  */
-import { parseDisplayMedia } from '@agw/types';
+import { isVisibleHistoryRow, parseDisplayMedia } from '@agw/types';
 import type { ChatMessage } from './stores/chat.svelte';
 import { HISTORY_TIMESTAMP_STEP_MS } from './constants';
 
@@ -21,7 +23,8 @@ export function toHistoryMessages(
   opts: { sessionId?: string; now?: number } = {},
 ): ChatMessage[] {
   const now = opts.now ?? Date.now();
-  return rows.map((m, i) => {
+  const visible = rows.filter(isVisibleHistoryRow);
+  return visible.map((m, i) => {
     const media = parseDisplayMedia(m.metadata);
     return {
       id: nextId(),
@@ -29,7 +32,7 @@ export function toHistoryMessages(
       ...(opts.sessionId ? { sessionId: opts.sessionId } : {}),
       role: m.role as ChatMessage['role'],
       content: m.content || '',
-      timestamp: now - (rows.length - i) * HISTORY_TIMESTAMP_STEP_MS,
+      timestamp: now - (visible.length - i) * HISTORY_TIMESTAMP_STEP_MS,
       ...(media.length > 0 ? { media } : {}),
     };
   });

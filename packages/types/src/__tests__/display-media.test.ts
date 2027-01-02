@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { parseDisplayMedia } from '../display-media.js';
+import { isVisibleHistoryRow, parseDisplayMedia, type DisplayHistoryRow } from '../display-media.js';
 
 function meta(media: unknown): string {
   return JSON.stringify({ media });
@@ -47,5 +47,47 @@ describe('parseDisplayMedia', () => {
     ['no metadata', null],
   ])('returns no attachments for %s', (_case, metadata) => {
     expect(parseDisplayMedia(metadata)).toEqual([]);
+  });
+});
+
+const IMAGE_META = JSON.stringify({ media: [{ type: 'image', fileName: 'chart.png', mimeType: 'image/png' }] });
+
+function row(role: string, content: string | null, metadata: string | null = null): DisplayHistoryRow {
+  return { role, content, metadata };
+}
+
+describe('isVisibleHistoryRow', () => {
+  it('hides tool rows even when they carry media metadata', () => {
+    expect(isVisibleHistoryRow(row('tool', '{"ok":true}', IMAGE_META))).toBe(false);
+  });
+
+  it('hides a blank assistant tool_use envelope', () => {
+    expect(isVisibleHistoryRow(row('assistant', '  \n', JSON.stringify({ mediaRefs: [{ fileName: 'x.png' }] })))).toBe(false);
+  });
+
+  it('hides a blank assistant row whose metadata is not JSON', () => {
+    expect(isVisibleHistoryRow(row('assistant', '', '{media:'))).toBe(false);
+  });
+
+  it('hides a blank assistant row whose media list is empty', () => {
+    expect(isVisibleHistoryRow(row('assistant', '', JSON.stringify({ media: [] })))).toBe(false);
+  });
+
+  it('hides a blank assistant row whose attachments are malformed', () => {
+    const meta = JSON.stringify({ media: [{ type: 'image', fileName: '  ' }, { type: 'sticker', fileName: 'a.webp' }, { type: 'image', fileName: '../a.png' }, null] });
+
+    expect(isVisibleHistoryRow(row('assistant', '', meta))).toBe(false);
+  });
+
+  it('keeps an assistant row with text', () => {
+    expect(isVisibleHistoryRow(row('assistant', 'Hello'))).toBe(true);
+  });
+
+  it('keeps an attachment-only assistant reply', () => {
+    expect(isVisibleHistoryRow(row('assistant', '', IMAGE_META))).toBe(true);
+  });
+
+  it('keeps a user row', () => {
+    expect(isVisibleHistoryRow(row('user', 'hi'))).toBe(true);
   });
 });

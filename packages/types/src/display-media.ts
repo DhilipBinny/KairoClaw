@@ -50,3 +50,24 @@ export function parseDisplayMedia(metadata: string | null | undefined): DisplayA
   if (!Array.isArray(media)) return [];
   return media.map(toDisplayAttachment).filter((a): a is DisplayAttachment => a !== null);
 }
+
+/** The fields of a stored message that decide whether it is a chat bubble. */
+export interface DisplayHistoryRow {
+  role: string;
+  content?: string | null;
+  metadata?: string | null;
+}
+
+/**
+ * Whether a stored message is shown as a chat bubble when history is reloaded.
+ *
+ * Tool-result rows and blank assistant tool_use envelopes are kept for the
+ * model's context but are not bubbles. A blank assistant reply that carries
+ * display attachments stays visible. The server's WebSocket history and the
+ * browser's session-switch history both use this rule, so the two views agree.
+ */
+export function isVisibleHistoryRow(row: DisplayHistoryRow): boolean {
+  if (row.role === 'tool') return false;
+  if (row.role !== 'assistant') return true;
+  return (typeof row.content === 'string' && row.content.trim().length > 0) || parseDisplayMedia(row.metadata).length > 0;
+}
