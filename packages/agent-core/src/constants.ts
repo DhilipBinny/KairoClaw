@@ -27,6 +27,19 @@ export const MODEL_AUTO_ARGUMENT = 'auto';
 export const MODEL_CHANGE_NOT_ALLOWED_TEXT =
   'Only the chat owner can change the model here. In a group, only a linked admin account can.';
 
+/** Values of `agent.modelChoice`: nobody, admins only, or admins and users may choose a chat's model. */
+export const MODEL_CHOICE_MODES = ['off', 'admin_only', 'all'] as const;
+
+/** `agent.modelChoice` when unset, for new and upgraded installs alike. */
+export const DEFAULT_MODEL_CHOICE = 'admin_only' satisfies (typeof MODEL_CHOICE_MODES)[number];
+
+/** Account roles that may choose a chat's model when `agent.modelChoice` is `all`. */
+export const MODEL_CHOICE_ROLES_ALL: readonly string[] = ['admin', 'user'];
+
+/** Reply to a model change the workspace's model choice setting does not allow this caller. */
+export const MODEL_CHOICE_MANAGED_TEXT =
+  'Model choice is managed by the workspace administrator. Use /model to see the current setting.';
+
 /** Reply when a `/model` change could not be stored because the chat changed meanwhile. */
 export const MODEL_CHANGE_FAILED_TEXT = 'This chat changed while the model was being switched. Nothing was changed; try again.';
 

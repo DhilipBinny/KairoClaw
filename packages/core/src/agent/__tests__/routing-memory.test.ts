@@ -12,6 +12,40 @@ describe('RoutingTierMemory', () => {
     expect(memory.get('a', T0 + 1_000)).toBe('powerful');
   });
 
+  it('forgets every session\'s tier at once (who may choose a model changed)', () => {
+    const memory = new RoutingTierMemory(10, 60_000);
+    memory.set('a', 'powerful', T0);
+    memory.set('b', 'powerful', T0);
+
+    memory.clearAll();
+
+    expect([memory.get('a', T0 + 1), memory.get('b', T0 + 1)]).toEqual([undefined, undefined]);
+  });
+
+  it('stores nothing from a turn that started before everything was forgotten', () => {
+    const memory = new RoutingTierMemory(10, 60_000);
+    const stamp = memory.generation;
+
+    memory.clearAll();
+    memory.set('a', 'powerful', T0, { generation: stamp });
+
+    expect(memory.get('a', T0 + 1)).toBeUndefined();
+  });
+
+  it('keeps an inline tier from someone who may no longer choose a model', () => {
+    const memory = new RoutingTierMemory(10, 60_000);
+    memory.set('a', 'powerful', T0, { explicit: true });
+
+    expect([memory.get('a', T0 + 1, { allowExplicit: false }), memory.get('a', T0 + 1, { allowExplicit: true })]).toEqual([undefined, 'powerful']);
+  });
+
+  it('keeps a tier routing chose for everyone', () => {
+    const memory = new RoutingTierMemory(10, 60_000);
+    memory.set('a', 'powerful', T0);
+
+    expect(memory.get('a', T0 + 1, { allowExplicit: false })).toBe('powerful');
+  });
+
   it('forgets a tier older than the TTL', () => {
     const memory = new RoutingTierMemory(10, 60_000);
     memory.set('a', 'powerful', T0);

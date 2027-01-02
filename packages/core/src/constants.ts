@@ -323,6 +323,15 @@ export const API_ACCOUNT_UNAVAILABLE_TEXT = 'This account is no longer active.';
 /** Reply when a model the request named is no longer available when the turn runs. */
 export const REQUESTED_MODEL_UNAVAILABLE_TEXT = 'The requested model is not available. Nothing was sent to a model.';
 
+/** Principal id of the system itself (scheduled jobs with no owner, internal work). */
+export const SYSTEM_PRINCIPAL_ID = 'system';
+
+/** Config path of the setting deciding who may choose a chat's model. */
+export const MODEL_CHOICE_CONFIG_PATH = 'agent.modelChoice';
+
+/** Reply to a request naming a model other than the one the administrator fixed. Nothing was sent to a model. */
+export const REQUESTED_MODEL_FIXED_TEXT = 'The administrator has fixed the model; a different one cannot be requested. Nothing was sent to a model.';
+
 /** Web chat reply when the model the picker showed is not the chat's model any more. Nothing was sent to a model. */
 export const WEBCHAT_MODEL_CHANGED_MESSAGE = 'The model for this chat changed or is not available. Nothing was sent; check the model picker and send again.';
 /** `chat.error` code for a web turn refused before any model call because the chat's model changed. */

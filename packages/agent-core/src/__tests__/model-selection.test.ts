@@ -82,7 +82,7 @@ function command(overrides: Partial<ModelCommandContext> = {}): ModelCommandCont
   const mutateMetadata = vi.fn(async (_id: string, mutate: (m: Record<string, unknown>) => void) => { mutate(stored); });
   return {
     config: config(), sessionId: 's1', sessionMetadata: null, mutateMetadata,
-    isProviderAvailable: everything, canChangeModel: true, ...overrides,
+    isProviderAvailable: everything, canChangeModel: true, choiceAllowed: true, ...overrides,
   } as ModelCommandContext & { mutateMetadata: ReturnType<typeof vi.fn> };
 }
 

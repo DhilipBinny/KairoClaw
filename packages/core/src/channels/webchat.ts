@@ -15,12 +15,12 @@ import type { DatabaseAdapter } from '../db/index.js';
 import type { AgentRunner } from './types.js';
 import { AgentQueue } from '../queue/index.js';
 import { ActiveTurns, TurnCancellation } from './active-turns.js';
-import { isStopCommand, NOTHING_TO_STOP_TEXT, STOP_REQUESTED_TEXT } from '@agw/agent-core';
+import { isStopCommand, NOTHING_TO_STOP_TEXT, roleMayChooseModel, STOP_REQUESTED_TEXT } from '@agw/agent-core';
 import { SessionRepository } from '../db/repositories/session.js';
 import { MessageRepository } from '../db/repositories/message.js';
 import { sessionTitle } from '../agent/session-title.js';
 import { SESSION_TITLE_MAX_CHARS } from '../constants.js';
-import { resolveWebchatKey, revalidateWebchatUser, parseFrame, type WebchatKeyResult } from './webchat-identity.js';
+import { activeAccountRole, resolveWebchatKey, revalidateWebchatUser, parseFrame, type WebchatKeyResult } from './webchat-identity.js';
 import { createModuleLogger, withTraceIdAsync, getTraceId } from '../observability/logger.js';
 import { sanitizeInput, INPUT_MAX_LENGTH } from '@agw/security';
 import { getModelShortName, shouldShowModelIndicator } from './utils.js';
@@ -195,7 +195,10 @@ export const webchatPlugin: FastifyPluginAsync<WebchatPluginOptions> = async (ap
   const queue = new AgentQueue();
   const sessionRepo = new SessionRepository(db);
   const messageRepo = new MessageRepository(db);
-  const modelDeps: WebModelDeps = { config, sessions: sessionRepo, tenantId, isProviderAvailable: opts.isProviderAvailable };
+  const modelDeps: WebModelDeps = {
+    config, sessions: sessionRepo, tenantId, isProviderAvailable: opts.isProviderAvailable,
+    roleOf: (userId) => activeAccountRole(db, userId, tenantId),
+  };
 
   // @fastify/websocket is registered at server level (index.ts)
   app.get('/ws', { websocket: true }, (socket: WebSocket, _req: FastifyRequest) => {
@@ -453,7 +456,8 @@ export const webchatPlugin: FastifyPluginAsync<WebchatPluginOptions> = async (ap
     async function shownModelStillHolds(senderId: string, sessionKey: string, expected: { model: string; sessionId: string | null }): Promise<boolean> {
       await opts.providersReady?.();
       const row = liveSession(await sessionRepo.findByChat(tenantId, 'web', webChatId(senderId, sessionKey)), config);
-      return checkExpectedModel(expected, row, senderId, config, opts.isProviderAvailable).ok;
+      const mayChoose = roleMayChooseModel(config, await modelDeps.roleOf(senderId));
+      return checkExpectedModel(expected, row, { id: senderId, mayChoose }, config, opts.isProviderAvailable).ok;
     }
 
     /** Send a conversation's stored messages (chat.history). */

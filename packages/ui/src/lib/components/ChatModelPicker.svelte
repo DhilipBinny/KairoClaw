@@ -1,13 +1,14 @@
 <script lang="ts">
   /**
    * Model picker for the open chat, in the chat header. Shows the chat's
-   * choice or Auto; locked when the administrator fixed the model or this
-   * account may not change it, and while a message or reply is in flight.
-   * Hidden unless the open chat is confirmed as this account's own.
+   * choice or Auto; locked when this account may not change it, and while a
+   * message or reply is in flight. Hidden unless the open chat is confirmed as
+   * this account's own, and when the workspace's model choice setting does
+   * not let this account choose or the administrator fixed the model.
    */
   import { onMount } from 'svelte';
   import { CHAT_MODEL_AUTO } from '$lib/constants';
-  import { isPickerLocked, modelLabel, optionLabels, pickerValue } from '$lib/chat-model';
+  import { isPickerHidden, isPickerLocked, modelLabel, optionLabels, pickerValue } from '$lib/chat-model';
   import { getIsBusy } from '$lib/stores/chat.svelte';
   import {
     chooseModel,
@@ -30,7 +31,6 @@
   let locked = $derived(!view || isPickerLocked(view));
   let title = $derived(
     !view ? ''
-      : view.source === 'forced' ? 'The administrator has fixed the model'
       : !view.canChange ? 'Only the owner of this chat can change its model'
       : view.staleOverride ? `${modelLabel(view.staleOverride)} is not available right now; using Auto`
       : !view.started ? 'Model for this new chat, applied with the first message'
@@ -44,7 +44,7 @@
 </script>
 
 <div class="model-picker">
-  {#if view}
+  {#if view && !isPickerHidden(view)}
     {#key revision}
       <select
         class="input input-sm model-select"
@@ -54,16 +54,12 @@
         disabled={locked || pending || busy}
         onchange={(e) => chooseModel((e.currentTarget as HTMLSelectElement).value)}
       >
-        {#if view.source === 'forced' && view.forced}
-          <option value={view.forced}>{labels.get(view.forced) ?? modelLabel(view.forced)}</option>
-        {:else}
-          <option value={CHAT_MODEL_AUTO}>Auto</option>
-          {#each view.options as option (option.id)}
-            <option value={option.id} disabled={!option.available}>
-              {labels.get(option.id)}{option.available ? '' : ' (unavailable)'}
-            </option>
-          {/each}
-        {/if}
+        <option value={CHAT_MODEL_AUTO}>Auto</option>
+        {#each view.options as option (option.id)}
+          <option value={option.id} disabled={!option.available}>
+            {labels.get(option.id)}{option.available ? '' : ' (unavailable)'}
+          </option>
+        {/each}
       </select>
     {/key}
     {#if view.staleOverride}

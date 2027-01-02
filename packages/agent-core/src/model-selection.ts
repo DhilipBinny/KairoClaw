@@ -4,10 +4,12 @@
  * The selectable set is the configured primary, the fallback chain and the
  * routing fast/powerful models. A conversation may pin one of them in its
  * session metadata; an administrator's force model overrides every choice.
+ * `agent.modelChoice` decides who may choose: a pin its owner may no longer
+ * set is paused (kept, not applied) until the setting allows it again.
  */
 
-import type { GatewayConfig } from '@agw/types';
-import { SESSION_MODEL_OVERRIDE_KEY } from './constants.js';
+import type { GatewayConfig, ModelChoiceMode } from '@agw/types';
+import { DEFAULT_MODEL_CHOICE, MODEL_CHOICE_MODES, MODEL_CHOICE_ROLES_ALL, SESSION_MODEL_OVERRIDE_KEY } from './constants.js';
 
 /** Whether a provider prefix has credentials; supplied by the host's provider registry. */
 export type ProviderAvailability = (prefix: string) => boolean;
@@ -16,7 +18,7 @@ export type ProviderAvailability = (prefix: string) => boolean;
 export type ModelSelection =
   | { source: 'forced'; model: string }
   | { source: 'session'; model: string }
-  | { source: 'auto'; staleOverride?: string };
+  | { source: 'auto'; staleOverride?: string; pausedOverride?: string };
 
 /**
  * Whether the provider for a `provider/model` ID can be called.
@@ -67,6 +69,26 @@ export function selectableModels(config: GatewayConfig): string[] {
   return [...seen];
 }
 
+/** Who may choose a chat's model; an unknown value reads as the default. */
+export function modelChoiceMode(config: GatewayConfig): ModelChoiceMode {
+  const mode = config.agent?.modelChoice;
+  return (MODEL_CHOICE_MODES as readonly string[]).includes(mode ?? '') ? mode! : DEFAULT_MODEL_CHOICE;
+}
+
+/**
+ * Whether an account with `role` may choose a model under the workspace
+ * setting. The host decides whose role counts (the chat's verified owner, or a
+ * linked admin in a group); a missing role never may.
+ */
+export function roleMayChooseModel(config: GatewayConfig, role: string | null | undefined): boolean {
+  if (!role) return false;
+  switch (modelChoiceMode(config)) {
+    case 'off': return false;
+    case 'admin_only': return role === 'admin';
+    default: return MODEL_CHOICE_ROLES_ALL.includes(role);
+  }
+}
+
 /** The administrator's fixed model, when routing is on and a force model is set. */
 export function forcedModel(config: GatewayConfig): string | null {
   const routing = config.agent?.routing;
@@ -97,16 +119,20 @@ export function isModelUsable(model: string, config: GatewayConfig, isProviderAv
  * The selection for a conversation: forced, its own usable choice, or Auto.
  * A choice that is no longer configured or reachable falls back to Auto but
  * is reported, and stays stored so it applies again once it is available.
+ * `pinApplies` is false when the model choice setting no longer lets this
+ * chat's choice count (see `roleMayChooseModel`): it is paused the same way.
  */
 export function selectModel(
   config: GatewayConfig,
   sessionMetadata: string | null | undefined,
   isProviderAvailable?: ProviderAvailability,
+  pinApplies = true,
 ): ModelSelection {
   const forced = forcedModel(config);
   if (forced) return { source: 'forced', model: forced };
   const override = readModelOverride(sessionMetadata);
   if (!override) return { source: 'auto' };
+  if (!pinApplies) return { source: 'auto', pausedOverride: override };
   if (isModelUsable(override, config, isProviderAvailable)) return { source: 'session', model: override };
   return { source: 'auto', staleOverride: override };
 }

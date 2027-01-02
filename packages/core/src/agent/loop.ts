@@ -43,10 +43,11 @@ import {
   forcedModel,
   isModelUsable,
   hasModelOverridePrefix,
+  roleMayChooseModel,
 } from '@agw/agent-core';
 import { checkAndCompact, compactSession, type CompactionResult } from './compaction.js';
 import { handleSlashCommand } from './slash-commands.js';
-import { derivePrivateActor, isForeignPrivateSession, mayChangeSessionModel } from './private-actor.js';
+import { derivePrivateActor, explicitModelChoiceRefusal, isForeignPrivateSession, mayChangeSessionModel, mayChooseModel, sessionPinApplies } from './private-actor.js';
 import { IMAGE_GEN_TOOL_NAME, MAX_TOOL_RESULT_CHARS, MAX_TOTAL_TOOL_RESULTS, TOOL_LOOP_THRESHOLD, SESSION_RESET_INCOMPLETE_TEXT, REQUESTED_MODEL_UNAVAILABLE_TEXT, SDK_TOOL_STOPPED_TEXT } from '../constants.js';
 import { SubAgentRegistry } from './subagent-registry.js';
 import { authorizeAttachment } from '../media/reply-attachment.js';
@@ -265,13 +266,24 @@ function closeStopWindow(context: AgentContext): boolean {
 
 // ─── Stage: Model routing ────────────────────────────────────
 
+/** The model a turn runs on, and the routing tier to remember for the next one. */
+interface RoutedModel {
+  model: string;
+  inbound: InboundMessage;
+  tier?: RoutingTier;
+  /** The tier was asked for inline (`@opus`). */
+  explicitTier?: boolean;
+  /** Tier memory generation when routing ran (see `RoutingTierMemory.set`). */
+  tierGeneration?: number;
+}
+
 async function resolveModel(
   inbound: InboundMessage,
   context: AgentContext,
-): Promise<{ model: string; inbound: InboundMessage; tier?: RoutingTier }> {
+): Promise<RoutedModel> {
   if (context.model) return { model: context.model, inbound };
   const metadata = isForeignPrivateSession(context.session, context, inbound) ? null : context.session.metadata;
-  const selection = selectModel(context.config, metadata, context.isProviderAvailable);
+  const selection = selectModel(context.config, metadata, context.isProviderAvailable, sessionPinApplies(context.config, context, inbound));
   if (selection.source === 'forced') return { model: selection.model, inbound, tier: 'forced' };
   if (selection.source === 'auto' && selection.staleOverride) {
     log.warn({ model: selection.staleOverride, category: 'routing' }, 'Chosen model unavailable; using Auto');
@@ -288,16 +300,29 @@ async function resolveModel(
     return { model: selection.model, inbound };
   }
   if (routingOn) {
-    const previousTier = context.ephemeral ? undefined : routingTierMemory.get(routingMemoryKey(context.tenantId, context.session.id));
+    const tierGeneration = routingTierMemory.generation;
+    const tierKey = routingMemoryKey(context.tenantId, context.session.id);
+    const previousTier = context.ephemeral ? undefined : routingTierMemory.get(
+      tierKey, undefined, { allowExplicit: mayChooseModel(context.config, context, inbound) },
+    );
+    // A continuation ("yes") of an inline tier stays an inline tier, so it never outlives the sender's right to choose.
+    const previousExplicit = previousTier !== undefined && routingTierMemory.isExplicit(tierKey);
     const callLLM: typeof context.callLLM = (a) => context.callLLM({ ...a, signal: context.signal });
     const result = await routeModel(inbound, callLLM, context.config, context.isProviderAvailable, previousTier);
     log.info({ tier: result.tier, reason: result.reason, stage: result.stage, model: result.model, category: 'routing' }, 'Model routed');
     if (result.stage === 'rule' && result.reason.startsWith('user override')) {
-      return { model: result.model, inbound: { ...inbound, text: stripModelOverride(inbound.text) }, tier: result.tier };
+      return { model: result.model, inbound: { ...inbound, text: stripModelOverride(inbound.text) }, tier: result.tier, explicitTier: true, tierGeneration };
     }
-    return { model: result.model, inbound, tier: result.tier };
+    const continued = result.stage === 'rule' && result.reason.startsWith('continuation');
+    return { model: result.model, inbound, tier: result.tier, explicitTier: continued && previousExplicit, tierGeneration };
   }
   return { model: context.config.model.primary, inbound };
+}
+
+/** Refuse a turn carrying a model choice its sender may not make (see `explicitModelChoiceRefusal`). */
+function refuseModelChoice(inbound: InboundMessage, context: AgentContext): AgentResult | null {
+  const refusal = explicitModelChoiceRefusal(context.config, context, inbound, context.model);
+  return refusal ? { text: refusal, error: true } : null;
 }
 
 /**
@@ -334,6 +359,9 @@ async function runSlashCommand(
     actor: derivePrivateActor(context, inbound),
     isProviderAvailable: context.isProviderAvailable,
     canChangeModel: !foreign && mayChangeSessionModel(context, inbound),
+    // The setting alone; ownership is `canChangeModel`, so each refusal names its reason.
+    modelChoiceAllowed: roleMayChooseModel(config, context.user?.role),
+    modelPinApplies: sessionPinApplies(config, context, inbound),
   });
   if (!slashResult) return null;
   // A cleared or re-pointed conversation must not carry the old task's tier into its first "yes".
@@ -1019,6 +1047,13 @@ export async function runAgent(
   // Handled before routing, so a command never pays for a classifier call.
   // Stopped before it started (while queued): run no command, store nothing, call no model.
   if (context.signal?.aborted) return stoppedBeforeStart();
+  // A model choice the workspace setting does not allow this sender is refused
+  // before anything runs, rather than answered on another model.
+  const choiceRefusal = refuseModelChoice(inboundParam, context);
+  if (choiceRefusal) {
+    baseLog.info({ channel: inboundParam.channel, category: 'routing' }, 'Model choice not allowed for this sender; turn refused');
+    return choiceRefusal;
+  }
   const slash = await runSlashCommand(inboundParam, context, sessionRepo, baseLog);
   if (slash) return slash;
   if (!inboundParam.text.trim()) return { text: null };
@@ -1408,7 +1443,7 @@ export async function runAgent(
   // later continuation never inherits an older task's tier.
   if (!ephemeral && !s.aborted) {
     const tierKey = routingMemoryKey(tenantId, session.id);
-    if (routing.tier) routingTierMemory.set(tierKey, routing.tier);
+    if (routing.tier) routingTierMemory.set(tierKey, routing.tier, undefined, { explicit: routing.explicitTier, generation: routing.tierGeneration });
     else routingTierMemory.clear(tierKey);
   }
   // A stopped turn starts no new background work.

@@ -18,7 +18,7 @@ KairoClaw supports four messaging channels: **Web Chat**, **Telegram**, **WhatsA
 - File upload (PDF, documents, audio, video — via attach button)
 - Multi-session support
 - Stopping: the Stop button cancels the reply it belongs to, including one still waiting its turn (it then never runs). Typing `/stop` (text alone, no attachments) stops the reply running in that chat from any other tab or device signed in to the same account, without waiting behind it; the answer (`Stopping…` or `No active generation.`) is shown but not stored. The tab running the reply keeps its composer locked until it ends, so use the Stop button there. A stop that arrives once the reply is being saved finds nothing to stop, and the reply completes normally. Files a stopped reply produced are not delivered.
-- Model picker in the chat header: Auto (routing or the primary model) or one of the configured chat models, per chat. It stores the same choice as `/model`, so either can change it and both show the result. A new chat keeps the pick until its first message, which stores it. Every message carries the model the picker showed; if the chat's model changed meanwhile (another tab, an expired session), the message is refused before anything is sent to a model, so a reply never runs on a model you did not see. The picker is disabled while a reply runs, and sending waits while a change is saved. Models whose provider has no credentials are shown as unavailable; models two providers serve under the same name show their provider. The picker is locked when the administrator fixed the model, for the shared gateway token, and on chats the account does not own; read-only views show no picker.
+- Model picker in the chat header: Auto (routing or the primary model) or one of the configured chat models, per chat. It stores the same choice as `/model`, so either can change it and both show the result. A new chat keeps the pick until its first message, which stores it. Every message carries the model the picker showed; if the chat's model changed meanwhile (another tab, an expired session, the Model Choice setting tightened), the message is refused before anything is sent to a model and given back to you, so a reply never runs on a model you did not see. The exception is a model the administrator fixed in routing, which applies whatever the picker showed. The picker is disabled while a reply runs, and sending waits while a change is saved. Models whose provider has no credentials are shown as unavailable; models two providers serve under the same name show their provider. The picker is locked for the shared gateway token and on chats the account does not own; read-only views show no picker. It is hidden when the administrator fixed the model, and for accounts the **Model Choice** setting does not let choose (see below).
 
 ### Constraints
 - Authenticated via API key (each user has their own key)
@@ -208,7 +208,7 @@ Authorization: Bearer <your-api-key>
 |-------|----------|-------------|
 | `message` | yes | The message text, up to 50,000 characters after cleanup. Longer messages are refused, not cut. |
 | `sessionId` | no | Conversation to continue. Omit it for the account's default conversation (`api:<accountId>`). Send your own key (letters, digits, `_`, `-`, `.`; up to 64 characters) to keep a separate conversation; it becomes `api:<accountId>:<key>`. An id returned earlier is also accepted. Ids of other accounts and anything else are refused with 400. |
-| `model` | no | Model for this one message. It must be one of the configured models (primary, fallbacks, routing models) with a reachable provider, or the request is refused with 400. It outranks the conversation's `/model` choice and inline tiers such as `@opus`, but not an administrator's force model. It does not change the conversation's stored choice. |
+| `model` | no | Model for this one message. It must be one of the configured models (primary, fallbacks, routing models) with a reachable provider, or the request is refused with 400. The key's account must be allowed to choose a model by the **Model Choice** setting, or the request is refused with 403 (before a stream opens). While the administrator has fixed the model, only that model may be named (anything else is refused with 400). It outranks the conversation's `/model` choice and inline tiers such as `@opus`. It does not change the conversation's stored choice. |
 
 All three fields must be JSON strings; numbers and arrays are refused rather than converted. Refusals happen before any stream event is sent.
 
@@ -339,7 +339,7 @@ The approve endpoint automatically detects groups vs individuals:
 | `/help` | DM | List commands | Yes |
 | `/myid` | DM | Show your user ID + allowlist instructions | Yes |
 | `/groupid` | Group | Show group chat ID + allowlist instructions | Yes |
-| `/model` | DM / Group | Show or switch this chat's model; `/model auto` clears the choice. Changing it needs a linked account (a linked admin in groups) | No (not registered) |
+| `/model` | DM / Group | Show or switch this chat's model; `/model auto` clears the choice. Changing it needs a linked account (a linked admin in groups) whose role the **Model Choice** setting allows; others see the current model only | No (not registered) |
 
 ### Abuse Scenario (1M bots hitting your endpoint)
 
@@ -371,3 +371,22 @@ Cron jobs can deliver results to any channel. Configure delivery targets per job
 - **WhatsApp `to`**: Phone number in JID format (`phone@s.whatsapp.net`)
 - **Web**: No `to` needed — broadcasts to all connected web clients
 - Multiple targets per channel supported (e.g., two Telegram groups)
+
+## Model Choice
+
+**Admin → Settings → Model Choice** (`agent.modelChoice`) decides who may choose a chat's model: the web chat's picker, `/model`, inline tiers such as `@opus` (while routing is on) and the REST API's `model` field.
+
+| Setting | Who may choose |
+|---------|----------------|
+| Nobody (`off`) | No one, admins included. Every chat runs on Auto: routing, or the primary model when routing is off. |
+| Admins only (`admin_only`, default) | Admins, for their own private chats. |
+| Admins and users (`all`) | Admins and users, for their own private chats. |
+
+- Only configured models can be chosen (primary, fallbacks, routing models). Viewers, unlinked senders and the shared gateway token never can.
+- In a group only a linked admin account can set the group's model, in either enabled setting; the choice then applies to everyone in the group. With **Nobody**, group choices are paused too.
+- Someone who may not choose sees the current model with `/model`, gets "Model choice is managed by the workspace administrator" when trying to change it, and sees no picker in web chat. An inline tier from them is refused before anything is sent to a model.
+- Tightening the setting pauses choices already saved (the chat runs on Auto and `/model` and `/status` say the choice is paused); loosening it again restores them. Nothing is deleted.
+- An administrator's force model (routing on) still overrides everything and hides the picker.
+- Scheduled jobs: an inline tier in a job owned by an account follows that account's current role (checked each time the job runs). The system's own jobs are not affected.
+- This controls who may ask for a model, not spending: Auto and fallback can still use any configured model, and budgets and personal caps apply to every reply. To keep an expensive model out entirely, remove it from the primary, fallback and routing models.
+- Installs upgrading from a version without this setting get **Admins only**: users who used `/model`, inline tiers or the REST `model` field lose that until an admin chooses **Admins and users**.

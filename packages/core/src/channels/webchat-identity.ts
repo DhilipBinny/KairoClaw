@@ -61,6 +61,16 @@ export async function revalidateWebchatUser(
   return toRole(user.role);
 }
 
+/**
+ * The account's stored role (admin, user or viewer) while it is active in
+ * `tenantId`, or null. Unlike the connection's role it keeps viewers apart,
+ * for settings that treat them differently (who may choose a chat's model).
+ */
+export async function activeAccountRole(db: MinimalDb, userId: string, tenantId: string): Promise<string | null> {
+  const user = await db.get<UserRow>('SELECT id, tenant_id, role, active FROM users WHERE id = ?', [userId]);
+  return user && user.tenant_id === tenantId && user.active ? user.role : null;
+}
+
 /** Decode a socket frame; null unless it is a JSON object. */
 export function parseFrame(raw: Buffer | string): Record<string, unknown> | null {
   try {

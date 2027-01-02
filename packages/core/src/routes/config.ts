@@ -7,6 +7,7 @@ import type { AuditService } from '../security/audit.js';
 import { setNestedPath, getConfig, getTenantId, atomicWriteJson } from './utils.js';
 import { configSchema, pluginsSchema } from '../config/schema.js';
 import { loadPlugins, savePlugins } from '../plugins/index.js';
+import { MODEL_CHOICE_CONFIG_PATH } from '../constants.js';
 
 /** Get stateDir from config, throw if not set. */
 function getStateDir(config: GatewayConfig): string {
@@ -70,6 +71,7 @@ export const registerConfigRoutes: FastifyPluginAsync<{
       'agent.routing.enabled', 'agent.routing.forceModel', 'agent.routing.fastModel', 'agent.routing.powerfulModel',
       'agent.routing.llmClassifier', 'agent.routing.shortMessageThreshold', 'agent.routing.opusPatterns', 'agent.routing.haikuPatterns',
       'agent.showModelIndicator.telegram', 'agent.showModelIndicator.whatsapp', 'agent.showModelIndicator.web',
+      MODEL_CHOICE_CONFIG_PATH,
       'tools.exec.enabled', 'tools.exec.timeout',
       'tools.webSearch.enabled',
       'tools.webFetch.enabled', 'tools.webFetch.maxChars',
@@ -133,16 +135,15 @@ export const registerConfigRoutes: FastifyPluginAsync<{
       return reply.code(400).send({ error: `Validation failed at "${errorPath}": ${errorMsg}` });
     }
 
-    // Validation passed — apply to raw config (for disk) and live config (for runtime)
-    setNestedPath(rawConfig, dotPath, value);
-    setNestedPath(config as unknown as Record<string, unknown>, dotPath, value);
-
-    // Write back to disk
+    // Validation passed — write to disk first, so a failed save changes nothing
+    // at runtime (some settings are permissions), then apply to raw and live config.
     try {
-      atomicWriteJson(configPath, rawConfig);
+      atomicWriteJson(configPath, candidateConfig);
     } catch (_e) {
       return reply.code(500).send({ error: 'Failed to write config file' });
     }
+    setNestedPath(rawConfig, dotPath, value);
+    setNestedPath(config as unknown as Record<string, unknown>, dotPath, value);
 
     // Audit log
     if (auditService) {

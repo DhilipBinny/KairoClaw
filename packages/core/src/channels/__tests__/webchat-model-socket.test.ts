@@ -12,6 +12,7 @@ import os from 'node:os';
 import path from 'node:path';
 import type { GatewayConfig } from '@agw/types';
 import { webchatPlugin, stopWebchatCleanup } from '../webchat.js';
+import { WEBCHAT_MODEL_CHANGED_MESSAGE } from '../../constants.js';
 import { webChatId } from '../webchat-session.js';
 import { hashApiKey } from '../../auth/keys.js';
 import { createTestDb, type TestDb } from '../../db/__tests__/test-db.js';
@@ -27,6 +28,7 @@ let app: FastifyInstance;
 let db: TestDb;
 let sessions: SessionRepository;
 let runner: ReturnType<typeof vi.fn<AgentRunner>>;
+let config: GatewayConfig;
 let workspace: string;
 let sessionId: string;
 
@@ -84,8 +86,8 @@ beforeEach(async () => {
   await sessions.create({ id: sessionId, tenantId: 'test-tenant', userId: USER, channel: 'web', chatId: webChatId(USER, 'main'), metadata: { model_override: PRIMARY } });
   runner = vi.fn<AgentRunner>(async () => ({ text: 'ok' }) as Awaited<ReturnType<AgentRunner>>);
   workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'webchat-model-'));
-  const config = {
-    gateway: { token: 'gw' }, agent: { workspace },
+  config = {
+    gateway: { token: 'gw' }, agent: { workspace, modelChoice: 'all' },
     model: { primary: PRIMARY, fallbackChain: [CHEAP] }, providers: {},
     session: { idleMinutes: 0, resetHour: 0 },
   } as unknown as GatewayConfig;
@@ -186,6 +188,32 @@ describe('model picker frames', () => {
     const msg = await refused;
 
     expect([msg.runId, runner.mock.calls.length]).toEqual([undefined, 0]);
+  });
+
+  it('refuse, and give back, a message whose chosen model the setting no longer allows', async () => {
+    const ws = await signIn(USER_KEY);
+    await select(ws, 'sel-a', { sessionKey: 'main' });
+    await setModel(ws, 'sel-a', CHEAP);
+    const refused = nextMessage(ws, 'chat.error', (m) => m.clientMsgId === 'm1');
+
+    (config.agent as { modelChoice: string }).modelChoice = 'admin_only';
+    ws.send(JSON.stringify({ type: 'chat.send', clientMsgId: 'm1', sessionKey: 'main', text: 'hello', model: CHEAP, modelSessionId: sessionId }));
+    const msg = await refused;
+
+    // Refused before acknowledgement (no run id), so the browser keeps the draft; nothing ran.
+    expect([msg.runId, msg.message, runner.mock.calls.length]).toEqual([undefined, WEBCHAT_MODEL_CHANGED_MESSAGE, 0]);
+  });
+
+  it('show an account the setting no longer lets choose no picker and no models', async () => {
+    const ws = await signIn(USER_KEY);
+    await select(ws, 'sel-a', { sessionKey: 'main' });
+    const result = nextMessage(ws, 'chat.model.result');
+
+    (config.agent as { modelChoice: string }).modelChoice = 'admin_only';
+    ws.send(JSON.stringify({ type: 'chat.model', modelReqId: 'r1', selectionId: 'sel-a', sessionKey: 'main' }));
+    const msg = await result;
+
+    expect([msg.managed, msg.canChange, msg.options]).toEqual([true, false, []]);
   });
 
   it('drop a queued change whose account was deactivated while it waited', async () => {

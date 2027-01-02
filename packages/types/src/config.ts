@@ -333,6 +333,9 @@ export interface ContextInjectionConfig {
   dailySessionMaxChars?: number;
 }
 
+/** Who may choose a chat's model: nobody, admins, or admins and users. */
+export type ModelChoiceMode = 'off' | 'admin_only' | 'all';
+
 /** Model routing configuration. */
 export interface RoutingConfig {
   /** Enable intelligent model routing. Default: false. */
@@ -399,6 +402,12 @@ export interface AgentConfig {
   routing?: RoutingConfig;
   /** Show which model responded (per channel). Off by default. */
   showModelIndicator?: ModelIndicatorConfig;
+  /**
+   * Who may choose a chat's model (`/model`, the web picker, inline tiers such
+   * as `@opus`, and the REST `model` field): nobody, admins only, or admins and
+   * users. Viewers and unlinked senders never can. Default: admins only.
+   */
+  modelChoice?: ModelChoiceMode;
   /** Whether to defer tool loading (only send core set initially; use tool_search for rest). */
   deferToolLoading?: boolean;
   /** Maximum concurrent background tasks allowed. Default: 10. */
