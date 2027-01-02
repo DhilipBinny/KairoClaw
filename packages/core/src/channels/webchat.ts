@@ -16,6 +16,8 @@ import type { AgentRunner } from './types.js';
 import { AgentQueue } from '../queue/index.js';
 import { SessionRepository } from '../db/repositories/session.js';
 import { MessageRepository } from '../db/repositories/message.js';
+import { sessionTitle } from '../agent/session-title.js';
+import { SESSION_TITLE_MAX_CHARS } from '../constants.js';
 import { findUserByApiKey } from '../auth/keys.js';
 import { createModuleLogger, withTraceIdAsync, getTraceId } from '../observability/logger.js';
 import { sanitizeInput, detectPromptInjection, prefixInjectionWarning } from '@agw/security';
@@ -551,30 +553,13 @@ export const webchatPlugin: FastifyPluginAsync<WebchatPluginOptions> = async (ap
 
             // Batch-fetch first user message for titles
             const sIds = webSessions.map(s => s.id);
-            const titleMap = new Map<string, string>();
-            if (sIds.length > 0) {
-              const placeholders = sIds.map(() => '?').join(',');
-              const titleRows = await db.query<{ session_id: string; content: string }>(
-                `SELECT m.session_id, m.content FROM messages m
-                 INNER JOIN (
-                   SELECT session_id, MIN(id) as min_id FROM messages
-                   WHERE session_id IN (${placeholders}) AND role = 'user'
-                   GROUP BY session_id
-                 ) first ON m.id = first.min_id`,
-                sIds,
-              );
-              for (const row of titleRows) {
-                const text = row.content.slice(0, 80).replace(/\n/g, ' ');
-                titleMap.set(row.session_id, text.length < row.content.length ? text + '...' : text);
-              }
-            }
+            const firstMessages = await messageRepo.firstUserMessages(sIds);
 
             const list = webSessions
               .sort((a, b) => (b.updated_at || '').localeCompare(a.updated_at || ''))
               .map((s) => {
                 const chatKey = s.chat_id ? sessionKeyFromWebChatId(s.chat_id) : s.id;
-                const metadata = JSON.parse(s.metadata || '{}');
-                const title = metadata.title || titleMap.get(s.id) || '';
+                const title = sessionTitle(s.metadata, firstMessages.get(s.id), SESSION_TITLE_MAX_CHARS);
                 return {
                   id: s.id,
                   sessionKey: chatKey,

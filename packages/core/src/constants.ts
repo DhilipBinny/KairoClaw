@@ -189,6 +189,21 @@ export const USAGE_DAYS_MAX = 366;
 /** Session list page size: default and upper bound for the `limit` query value. */
 export const SESSION_LIST_DEFAULT = 50;
 export const SESSION_LIST_MAX = 200;
+/** Most sessions the `/sessions` chat command lists. */
+export const SESSION_COMMAND_LIST_MAX = 20;
+/** Session title length in the dashboard and web chat sidebar. */
+export const SESSION_TITLE_MAX_CHARS = 80;
+/** Session title length in a `/sessions` chat reply, kept short for phone screens. */
+export const SESSION_COMMAND_TITLE_MAX_CHARS = 50;
+/** Channels of sub-agent and scheduled sessions, never shown in a session list. */
+export const HIDDEN_SESSION_CHANNELS: readonly string[] = ['internal', 'cron'];
+/** Channels where a person chats directly; only these can carry a private session-list caller. */
+export const INTERACTIVE_CHANNELS: readonly string[] = ['web', 'api', 'telegram', 'whatsapp'];
+/**
+ * Channels whose inbound user id is a trusted account id (set by auth or by
+ * the scheduler). Any other channel's sender id is matched only via sender links.
+ */
+export const ACCOUNT_ID_CHANNELS: readonly string[] = ['web', 'api', 'internal', 'cron', 'heartbeat'];
 
 /** Random bytes in an uploaded file name so two uploads never collide. */
 export const UPLOAD_NAME_RANDOM_BYTES = 6;

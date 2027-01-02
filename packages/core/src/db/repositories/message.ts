@@ -79,6 +79,27 @@ export class MessageRepository {
     return await this.db.query<MessageRow>(sql, params);
   }
 
+  /**
+   * The first user message of each session, keyed by session id, in one query
+   * (works on SQLite and PostgreSQL). Sessions without a user message are absent.
+   */
+  async firstUserMessages(sessionIds: readonly string[]): Promise<Map<string, string>> {
+    const first = new Map<string, string>();
+    if (sessionIds.length === 0) return first;
+    const placeholders = sessionIds.map(() => '?').join(',');
+    const rows = await this.db.query<{ session_id: string; content: string }>(
+      `SELECT m.session_id, m.content FROM messages m
+       INNER JOIN (
+         SELECT session_id, MIN(id) as min_id FROM messages
+         WHERE session_id IN (${placeholders}) AND role = 'user'
+         GROUP BY session_id
+       ) first ON m.id = first.min_id`,
+      [...sessionIds],
+    );
+    for (const row of rows) first.set(row.session_id, row.content);
+    return first;
+  }
+
   /** The newest `limit` messages of a session, oldest first. */
   async listRecentBySession(sessionId: string, limit: number): Promise<MessageRow[]> {
     const rows = await this.db.query<MessageRow>(
