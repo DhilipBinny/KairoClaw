@@ -1,5 +1,5 @@
 import type { DatabaseAdapter } from '../index.js';
-import { SUBAGENT_CHAT_PREFIX } from '../../constants.js';
+import { HIDDEN_SESSION_CHANNELS, SUBAGENT_CHAT_PREFIX } from '../../constants.js';
 import { KeyedMutex } from '../../queue/keyed-mutex.js';
 
 /**
@@ -32,6 +32,12 @@ export interface SessionRow {
   created_at: string;
   updated_at: string;
   expires_at: string | null;
+}
+
+/** An authenticated account asking to list sessions. */
+export interface SessionActor {
+  id: string;
+  role: string;
 }
 
 export class SessionRepository {
@@ -96,7 +102,7 @@ export class SessionRepository {
   async listByTenant(
     tenantId: string,
     limit = 100,
-    filter: { excludeChannels?: string[]; channel?: string; userId?: string } = {},
+    filter: { excludeChannels?: string[]; channel?: string; userId?: string; withTurnsOnly?: boolean } = {},
   ): Promise<SessionRow[]> {
     const clauses = ['tenant_id = ?'];
     const params: unknown[] = [tenantId];
@@ -106,11 +112,41 @@ export class SessionRepository {
     }
     if (filter.channel) { clauses.push('channel = ?'); params.push(filter.channel); }
     if (filter.userId) { clauses.push('user_id = ?'); params.push(filter.userId); }
+    if (filter.withTurnsOnly) clauses.push('turns > 0');
     params.push(limit);
     return await this.db.query<SessionRow>(
       `SELECT * FROM sessions WHERE ${clauses.join(' AND ')} ORDER BY updated_at DESC LIMIT ?`,
       params,
     );
+  }
+
+  /**
+   * Sessions an account may see in a list: admins see every session in the
+   * tenant (ownerless ones included), anyone else only their own. Internal and
+   * cron sessions are always hidden. Without an actor id and role, nothing.
+   * This is the only place that turns a role into list filters.
+   */
+  async listVisible(tenantId: string, actor: SessionActor | null | undefined, limit?: number): Promise<SessionRow[]> {
+    if (!actor?.id || !actor.role) return [];
+    return await this.listByTenant(tenantId, limit, {
+      excludeChannels: [...HIDDEN_SESSION_CHANNELS],
+      userId: actor.role === 'admin' ? undefined : actor.id,
+    });
+  }
+
+  /**
+   * The caller's own sessions that have at least one turn, newest first,
+   * whatever their role. Used by the `/sessions` chat command so a chat window
+   * never lists other people's conversations; the admin dashboard uses
+   * `listVisible` instead.
+   */
+  async listOwn(tenantId: string, userId: string, limit: number): Promise<SessionRow[]> {
+    if (!userId) return [];
+    return await this.listByTenant(tenantId, limit, {
+      excludeChannels: [...HIDDEN_SESSION_CHANNELS],
+      userId,
+      withTurnsOnly: true,
+    });
   }
 
   /**

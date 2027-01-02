@@ -20,6 +20,7 @@ import { migrateV1Data, migrateDbMcpToConfig } from './db/migrate-v1.js';
 import { createServer } from './server.js';
 import { authPlugin, requireRole } from './auth/middleware.js';
 import { resolvePrincipal } from './auth/principal.js';
+import { resolveTurnAccount } from './auth/turn-account.js';
 import { ProviderRegistry } from './providers/registry.js';
 import { ToolRegistry } from './tools/registry.js';
 import { builtinTools } from './tools/builtin/index.js';
@@ -40,7 +41,6 @@ import { FileStateTracker } from './agent/file-state.js';
 import { ProgressBus, ResultBudget, LoopDetector, ResultStorage } from '@agw/tool-platform';
 import { backgroundTaskRegistry } from './agent/background-task-registry.js';
 import { SessionRepository } from './db/repositories/session.js';
-import { SenderLinkRepository } from './db/repositories/sender-link.js';
 import { deriveScopeKey, deriveGroupScopeKey, ensureScopeDir, migrateScopesToUserUUID, migrateToSharedDir, setTokenEstimatorLogger } from '@agw/memory-engine';
 import { setMessagesLogger, setPromptLogger } from '@agw/agent-core';
 import { CronScheduler } from './cron/scheduler.js';
@@ -58,6 +58,7 @@ import { createWhatsAppChannel } from './channels/whatsapp.js';
 import type { WhatsAppChannelInstance } from './channels/whatsapp.js';
 import type { AgentRunner } from './channels/types.js';
 import { checkOutboundAllowed } from './security/outbound.js';
+import { createScheduledDeliverer } from './cron/scheduled-delivery.js';
 import { migrateOutboundAllowlist } from './security/migrate-outbound.js';
 import { createModuleLogger, toAgwLogger, withTraceIdAsync } from './observability/logger.js';
 import { isGroupChatId, isSessionExpired } from './agent/session-lifecycle.js';
@@ -417,7 +418,6 @@ async function main(): Promise<void> {
 
   // 10. Create the agent runner factory — resolves sessions and builds AgentContext
   const sessionRepo = new SessionRepository(db);
-  const senderLinkRepo = new SenderLinkRepository(db);
 
   // Shared services — populated later, referenced by closures
   const sharedServices: {
@@ -463,24 +463,9 @@ async function main(): Promise<void> {
     // Resolve or create a session for this chat
     const chatIdStr = String(inbound.chatId);
 
-    // Resolve user: try direct lookup first (webchat/API), then sender_links (Telegram/WhatsApp)
-    let resolvedUser: { id: string; role: string; elevated: number; active: number } | undefined;
-    if (inbound.userId) {
-      resolvedUser = await db.get<{ id: string; role: string; elevated: number; active: number }>(
-        'SELECT id, role, elevated, active FROM users WHERE id = ? AND active = 1',
-        [String(inbound.userId)],
-      );
-    }
-    if (!resolvedUser && inbound.userId && inbound.channel !== 'web' && inbound.channel !== 'api') {
-      // Channel sender — look up sender_links
-      const link = await senderLinkRepo.findByChannelSender(tenantId, inbound.channel, String(inbound.userId));
-      if (link) {
-        resolvedUser = await db.get<{ id: string; role: string; elevated: number; active: number }>(
-          'SELECT id, role, elevated, active FROM users WHERE id = ? AND active = 1',
-          [link.user_id],
-        );
-      }
-    }
+    // Resolve the active account within this tenant: trusted account ids for
+    // web/API/scheduled turns, sender links only for messaging channels.
+    const resolvedUser = await resolveTurnAccount(db, tenantId, inbound);
     // Group sessions must never be owned by a single user — multiple people share them.
     // resolvedUser is still used for per-request permission checking (AgentContext.user).
     const isGroupChat = isGroupChatId(chatIdStr);
@@ -995,47 +980,13 @@ async function main(): Promise<void> {
 
       return { text: result.text ?? undefined, media: result.media };
     }),
-    deliverer: async (text, channel, to, media, ownerId) => {
-      // Outbound policy check for cron delivery
-      if ((channel === 'whatsapp' || channel === 'telegram') && to) {
-        const check = await checkOutboundAllowed(channel, to, config, db);
-        if (!check.allowed) {
-          throw new Error(`Delivery blocked by outbound policy: ${check.reason}`);
-        }
-      }
-      if (channel === 'telegram') {
-        if (!channelRegistry.telegram) {
-          throw new Error('Telegram channel is not connected');
-        }
-        if (media && media.length > 0) {
-          await channelRegistry.telegram.sendMediaToChat(media, text, to);
-        } else {
-          await channelRegistry.telegram.sendToChat(text, to);
-        }
-      } else if (channel === 'whatsapp') {
-        if (!channelRegistry.whatsapp) {
-          throw new Error('WhatsApp not connected (status: disconnected)');
-        }
-        if (media && media.length > 0) {
-          await channelRegistry.whatsapp.sendMediaToChat(media, text, to);
-        } else {
-          await channelRegistry.whatsapp.sendToChat(text, to);
-        }
-      } else if (channel === 'web') {
-        // Route to the cron's owner only — never fan a user's scheduled output
-        // out to every connected web client (#191). System-owned jobs (no
-        // owner) go to admin connections rather than everyone.
-        const msg = { type: 'cron.delivery', text, ts: Date.now() };
-        if (ownerId && ownerId !== 'system' && ownerId !== 'anonymous') {
-          broadcastToUser(ownerId, msg);
-        } else {
-          broadcastToAdmins(msg);
-        }
-      } else {
-        const cronLog = createModuleLogger('cron');
-        cronLog.warn({ channel }, 'Cron delivery skipped: unknown channel');
-      }
-    },
+    deliverer: createScheduledDeliverer({
+      checkOutbound: (channel, to) => checkOutboundAllowed(channel, to, config, db),
+      messaging: (channel) => channelRegistry[channel],
+      broadcastToUser,
+      broadcastToAdmins,
+      warn: (data, msg) => createModuleLogger('cron').warn(data, msg),
+    }),
   });
   // Registered once: each call resolves its own job from the run's session,
   // so variety jobs that run at the same time cannot remove or redirect it.

@@ -8,9 +8,11 @@
 export type { SlashCommandResult } from '@agw/agent-core';
 
 import type { GatewayConfig, DatabaseAdapter } from '@agw/types';
-import type { SessionRow } from '../db/repositories/session.js';
+import type { SessionActor, SessionRow } from '../db/repositories/session.js';
 import { SessionRepository } from '../db/repositories/session.js';
 import { MessageRepository } from '../db/repositories/message.js';
+import { SESSION_COMMAND_LIST_MAX, SESSION_COMMAND_TITLE_MAX_CHARS } from '../constants.js';
+import { sessionTitle } from './session-title.js';
 import { compactOnRequest } from './compaction.js';
 import { invalidateSessionNotes, withSessionExtraction } from './session-memory.js';
 import {
@@ -19,6 +21,7 @@ import {
   type CallLLMFn,
   type MessageStore,
   type SessionLister,
+  type SessionListEntry,
 } from '@agw/agent-core';
 
 export type { CallLLMFn } from '@agw/agent-core';
@@ -33,6 +36,8 @@ export interface SlashCommandContext {
   callLLM?: CallLLMFn;
   /** Memory scope of the chat; lets `/compact` use and maintain the session notes. */
   scopeKey?: string | null;
+  /** Verified private caller (see `derivePrivateActor`); without it `/sessions` is refused. */
+  actor?: SessionActor | null;
 }
 
 /**
@@ -58,8 +63,26 @@ function repoToMessageStore(db: DatabaseAdapter, workspace: string, scopeKey: st
 function repoToSessionLister(db: DatabaseAdapter): SessionLister {
   const repo = new SessionRepository(db);
   return {
-    listByTenant: (tenantId, limit) => repo.listByTenant(tenantId, limit),
     mutateMetadata: (id, mutate, opts) => repo.mutateMetadata(id, mutate, opts),
+  };
+}
+
+/**
+ * The verified caller's own sessions, bound to the tenant; undefined (deny)
+ * without a caller. Admins get their own list here too: the full tenant list
+ * belongs on the admin dashboard, not in a chat window.
+ */
+function boundSessionList(db: DatabaseAdapter, tenantId: string, actor: SessionActor | null | undefined) {
+  if (!actor) return undefined;
+  return async (): Promise<SessionListEntry[]> => {
+    const sessions = await new SessionRepository(db).listOwn(tenantId, actor.id, SESSION_COMMAND_LIST_MAX);
+    const firstMessages = await new MessageRepository(db).firstUserMessages(sessions.map((s) => s.id));
+    return sessions.map((s) => ({
+      channel: s.channel,
+      title: sessionTitle(s.metadata, firstMessages.get(s.id), SESSION_COMMAND_TITLE_MAX_CHARS),
+      turns: s.turns,
+      updatedAt: s.updated_at,
+    }));
   };
 }
 
@@ -73,7 +96,7 @@ export async function handleSlashCommand(
   text: string,
   context: SlashCommandContext,
 ): Promise<SlashCommandResult | null> {
-  const { db, config, session, tenantId, userId, callLLM, scopeKey } = context;
+  const { db, config, session, tenantId, userId, callLLM, scopeKey, actor } = context;
   return _handleSlashCommand(command, text, {
     messageStore: repoToMessageStore(db, config.agent?.workspace || '', scopeKey),
     sessionStore: repoToSessionLister(db),
@@ -82,6 +105,7 @@ export async function handleSlashCommand(
     tenantId,
     userId,
     callLLM,
+    listVisibleSessions: boundSessionList(db, tenantId, actor),
     compact: () => compactOnRequest(session.id, config.model.primary, db, config, callLLM, tenantId, scopeKey),
   });
 }
