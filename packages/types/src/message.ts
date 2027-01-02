@@ -111,6 +111,13 @@ export interface InboundMessage {
    * administrator's force model still wins.
    */
   requestedModel?: string;
+  /**
+   * Model the sender's picker showed for this chat (`auto` for none), and the
+   * session it showed it for (null for a chat not started). Set only by web
+   * chat. The turn is refused, with no model call, when the chat's actual
+   * choice differs; a message that starts a new session stores the model.
+   */
+  expectedModel?: { model: string; sessionId: string | null };
 }
 
 /** A quoted message attached to an inbound message. */
@@ -214,6 +221,8 @@ export interface AgentResult {
   slashResult?: boolean;
   /** `true` if an error occurred. */
   error?: boolean;
+  /** Refused before any model call: the model the sender saw is not the chat's model any more. */
+  modelMismatch?: boolean;
   /** Media attachments collected from tool results (via `_media` convention). */
   media?: MediaAttachment[];
   /** Model ID used for this turn (for model indicator feature). */

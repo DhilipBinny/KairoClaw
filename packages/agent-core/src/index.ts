@@ -51,6 +51,7 @@ export {
   selectModel,
   baseModel,
 } from './model-selection.js';
+export { runModelCommand, describeSelection, type ModelCommandContext, type ModelCommandResult } from './model-command.js';
 export type { ModelSelection, ProviderAvailability } from './model-selection.js';
 
 // ── Slash Commands ───────────────────────────────────────
@@ -87,3 +88,4 @@ export type {
   AgentUsageRecorder,
   AgentToolCallRecorder,
 } from './stores.js';
+export { SESSION_MODEL_OVERRIDE_KEY } from './constants.js';

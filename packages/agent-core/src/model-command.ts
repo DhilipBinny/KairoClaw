@@ -36,6 +36,8 @@ export interface ModelCommandResult {
   text: string;
   /** The stored choice changed, so per-conversation routing memory is stale. */
   modelChanged?: boolean;
+  /** A change was asked for and not made (forced, not allowed, unknown, unavailable or not stored). */
+  refused?: boolean;
 }
 
 const code = (model: string) => `\`${model}\``;
@@ -93,23 +95,23 @@ export async function runModelCommand(arg: string, context: ModelCommandContext)
   if (!requested) return showModel(selection, config);
 
   if (selection.source === 'forced') {
-    return { text: `The administrator has fixed the model to ${code(selection.model)}; it cannot be changed per chat.` };
+    return { text: `The administrator has fixed the model to ${code(selection.model)}; it cannot be changed per chat.`, refused: true };
   }
-  if (!context.canChangeModel) return { text: MODEL_CHANGE_NOT_ALLOWED_TEXT };
+  if (!context.canChangeModel) return { text: MODEL_CHANGE_NOT_ALLOWED_TEXT, refused: true };
 
   if (requested.toLowerCase() === MODEL_AUTO_ARGUMENT) {
     if (!readModelOverride(context.sessionMetadata)) {
       return { text: `This chat is already on ${describeSelection({ source: 'auto' }, config)}.` };
     }
-    if (!(await writeChoice(context, (meta) => { delete meta[SESSION_MODEL_OVERRIDE_KEY]; }))) return { text: MODEL_CHANGE_FAILED_TEXT };
+    if (!(await writeChoice(context, (meta) => { delete meta[SESSION_MODEL_OVERRIDE_KEY]; }))) return { text: MODEL_CHANGE_FAILED_TEXT, refused: true };
     return { text: `Model set to ${describeSelection({ source: 'auto' }, config)} for this chat.`, modelChanged: true };
   }
 
   const refusal = refuseChoice(requested, context);
-  if (refusal) return { text: refusal };
+  if (refusal) return { text: refusal, refused: true };
   if (selection.source === 'session' && selection.model === requested) {
     return { text: `This chat already uses ${code(requested)}.` };
   }
-  if (!(await writeChoice(context, (meta) => { meta[SESSION_MODEL_OVERRIDE_KEY] = requested; }))) return { text: MODEL_CHANGE_FAILED_TEXT };
+  if (!(await writeChoice(context, (meta) => { meta[SESSION_MODEL_OVERRIDE_KEY] = requested; }))) return { text: MODEL_CHANGE_FAILED_TEXT, refused: true };
   return { text: `Model switched for this chat: ${code(requested)}`, modelChanged: true };
 }

@@ -17,6 +17,7 @@ KairoClaw supports four messaging channels: **Web Chat**, **Telegram**, **WhatsA
 - Image support (paste/upload)
 - File upload (PDF, documents, audio, video — via attach button)
 - Multi-session support
+- Model picker in the chat header: Auto (routing or the primary model) or one of the configured chat models, per chat. It stores the same choice as `/model`, so either can change it and both show the result. A new chat keeps the pick until its first message, which stores it. Every message carries the model the picker showed; if the chat's model changed meanwhile (another tab, an expired session), the message is refused before anything is sent to a model, so a reply never runs on a model you did not see. The picker is disabled while a reply runs, and sending waits while a change is saved. Models whose provider has no credentials are shown as unavailable; models two providers serve under the same name show their provider. The picker is locked when the administrator fixed the model, for the shared gateway token, and on chats the account does not own; read-only views show no picker.
 
 ### Constraints
 - Authenticated via API key (each user has their own key)

@@ -322,3 +322,8 @@ export const API_ACCOUNT_UNAVAILABLE_TEXT = 'This account is no longer active.';
 
 /** Reply when a model the request named is no longer available when the turn runs. */
 export const REQUESTED_MODEL_UNAVAILABLE_TEXT = 'The requested model is not available. Nothing was sent to a model.';
+
+/** Web chat reply when the model the picker showed is not the chat's model any more. Nothing was sent to a model. */
+export const WEBCHAT_MODEL_CHANGED_MESSAGE = 'The model for this chat changed or is not available. Nothing was sent; check the model picker and send again.';
+/** `chat.error` code for a web turn refused before any model call because the chat's model changed. */
+export const WEBCHAT_MODEL_CHANGED_CODE = 'model_changed';
