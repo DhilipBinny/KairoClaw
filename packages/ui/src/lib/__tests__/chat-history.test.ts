@@ -31,4 +31,17 @@ describe('reloaded chat history', () => {
 
     expect(toHistoryMessages(rows, ids())[0]!.media).toBeUndefined();
   });
+
+  it('drops tool results and blank tool-call rows loaded over REST on a session switch', () => {
+    const rows: StoredMessage[] = [
+      { id: 1, role: 'user', content: 'draw a fox' },
+      { id: 2, role: 'assistant', content: '', metadata: JSON.stringify({ toolCalls: [{ name: 'image_generate' }] }) },
+      { id: 3, role: 'tool', content: '{"success":true,"path":"scopes/u1/media/fox.png"}' },
+      { id: 4, role: 'assistant', content: 'Here is your fox', metadata: MEDIA_ONLY_REPLY },
+    ];
+
+    const shown = toHistoryMessages(rows, ids(), { sessionId: 's1', now: 10_000 });
+
+    expect(shown.map((m) => m.dbId)).toEqual([1, 4]);
+  });
 });
