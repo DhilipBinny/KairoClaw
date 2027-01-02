@@ -167,7 +167,7 @@ Message arrives from Telegram/WhatsApp
         |
         +-- shared/                       <-- TEAM SPACE (all users can read/write)
         |     +-- documents/              <-- team reports, exports, shared files
-        |     +-- media/                  <-- shared media (unlinked sender uploads)
+        |     +-- media/                  <-- shared media (deliberately shared files only)
         |
         +-- memory/                       <-- global memory (cron/system only)
         |     +-- PROFILE.md

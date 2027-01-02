@@ -98,6 +98,13 @@ export interface InboundMessage {
    * of the sender's own text or stored history.
    */
   replyContext?: InboundReplyContext;
+  /**
+   * Scope a channel saved this message's attachment in, when its text carries
+   * a preview, transcript or path of a saved file. Set only by the channel; the
+   * runner refuses the turn if the conversation's scope has changed since, so
+   * one account's file content never enters another account's turn.
+   */
+  attachmentScope?: string;
 }
 
 /** A quoted message attached to an inbound message. */

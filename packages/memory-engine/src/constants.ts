@@ -5,6 +5,18 @@
 // ── Session memory: files and triggers ────────────────────
 /** Folder (under the scoped memory dir) holding one notes file per session. */
 export const SESSION_MEMORY_DIR = 'session-context';
+
+// ── Scope folders ─────────────────────────────────────────
+/** A scope's media folder; inbound files stay in it when a legacy scope is migrated. */
+export const SCOPE_MEDIA_DIR = 'media';
+/** Documents folder of a scope (and of shared/). */
+export const SCOPE_DOCUMENTS_DIR = 'documents';
+/** Daily notes folder, relative to a scope root. */
+export const SCOPE_SESSIONS_DIR = `memory/sessions`;
+/** Folders every scope gets, relative to the scope root. */
+export const SCOPE_SUBDIRS: readonly string[] = [SCOPE_SESSIONS_DIR, `memory/${SESSION_MEMORY_DIR}`, SCOPE_DOCUMENTS_DIR, SCOPE_MEDIA_DIR];
+/** Daily notes file name; such files are merged by appending during scope migration. */
+export const DAILY_SESSION_FILE = /^\d{4}-\d{2}-\d{2}\.md$/;
 /** Context size at which the first extraction runs. */
 export const SESSION_MEMORY_INIT_TOKEN_THRESHOLD = 8_000;
 /** Context growth since the last extraction that triggers the next one. */

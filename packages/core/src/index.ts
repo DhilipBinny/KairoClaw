@@ -41,7 +41,7 @@ import { FileStateTracker } from './agent/file-state.js';
 import { ProgressBus, ResultBudget, LoopDetector, ResultStorage } from '@agw/tool-platform';
 import { backgroundTaskRegistry } from './agent/background-task-registry.js';
 import { SessionRepository } from './db/repositories/session.js';
-import { deriveScopeKey, deriveGroupScopeKey, ensureScopeDir, migrateScopesToUserUUID, migrateToSharedDir, setTokenEstimatorLogger } from '@agw/memory-engine';
+import { ensureScopeDir, migrateScopesToUserUUID, migrateToSharedDir, setTokenEstimatorLogger } from '@agw/memory-engine';
 import { setMessagesLogger, setPromptLogger } from '@agw/agent-core';
 import { CronScheduler } from './cron/scheduler.js';
 import { loadCronOutputHistory, saveCronOutput, createRecordThemeTool } from './cron/output-history.js';
@@ -61,6 +61,7 @@ import { checkOutboundAllowed } from './security/outbound.js';
 import { migrateOutboundAllowlist } from './security/migrate-outbound.js';
 import { createModuleLogger, toAgwLogger, withTraceIdAsync } from './observability/logger.js';
 import { isGroupChatId, isSessionExpired } from './agent/session-lifecycle.js';
+import { gateTurnScope } from './agent/conversation-scope.js';
 import { sessionCreationMetadata, sessionRollover, type SessionRollover } from './agent/session-handoff.js';
 import { checkBudget } from './agent/budget.js';
 import { createRecordingCaller, type RecordingDependencies } from './usage/recording.js';
@@ -355,7 +356,7 @@ async function main(): Promise<void> {
 
   // 7b. Migrate old channel-based scopes to user UUID scopes (one-time)
   try {
-    const scopeResult = await migrateScopesToUserUUID(config.agent.workspace, db);
+    const scopeResult = await migrateScopesToUserUUID(config.agent.workspace, db, tenantId);
     if (scopeResult.migrated > 0) {
       _bootLog.info({ migrated: scopeResult.migrated }, 'Migrated scope dirs from channel:sender to user UUID');
     }
@@ -474,6 +475,18 @@ async function main(): Promise<void> {
     // System jobs and unlinked senders bill to the workspace only.
     const billingUserId = resolvedUser?.id;
 
+    // Derive scope key for memory isolation:
+    // - Group chats → group scope (shared group memory)
+    // - Individual chats → user scope (personal memory by UUID)
+    // Inbound channel files are saved with the same rule (agent/conversation-scope.ts).
+    // A file saved for a different scope (the sender's link changed while the
+    // message waited) must not reach this turn: nothing is stored or sent on.
+    const { scopeKey, refusal } = gateTurnScope(inbound, resolvedUser?.id);
+    if (refusal) {
+      _agentLog.warn({ channel: inbound.channel, category: 'security' }, 'Refusing a turn whose attachment was saved for another scope');
+      return refusal;
+    }
+
     // Keyed lookup (indexed) — resolves the chat's session regardless of how
     // many sessions exist. The previous linear scan was capped at 500 and
     // silently forked a new session (losing history) past the cap (#186).
@@ -494,13 +507,6 @@ async function main(): Promise<void> {
       rollover = sessionRollover(sessionRow, { tenantId, channel: inbound.channel, chatId: chatIdStr });
       sessionRow = undefined;
     }
-
-    // Derive scope key for memory isolation:
-    // - Group chats → group scope (shared group memory)
-    // - Individual chats → user scope (personal memory by UUID)
-    const scopeKey = isGroupChat
-      ? deriveGroupScopeKey(inbound.channel, chatIdStr)
-      : deriveScopeKey(inbound.channel, inbound.userId, resolvedUser?.id);
 
     if (!sessionRow) {
       const sessionId = crypto.randomUUID();
