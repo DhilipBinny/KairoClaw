@@ -10,8 +10,9 @@ import { registerChatRoutes } from '../channels/api.js';
 
 export interface ChatRoutesOptions {
   runner: ChatApiOptions['runner'];
+  tenantId: ChatApiOptions['tenantId'];
 }
 
 export const chatRoutes: FastifyPluginAsync<ChatRoutesOptions> = async (app, opts) => {
-  await app.register(registerChatRoutes, { runner: opts.runner });
+  await app.register(registerChatRoutes, { runner: opts.runner, tenantId: opts.tenantId });
 };

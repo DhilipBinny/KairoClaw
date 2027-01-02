@@ -214,4 +214,6 @@ export interface AgentResult {
   model?: string;
   /** Role of the user who triggered this turn (for role-based model indicator visibility). */
   userRole?: string;
+  /** Session the turn was stored in (a new chat's first turn or a rollover creates one). */
+  sessionId?: string;
 }

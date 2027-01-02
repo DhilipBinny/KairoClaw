@@ -1,10 +1,10 @@
 <script lang="ts">
   import { login } from '$lib/api';
-  import { setUser } from '$lib/stores/auth.svelte';
+  import { setUser, getSignedOutReason } from '$lib/stores/auth.svelte';
   import { goto } from '$app/navigation';
 
   let apiKey = $state('');
-  let error = $state('');
+  let error = $state(getSignedOutReason() ?? '');
   let loading = $state(false);
 
   async function handleLogin() {

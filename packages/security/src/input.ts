@@ -10,7 +10,10 @@ const HOMOGLYPH_MAP: Record<string, string> = {
 };
 const HOMOGLYPH_RE = new RegExp(`[${Object.keys(HOMOGLYPH_MAP).join('')}]`, 'g');
 
-export function sanitizeInput(text: string, maxLength = 50_000): string {
+/** Longest user message `sanitizeInput` keeps by default; longer text is cut. */
+export const INPUT_MAX_LENGTH = 50_000;
+
+export function sanitizeInput(text: string, maxLength = INPUT_MAX_LENGTH): string {
   let clean = text.replace(/\0/g, '');
   clean = clean.replace(ZERO_WIDTH_RE, '');
   clean = clean.normalize('NFC');

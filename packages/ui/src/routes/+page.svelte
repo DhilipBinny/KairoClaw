@@ -5,74 +5,197 @@
   import {
     getMessages,
     getIsStreaming,
+    getIsBusy,
+    getChatLimits,
     getError,
     getThinkingLabel,
     clearError,
     sendMessage,
     stopGeneration,
+    getCanSend,
+    getSelection,
+    getIsConnected,
+    getHistoryFailed,
+    getHasRestoredDraft,
+    takeRestoredDraft,
+    setComposerSource,
+    retryOpenChat,
+    newChat,
     removeMessage,
     initChatListeners,
-    destroyChatListeners,
-    loadHistory,
     type ChatMessage as ChatMessageType,
   } from '$lib/stores/chat.svelte';
   import { initSessionListeners, destroySessionListeners, loadSessions } from '$lib/stores/sessions.svelte';
   import { logout, getUser } from '$lib/stores/auth.svelte';
   import { uploadFile } from '$lib/api';
+  import { getAccountEpoch, getBoundApiKey, onAccountReset } from '$lib/account';
+  import { UploadQueue } from '$lib/upload-batch';
+  import {
+    addFiles, completeUpload, failUpload, removeAttachment, retryAttachment, readyFiles, readyFileMeta, fromDraft, composerBlock,
+    type Attachment, type UploadJob,
+  } from '$lib/attachments';
   import { goto } from '$app/navigation';
   import * as ws from '$lib/ws';
+  import {
+    NARROW_SCREEN_QUERY,
+    UPLOAD_CONCURRENCY,
+    COMPOSER_UPLOADING_MESSAGE,
+    COMPOSER_FAILED_FILE_MESSAGE,
+    COMPOSER_IMAGES_MESSAGE,
+    composerTooManyMessage,
+    composerTooLongMessage,
+  } from '$lib/constants';
+
+  const COMPOSER_MESSAGES = {
+    uploading: COMPOSER_UPLOADING_MESSAGE,
+    failed: COMPOSER_FAILED_FILE_MESSAGE,
+    tooMany: composerTooManyMessage,
+    tooLong: composerTooLongMessage,
+    images: COMPOSER_IMAGES_MESSAGE,
+  };
 
   let messages = $derived(getMessages());
   let isStreaming = $derived(getIsStreaming());
+  // Composer locked while a reply runs or a sent message awaits its answer.
+  let isBusy = $derived(getIsBusy());
   let error = $derived(getError());
   let thinkingLabel = $derived(getThinkingLabel());
+  let canSend = $derived(getCanSend());
+  let selection = $derived(getSelection());
+  let connected = $derived(getIsConnected());
+  let readOnly = $derived(selection.status === 'ready' && !selection.writable);
+  let historyFailed = $derived(getHistoryFailed());
+  // Either the switch or the read failed: offer Retry / Start new chat.
+  let openFailed = $derived(historyFailed || selection.status === 'failed');
+  // Message actions (retry, delete) only where this view may change the chat.
+  let editable = $derived(selection.status === 'ready' && selection.writable && selection.historyLoaded && !isBusy);
+
+  // Switching chats takes the composer's contents along to the chat left
+  // behind. Uploads still running are cancelled: they belong to that chat.
+  $effect(() => {
+    setComposerSource(() => {
+      // Settled chips go with the draft as they are, failed ones included, so
+      // returning shows the same blocked state; uploads still running are dropped.
+      const parked = attachments.filter((a) => a.status !== 'uploading');
+      const text = inputText;
+      inputText = '';
+      cancelUploads();
+      if (!text.trim() && parked.length === 0) return null;
+      return { text, files: readyFiles(parked), ...(parked.length ? { parked } : {}) };
+    });
+    return () => setComposerSource(null);
+  });
+
+  // A message the server refused comes back into the composer of its own
+  // chat. While the user is typing something new it stays saved for later.
+  $effect(() => {
+    if (!getHasRestoredDraft() || inputText.trim() || attachments.length > 0) return;
+    const draft = takeRestoredDraft();
+    if (!draft) return;
+    inputText = draft.text;
+    attachments = draft.parked ?? fromDraft(draft.files ?? [], draft.rejected, draft.fileMeta);
+  });
 
   let inputText = $state('');
   let messageContainer: HTMLDivElement | undefined = $state();
   let inputRef: HTMLTextAreaElement | undefined = $state();
   let fileInputRef: HTMLInputElement | undefined = $state();
-  let sidebarOpen = $state(true);
-  let pendingFiles: Array<{ file: File; path?: string; name: string; uploading: boolean; error?: string }> = $state([]);
+  // Phones start with the chat list closed so the conversation is visible.
+  let sidebarOpen = $state(typeof window === 'undefined' || !window.matchMedia(NARROW_SCREEN_QUERY).matches);
+  let sidebarToggleRef: HTMLButtonElement | undefined = $state();
+  // Tracks the breakpoint so the closed drawer can be taken out of tab order.
+  let narrow = $state(typeof window !== 'undefined' && window.matchMedia(NARROW_SCREEN_QUERY).matches);
+  $effect(() => {
+    const query = window.matchMedia(NARROW_SCREEN_QUERY);
+    const onChange = () => { narrow = query.matches; };
+    query.addEventListener('change', onChange);
+    return () => query.removeEventListener('change', onChange);
+  });
 
-  async function handleFileSelect(e: Event) {
-    const input = e.target as HTMLInputElement;
-    if (!input.files?.length) return;
-    for (const file of Array.from(input.files)) {
-      const idx = pendingFiles.length;
-      pendingFiles = [...pendingFiles, { file, name: file.name, uploading: true }];
-      try {
-        const result = await uploadFile(file);
-        pendingFiles = pendingFiles.map((f, i) =>
-          i === idx ? { ...f, path: result.filePath, uploading: false } : f,
-        );
-      } catch (err) {
-        pendingFiles = pendingFiles.map((f, i) =>
-          i === idx ? { ...f, uploading: false, error: (err as Error).message } : f,
-        );
-      }
-    }
-    input.value = '';
+  function isNarrow(): boolean {
+    return narrow;
   }
 
-  function removeFile(idx: number) {
-    pendingFiles = pendingFiles.filter((_, i) => i !== idx);
+  /** On phones the list is an overlay: close it and return focus to its toggle. */
+  function closeDrawerIfNarrow() {
+    if (!isNarrow() || !sidebarOpen) return;
+    sidebarOpen = false;
+    sidebarToggleRef?.focus();
+  }
+
+  function handleWindowKeydown(e: KeyboardEvent) {
+    if (e.key === 'Escape') closeDrawerIfNarrow();
+  }
+  let attachments: Attachment[] = $state([]);
+  let limits = $derived(getChatLimits());
+  // Why the composer's contents can't be sent yet ('' when there is nothing to send).
+  let composerBlockReason = $derived(composerBlock(inputText, attachments, limits, COMPOSER_MESSAGES));
+
+  // Uploads belong to the account that picked the files and to this chat.
+  // Sign-out, leaving the page or switching chats cancels them; removing a
+  // file cancels only its own. Every request carries that account's key.
+  let uploadEpoch = getAccountEpoch();
+  let uploadKey: string | null = null;
+  const uploads = new UploadQueue<{ filePath: string }>(UPLOAD_CONCURRENCY, {
+    upload: (job, signal) => uploadFile(job.file, { signal, apiKey: uploadKey! }),
+    // Still attached, same attempt, still uploading, same account.
+    isCurrent: (job) =>
+      uploadEpoch === getAccountEpoch() &&
+      attachments.some((a) => a.id === job.id && a.attempt === job.attempt && a.status === 'uploading'),
+    onSuccess: (job, result) => { attachments = completeUpload(attachments, job, result.filePath); },
+    onFailure: (job, err) => { attachments = failUpload(attachments, job, (err as Error).message); },
+  });
+
+  function cancelUploads() {
+    uploads.cancelAll();
+    attachments = [];
+  }
+
+  function startUploads(jobs: UploadJob[]) {
+    const apiKey = getBoundApiKey(localStorage);
+    if (!apiKey) return; // the stored key is no longer this view's account
+    uploadKey = apiKey;
+    uploadEpoch = getAccountEpoch();
+    uploads.add(jobs);
+  }
+
+  function handleFileSelect(e: Event) {
+    const input = e.target as HTMLInputElement;
+    if (!input.files?.length) return;
+    const added = addFiles(attachments, Array.from(input.files));
+    input.value = '';
+    attachments = added.list;
+    startUploads(added.jobs);
+  }
+
+  function removeFile(id: string) {
+    attachments = removeAttachment(attachments, id);
+    uploads.cancel(id);
+  }
+
+  function retryFile(id: string) {
+    const retried = retryAttachment(attachments, id);
+    if (!retried) return;
+    attachments = retried.list;
+    startUploads([retried.job]);
   }
 
   function handleSend() {
-    const text = inputText.trim();
-    if ((!text && pendingFiles.length === 0) || isStreaming) return;
-    const uploadedFiles = pendingFiles
-      .filter(f => f.path && !f.uploading && !f.error)
-      .map(f => ({ path: f.path!, name: f.name }));
-    sendMessage(text || (uploadedFiles.length > 0 ? 'Please analyze the attached file(s).' : ''), uploadedFiles.length > 0 ? uploadedFiles : undefined);
+    // One rule for click and Enter: nothing half-uploaded, failed or over a limit.
+    if (composerBlockReason !== null || isBusy) return;
+    const files = readyFiles(attachments);
+    const sent = sendMessage(inputText.trim(), files.length > 0 ? files : undefined, readyFileMeta(attachments));
+    if (!sent) return; // keep the draft; the reason is shown above the composer
     inputText = '';
-    pendingFiles = [];
+    attachments = [];
     if (inputRef) {
       inputRef.style.height = 'auto';
     }
   }
 
   function handleRetry(msg: ChatMessageType) {
+    // Nothing is removed unless the retry can actually be sent now.
+    if (!getCanSend()) return;
     // For user messages: resend the same text
     // For error messages: find the preceding user message and resend it
     let textToRetry = '';
@@ -104,6 +227,8 @@
   }
 
   function handleKeydown(e: KeyboardEvent) {
+    // Enter that confirms an input-method composition (e.g. Japanese, Chinese) is not a send.
+    if (e.isComposing || e.keyCode === 229) return;
     if (e.key === 'Enter' && !e.shiftKey) {
       e.preventDefault();
       handleSend();
@@ -126,18 +251,22 @@
   });
 
   onMount(() => {
-    ws.connect().then(() => {
-      initChatListeners();
-      initSessionListeners();
-      loadHistory();
-    });
+    // Listeners first: the chat loads its history on the socket's sign-in reply.
+    initChatListeners();
+    initSessionListeners();
+    ws.connect().catch(() => { /* reconnects on its own; a refused key signs the user out */ });
+    const offReset = onAccountReset(cancelUploads);
 
+    // Chat listeners stay registered so a reply finishing off-page isn't missed.
     return () => {
-      destroyChatListeners();
+      offReset();
+      cancelUploads();
       destroySessionListeners();
     };
   });
 </script>
+
+<svelte:window onkeydown={handleWindowKeydown} />
 
 <svelte:head>
   <title>Chat - Kairo</title>
@@ -145,14 +274,14 @@
 
 <div class="chat-layout">
   <!-- Sidebar -->
-  <div class="sidebar" class:open={sidebarOpen}>
+  <div class="sidebar" id="chat-sidebar" class:open={sidebarOpen} inert={narrow && !sidebarOpen}>
     <div class="sidebar-header">
       <a href="/" class="sidebar-brand">
         <img src="/logo.png" alt="Kairo" class="sidebar-logo" />
         <span class="sidebar-title">Kairo</span>
       </a>
     </div>
-    <SessionList />
+    <SessionList onpick={closeDrawerIfNarrow} />
     <div class="sidebar-footer">
       <a href={getUser()?.role === 'admin' ? '/admin' : '/my'} class="sidebar-admin-link">
         <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
@@ -172,14 +301,14 @@
     </div>
   </div>
   {#if sidebarOpen}
-    <button class="sidebar-backdrop" onclick={() => sidebarOpen = false} aria-label="Close sidebar"></button>
+    <button class="sidebar-backdrop" onclick={closeDrawerIfNarrow} aria-label="Close chat list"></button>
   {/if}
 
   <!-- Main chat area -->
   <div class="chat-main" id="main-content">
     <!-- Header -->
     <div class="chat-header">
-      <button class="btn btn-sm sidebar-toggle" onclick={() => sidebarOpen = !sidebarOpen} aria-label="Toggle sidebar">
+      <button class="btn btn-sm sidebar-toggle" bind:this={sidebarToggleRef} onclick={() => sidebarOpen = !sidebarOpen} aria-label="Toggle chat list" aria-expanded={sidebarOpen} aria-controls="chat-sidebar">
         <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
           <line x1="3" y1="6" x2="21" y2="6"></line>
           <line x1="3" y1="12" x2="21" y2="12"></line>
@@ -225,7 +354,7 @@
         </div>
       {:else}
         {#each messages as msg (msg.id)}
-          <ChatMessage message={msg} onRetry={handleRetry} onDelete={handleDeleteMessage} />
+          <ChatMessage message={msg} onRetry={editable ? handleRetry : undefined} onDelete={editable ? handleDeleteMessage : undefined} />
         {/each}
       {/if}
 
@@ -252,22 +381,44 @@
 
     <!-- Input -->
     <div class="chat-input-area">
-      {#if pendingFiles.length > 0}
+      {#if !connected}
+        <div class="chat-notice" role="status">Not connected. Reconnecting…</div>
+      {:else if openFailed}
+        <div class="chat-notice" role="status">
+          Could not load this chat.
+          <span>
+            <button class="btn btn-sm" onclick={retryOpenChat}>Retry</button>
+            <button class="btn btn-sm" onclick={() => { newChat(); inputRef?.focus(); }}>Start new chat</button>
+          </span>
+        </div>
+      {:else if readOnly}
+        <div class="chat-notice" role="status">
+          You can read this chat but not continue it.
+          <button class="btn btn-sm" onclick={() => { newChat(); inputRef?.focus(); }}>Start new chat</button>
+        </div>
+      {/if}
+      {#if attachments.length > 0}
         <div class="file-preview-bar">
-          {#each pendingFiles as pf, idx}
-            <div class="file-chip" class:uploading={pf.uploading} class:error={!!pf.error}>
+          {#each attachments as pf (pf.id)}
+            <div class="file-chip" class:uploading={pf.status === 'uploading'} class:error={pf.status === 'failed'}>
               <span class="file-chip-name">{pf.name}</span>
-              {#if pf.uploading}
+              {#if pf.status === 'uploading'}
                 <span class="file-chip-status"><span class="spinner-sm"></span></span>
-              {:else if pf.error}
-                <span class="file-chip-status" title={pf.error}>!</span>
+              {:else if pf.status === 'failed'}
+                <span class="file-chip-status file-chip-error" title={pf.error}>{pf.error || 'Upload failed'}</span>
+                {#if pf.file}
+                  <button class="file-chip-remove" onclick={() => retryFile(pf.id)} aria-label={`Retry ${pf.name}`} title="Retry">&#8635;</button>
+                {/if}
               {:else}
                 <span class="file-chip-status">OK</span>
               {/if}
-              <button class="file-chip-remove" onclick={() => removeFile(idx)} aria-label="Remove file">&times;</button>
+              <button class="file-chip-remove" onclick={() => removeFile(pf.id)} aria-label={`Remove ${pf.name}`}>&times;</button>
             </div>
           {/each}
         </div>
+      {/if}
+      {#if composerBlockReason}
+        <div class="composer-hint" role="status">{composerBlockReason}</div>
       {/if}
       <div class="chat-input-wrapper">
         <input
@@ -281,7 +432,7 @@
         <button
           class="chat-attach-btn"
           onclick={() => fileInputRef?.click()}
-          disabled={isStreaming}
+          disabled={isBusy}
           aria-label="Attach file"
           title="Attach file"
         >
@@ -297,7 +448,7 @@
           oninput={autoResize}
           placeholder="Send a message..."
           rows="1"
-          disabled={isStreaming}
+          disabled={isBusy}
         ></textarea>
         {#if isStreaming}
           <button
@@ -314,7 +465,7 @@
           <button
             class="chat-send-btn"
             onclick={handleSend}
-            disabled={(!inputText.trim() && pendingFiles.filter(f => f.path).length === 0)}
+            disabled={!canSend || composerBlockReason !== null}
             aria-label="Send message"
           >
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -573,6 +724,19 @@
   }
 
   /* Input area */
+  .chat-notice {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    margin-bottom: 8px;
+    padding: 8px 12px;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    font-size: 13px;
+    color: var(--text-muted);
+    background: var(--bg-wash);
+  }
   .chat-input-area {
     padding: 16px 20px 20px;
     background: var(--bg-base);
@@ -760,5 +924,16 @@
       border: none;
       cursor: pointer;
     }
+  }
+  .composer-hint {
+    font-size: 0.8rem;
+    color: var(--text-muted, #888);
+    padding: 0 0.75rem 0.25rem;
+  }
+  .file-chip-error {
+    max-width: 16rem;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
 </style>

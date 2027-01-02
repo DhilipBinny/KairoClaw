@@ -231,7 +231,7 @@ export const WEBCHAT_ATTACHMENTS_MAX = 10;
 export const WEBCHAT_IMAGES_MAX = 5;
 /** Raw bytes of all images one web chat message sends to the model (inline images included). */
 export const WEBCHAT_IMAGE_BYTES_TOTAL_MAX = 15_000_000;
-/** Largest upload read back for a text preview (same as the upload limit). */
+/** Largest file a user may upload for web chat, and the most read back for a preview. */
 export const WEBCHAT_ATTACHMENT_MAX_BYTES = 20 * 1024 * 1024;
 /** Separator between file previews, notices and the user's text in one web chat turn. */
 export const WEBCHAT_NOTE_SEPARATOR = '\n\n';
@@ -239,6 +239,30 @@ export const WEBCHAT_NOTE_SEPARATOR = '\n\n';
 export const WEBCHAT_INPUT_REJECTED = 'Message rejected: suspicious input pattern detected';
 /** Shape of the client's correlation id for one web chat send, echoed on its ack and pre-run refusals. */
 export const WEBCHAT_CLIENT_MSG_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
+/** What the model is asked when a web chat message carries files but no text. */
+export const WEBCHAT_FILE_ONLY_PROMPT = 'Please analyze the attached file(s).';
+/** Refusal when some files of a web chat message can't be used (each is named in `rejected`). */
+export const WEBCHAT_FILES_REJECTED_MESSAGE = 'Some attached files could not be used. Remove or replace them and send again.';
+/** Sent when a web chat socket is asked to switch to another account. */
+export const WEBCHAT_ACCOUNT_CHANGED_MESSAGE = 'Account changed. Reconnect to switch accounts.';
+/** Sent when a signed-in web chat account was deactivated or removed. */
+export const WEBCHAT_ACCOUNT_INVALID_MESSAGE = 'Account no longer active';
+/** Reason a queued web chat turn is skipped because its connection is gone. */
+export const WEBCHAT_CONNECTION_CLOSED_MESSAGE = 'Connection closed before the message could run';
+/** Sent when an account check could not complete; the connection is closed rather than trusted. */
+export const WEBCHAT_TEMPORARY_FAILURE_MESSAGE = 'Temporarily unavailable. Please reconnect.';
+/** WebSocket close code for a refused or no longer valid account (RFC 6455 policy violation). */
+export const WS_CLOSE_POLICY_VIOLATION = 1008;
+/** WebSocket close code when the server cannot safely continue a connection (RFC 6455 internal error). */
+export const WS_CLOSE_INTERNAL_ERROR = 1011;
+/** Reply to a web chat selection whose session key is malformed. */
+export const WEB_SELECTION_INVALID_KEY_MESSAGE = 'Invalid session key';
+/** Reply to a web chat selection of a session that is missing or not readable by the caller. */
+export const WEB_SELECTION_NOT_FOUND_MESSAGE = 'Chat not found';
+/** Reply to a message sent while a read-only chat is open. */
+export const WEB_SELECTION_READ_ONLY_MESSAGE = 'This chat is read-only. Start a new chat to continue.';
+/** Reply to a message for a different chat than the one the connection selected. */
+export const WEB_SELECTION_MISMATCH_MESSAGE = 'This message is for a different chat than the one open. Reopen the chat and try again.';
 
 /** Longest handoff from an automatically expired session shown in the next session's first prompt. */
 export const SESSION_HANDOFF_MAX_CHARS = 4_000;

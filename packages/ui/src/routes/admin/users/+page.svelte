@@ -7,6 +7,8 @@
     type UserInfo, type UnlinkedSession,
   } from '$lib/api';
   import { getUser } from '$lib/stores/auth.svelte';
+  import * as ws from '$lib/ws';
+  import { getAccountEpoch, rebindAccountKey } from '$lib/account';
 
   let users: UserInfo[] = $state([]);
   let loading = $state(true);
@@ -181,23 +183,40 @@
     regenConfirmText = '';
   }
 
+  let regenBusy = $state(false);
+
   async function handleRegenerateKey() {
-    if (regenConfirmText !== 'REGENERATE') return;
+    if (regenConfirmText !== 'REGENERATE' || regenBusy) return;
+    // Pin the target and signed-in account: the dialog can change while waiting.
+    const targetId = regenUserId;
+    const selfId = getUser()?.id;
+    const epoch = getAccountEpoch();
+    const isSelf = !!selfId && targetId === selfId;
+    // Rotating your own key: close the chat connection first, so the server
+    // dropping the old key can't sign this tab out before the new key arrives.
+    if (isSelf) ws.disconnect();
+    regenBusy = true;
     try {
-      const result = await regenerateApiKey(regenUserId);
+      const result = await regenerateApiKey(targetId);
+      if (epoch !== getAccountEpoch()) return; // signed out meanwhile: don't show or store it
       newApiKey = result.api_key;
-      newApiKeyUserId = regenUserId;
-      // If regenerating own key, update localStorage so we don't get locked out
-      const currentUser = getUser();
-      if (currentUser && regenUserId === currentUser.id) {
+      newApiKeyUserId = targetId;
+      if (isSelf && getUser()?.id === selfId) {
         setApiKey(result.api_key);
+        rebindAccountKey(result.api_key);
       }
-      regenUserId = '';
-      regenConfirmText = '';
+      if (regenUserId === targetId) {
+        regenUserId = '';
+        regenConfirmText = '';
+      }
     } catch (e: any) {
       error = e.message;
+    } finally {
+      regenBusy = false;
+      if (isSelf) ws.connect().catch(() => { /* a refused key signs the user out */ });
     }
   }
+
 
   async function handleLinkSender() {
     if (!linkUserId || !linkSenderId.trim()) return;
@@ -481,7 +500,7 @@
 
   <!-- Regenerate Key Modal -->
   {#if regenUserId}
-    <div class="modal-overlay" onclick={() => regenUserId = ''} role="presentation">
+    <div class="modal-overlay" onclick={() => { if (!regenBusy) regenUserId = ''; }} role="presentation">
       <div class="modal card" onclick={(e) => e.stopPropagation()} role="dialog">
         <h2 class="modal-title">Regenerate API Key</h2>
         <div class="warning-box">
@@ -492,8 +511,8 @@
           <input class="input" type="text" bind:value={regenConfirmText} placeholder="REGENERATE" autocomplete="off" />
         </div>
         <div class="modal-actions">
-          <button class="btn" onclick={() => regenUserId = ''}>Cancel</button>
-          <button class="btn btn-danger" onclick={handleRegenerateKey} disabled={regenConfirmText !== 'REGENERATE'}>Regenerate Key</button>
+          <button class="btn" onclick={() => regenUserId = ''} disabled={regenBusy}>Cancel</button>
+          <button class="btn btn-danger" onclick={handleRegenerateKey} disabled={regenConfirmText !== 'REGENERATE' || regenBusy}>Regenerate Key</button>
         </div>
       </div>
     </div>

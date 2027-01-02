@@ -8,11 +8,14 @@
  */
 import { sanitizeInput, detectPromptInjection, prefixInjectionWarning, type InjectionResult } from '@agw/security';
 import { WEBCHAT_NOTE_SEPARATOR } from '../constants.js';
-import { prepareWebchatMedia, type WebchatImage } from './webchat-uploads.js';
+import { prepareWebchatMedia, type WebchatImage, type WebchatMedia } from './webchat-uploads.js';
+
+/** Files the message could not use, for the caller to refuse before screening matters. */
+type Rejected = WebchatMedia['rejected'];
 
 export type ScreenedWebTurn =
-  | { blocked: true; injection: InjectionResult }
-  | { blocked: false; injection: InjectionResult; text: string; images: WebchatImage[] };
+  | { blocked: true; injection: InjectionResult; rejected: Rejected }
+  | { blocked: false; injection: InjectionResult; text: string; images: WebchatImage[]; rejected: Rejected };
 
 /**
  * Notes and the already sanitized user text, joined in order and screened as
@@ -41,6 +44,6 @@ export async function prepareScreenedWebTurn(
 ): Promise<ScreenedWebTurn> {
   const media = await prepareWebchatMedia(workspace, userId, rawImages, rawFiles);
   const { injection, text } = screenWebText(media.notes, userText);
-  if (injection.maxSeverity === 'block') return { blocked: true, injection };
-  return { blocked: false, injection, text, images: media.images };
+  if (injection.maxSeverity === 'block') return { blocked: true, injection, rejected: media.rejected };
+  return { blocked: false, injection, text, images: media.images, rejected: media.rejected };
 }

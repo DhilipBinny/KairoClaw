@@ -1,5 +1,6 @@
 export {
   sanitizeInput,
+  INPUT_MAX_LENGTH,
   detectPromptInjection,
   prefixInjectionWarning,
   type InjectionSeverity,

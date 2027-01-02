@@ -1,4 +1,6 @@
 <script lang="ts">
+  import { API_KEY_STORAGE_KEY } from '$lib/constants';
+
   const downloadUrl = '/api/v1/admin/extension';
 
   let downloading = $state(false);
@@ -6,7 +8,7 @@
   async function handleDownload() {
     downloading = true;
     try {
-      const token = localStorage.getItem('agw_api_key') || '';
+      const token = localStorage.getItem(API_KEY_STORAGE_KEY) || '';
       const res = await fetch(downloadUrl, { headers: { Authorization: `Bearer ${token}` } });
       if (!res.ok) throw new Error('Download failed');
       const blob = await res.blob();

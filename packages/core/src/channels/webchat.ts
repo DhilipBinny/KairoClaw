@@ -18,45 +18,51 @@ import { SessionRepository } from '../db/repositories/session.js';
 import { MessageRepository } from '../db/repositories/message.js';
 import { sessionTitle } from '../agent/session-title.js';
 import { SESSION_TITLE_MAX_CHARS } from '../constants.js';
-import { findUserByApiKey } from '../auth/keys.js';
+import { resolveWebchatKey, revalidateWebchatUser, parseFrame, type WebchatKeyResult } from './webchat-identity.js';
 import { createModuleLogger, withTraceIdAsync, getTraceId } from '../observability/logger.js';
-import { sanitizeInput } from '@agw/security';
+import { sanitizeInput, INPUT_MAX_LENGTH } from '@agw/security';
 import { getModelShortName, shouldShowModelIndicator } from './utils.js';
 import { prepareScreenedWebTurn } from './webchat-screening.js';
-import { WEBCHAT_CLIENT_MSG_ID_RE, WEBCHAT_INPUT_REJECTED } from '../constants.js';
 import { visibleHistory } from './webchat-history.js';
+import {
+  WEBCHAT_ACCOUNT_CHANGED_MESSAGE,
+  WEBCHAT_ACCOUNT_INVALID_MESSAGE,
+  WEBCHAT_TEMPORARY_FAILURE_MESSAGE,
+  WEBCHAT_CONNECTION_CLOSED_MESSAGE,
+  WS_CLOSE_INTERNAL_ERROR,
+  WS_CLOSE_POLICY_VIOLATION,
+  WEB_SELECTION_MISMATCH_MESSAGE,
+  WEBCHAT_CLIENT_MSG_ID_RE,
+  WEBCHAT_INPUT_REJECTED,
+  WEBCHAT_FILE_ONLY_PROMPT,
+  WEBCHAT_FILES_REJECTED_MESSAGE,
+  WEBCHAT_ATTACHMENTS_MAX,
+  WEBCHAT_IMAGES_MAX,
+  WEBCHAT_ATTACHMENT_MAX_BYTES,
+  WEBCHAT_IMAGE_BYTES_TOTAL_MAX,
+  REPLAY_IMAGE_MAX_BYTES,
+  WEB_SELECTION_READ_ONLY_MESSAGE,
+} from '../constants.js';
 
 const log = createModuleLogger('channel.web');
+
+/** Limits the browser checks before sending; the server enforces them regardless. */
+const WEBCHAT_LIMITS = {
+  textMaxChars: INPUT_MAX_LENGTH,
+  attachmentsMax: WEBCHAT_ATTACHMENTS_MAX,
+  imagesMax: WEBCHAT_IMAGES_MAX,
+  attachmentMaxBytes: WEBCHAT_ATTACHMENT_MAX_BYTES,
+  imageBytesTotalMax: WEBCHAT_IMAGE_BYTES_TOTAL_MAX,
+  imageMaxBytes: REPLAY_IMAGE_MAX_BYTES,
+};
 
 // ─── Connected client tracking ──────────────────────────────
 
 const clients = new Map<WebSocket, { sessionKey: string; clientId: string; role: string }>();
 
-// ─── Per-user session scoping (#178) ────────────────────────
-// A web session id is namespaced by the connected client's identity so two
-// users can never share the same conversation/context. `clientId` is the
-// authenticated user's UUID (API-key auth) or a unique per-connection id
-// (gateway-token / unauthenticated mode) — neither contains a colon, and
-// `sessionKey` is validated to contain no colon, so the three parts are
-// unambiguous.
-
-/** Build the user-scoped chat_id for a web session. */
-export function webChatId(clientId: string, sessionKey: string): string {
-  return `web:${clientId}:${sessionKey}`;
-}
-
-/**
- * Derive the bare session key from a web chat_id, mirroring the UI's
- * sessionKeyFromChatId. Handles the scoped `web:<clientId>:<key>` form and the
- * legacy `web:<key>` form. Used so list responses never surface the clientId
- * segment as the session key.
- */
-export function sessionKeyFromWebChatId(chatId: string | null | undefined): string {
-  if (!chatId || !chatId.startsWith('web:')) return chatId || '';
-  const rest = chatId.slice(4);
-  const colon = rest.indexOf(':');
-  return colon >= 0 ? rest.slice(colon + 1) : rest;
-}
+// Per-user session scoping helpers live in webchat-session.ts (re-exported for existing callers).
+export { webChatId, sessionKeyFromWebChatId, isValidSessionKey, ownsWebSession } from './webchat-session.js';
+import { webChatId, sessionKeyFromWebChatId, isValidSessionKey, ownsWebSession, resolveWebSelection } from './webchat-session.js';
 
 /**
  * The client's correlation id for one send, as an object to spread into the
@@ -66,28 +72,6 @@ export function clientMsgIdField(raw: unknown): { clientMsgId?: string } {
   return typeof raw === 'string' && WEBCHAT_CLIENT_MSG_ID_RE.test(raw) ? { clientMsgId: raw } : {};
 }
 
-/** A session key must be a simple token (no colons — it is a chat_id segment). */
-export function isValidSessionKey(key: string): boolean {
-  return /^[A-Za-z0-9_-]{1,200}$/.test(key);
-}
-
-/**
- * Whether `clientId`/`clientRole` may access a stored web session.
- * - admin: any session.
- * - user-owned session (session.user_id set): only its owner.
- * - null-owner session (anonymous / gateway-token): only if its chat_id is in
- *   this client's namespace. This closes the leak where null-owner sessions
- *   were treated as world-readable.
- */
-export function ownsWebSession(
-  session: { user_id?: string | null; chat_id?: string | null },
-  clientId: string,
-  clientRole: string,
-): boolean {
-  if (clientRole === 'admin') return true;
-  if (session.user_id) return session.user_id === clientId;
-  return !!session.chat_id && session.chat_id.startsWith(`web:${clientId}:`);
-}
 const MAX_WS_CONNECTIONS = 50;
 
 export interface WebClientMeta { sessionKey: string; clientId: string; role: string }
@@ -186,6 +170,8 @@ export interface WebchatPluginOptions {
   config: GatewayConfig;
   runner: AgentRunner;
   secretsStore?: { get: (ns: string, key: string) => string | undefined };
+  /** Tenant the agent runner serves. Accounts of any other tenant are refused. */
+  tenantId?: string;
 }
 
 /**
@@ -193,7 +179,7 @@ export interface WebchatPluginOptions {
  */
 export const webchatPlugin: FastifyPluginAsync<WebchatPluginOptions> = async (app, opts) => {
   const { db, config, runner, secretsStore } = opts;
-  const tenantId = (config as unknown as Record<string, unknown>).tenantId as string || 'default';
+  const tenantId = opts.tenantId || (config as unknown as Record<string, unknown>).tenantId as string || 'default';
   const queue = new AgentQueue();
   const sessionRepo = new SessionRepository(db);
   const messageRepo = new MessageRepository(db);
@@ -209,6 +195,16 @@ export const webchatPlugin: FastifyPluginAsync<WebchatPluginOptions> = async (ap
     const gatewayToken = secretsStore?.get('gateway', 'token') || config.gateway.token;
     let authenticated = !gatewayToken;
     let userResolved = false; // track if we've resolved the user identity
+    // Set by the first successful auth frame. After that the socket keeps its
+    // account: switching accounts needs a new connection.
+    let identityFixed = false;
+    // Hash of the key this socket signed in with; a rotated key ends the socket.
+    let credentialHash: string | null = null;
+    // Set on close so pending handlers never restore or run work for this socket.
+    let closed = false;
+    // Auth frames settle in the order received, and every other frame waits
+    // for the auth in front of it.
+    let authChain: Promise<void> = Promise.resolve();
     if (!gatewayToken) {
       log.warn({ category: 'auth' }, 'No gateway token configured — WebChat is unauthenticated');
     }
@@ -219,7 +215,16 @@ export const webchatPlugin: FastifyPluginAsync<WebchatPluginOptions> = async (ap
     let clientRole: 'admin' | 'user' = 'user'; // resolved during auth
     let authAttempts = 0;
     let lastActivity = Date.now();
-    let boundSessionKey: string | null = null; // set on first chat.send, immutable after
+    // Conversation this connection sends to: chosen by chat.select, or by the
+    // first chat.send for clients that never select.
+    let boundSessionKey: string | null = null;
+    // The selected conversation can be read but not continued (see resolveWebSelection).
+    let viewReadOnly = false;
+    // Only the latest chat.select may change the binding. Numbered when the
+    // frame arrives, so a slow check of an earlier selection can't win.
+    let selectSeq = 0;
+    // Once a client selects, history is read only for what it selected.
+    let selectsConversations = false;
     // In-flight agent runs for THIS connection, keyed by runId, so a chat.stop
     // (or disconnect) can cancel them (#181).
     const activeRuns = new Map<string, AbortController>();
@@ -239,16 +244,19 @@ export const webchatPlugin: FastifyPluginAsync<WebchatPluginOptions> = async (ap
       // Check idle timeout
       if (Date.now() - lastActivity > IDLE_TIMEOUT) {
         log.debug({ clientId }, 'WebSocket idle timeout — disconnecting');
-        clients.delete(socket);
+        retire();
         socket.close(1000, 'Idle timeout');
         return;
       }
       if (!isAlive) {
-        clients.delete(socket);
+        retire();
         socket.terminate();
         return;
       }
       isAlive = false;
+      // Idle sockets still receive pushes: drop them soon after their account
+      // is deactivated, moved, demoted or its key rotated.
+      void accountStillValid().catch(failClosed);
       try {
         socket.ping();
       } catch {
@@ -268,62 +276,212 @@ export const webchatPlugin: FastifyPluginAsync<WebchatPluginOptions> = async (ap
       }
     }
 
-    // ── Message handler ──────────────────────────
-    socket.on('message', async (raw: Buffer | string) => {
-      lastActivity = Date.now();
-      let msg: Record<string, unknown>;
+    /** Stop serving this socket at once: no pushes, no new or running turns. */
+    function retire(): void {
+      closed = true;
+      clients.delete(socket);
+      for (const ac of activeRuns.values()) ac.abort();
+      activeRuns.clear();
+    }
+
+    /** Drop the connection: its account can no longer be used here. */
+    function closeForAccount(message: string): void {
+      safeSend({ type: 'auth.error', message });
+      retire();
+      socket.close(WS_CLOSE_POLICY_VIOLATION, message);
+    }
+
+    /**
+     * Refuse a presented key. In open mode the socket is already usable as
+     * anonymous, so close it rather than let later frames run that way.
+     */
+    function refuseKey(message: string): void {
+      if (authenticated) closeForAccount(message);
+      else safeSend({ type: 'auth.error', message });
+    }
+
+    /** An auth lookup or revalidation failed: refuse to go on without knowing who this is. */
+    function failClosed(err: unknown): void {
+      log.error({ err: err instanceof Error ? err.message : String(err), clientId }, 'WebChat account check failed');
+      safeSend({ type: 'error', message: WEBCHAT_TEMPORARY_FAILURE_MESSAGE });
+      retire();
+      socket.close(WS_CLOSE_INTERNAL_ERROR, WEBCHAT_TEMPORARY_FAILURE_MESSAGE);
+    }
+
+    /**
+     * Whether a presented credential is acceptable without a personal account:
+     * the gateway token, or no key at all when no gateway token is configured.
+     */
+    function anonymousCredentialValid(token: string | undefined): boolean {
+      return token ? safeTokenCompare(token, gatewayToken) : !gatewayToken;
+    }
+
+    /** A repeated auth frame may only confirm the account already bound. */
+    function confirmSameAccount(key: WebchatKeyResult, token: string | undefined): void {
+      // The same account with a replaced key is not "the same": this socket is
+      // bound to the old key and must reconnect with the new one.
+      const same = userResolved
+        ? key.kind === 'user' && key.id === clientId && key.credentialHash === credentialHash
+        : key.kind === 'unknown' && anonymousCredentialValid(token);
+      if (same) safeSend({ type: 'auth.ok', limits: WEBCHAT_LIMITS });
+      else closeForAccount(WEBCHAT_ACCOUNT_CHANGED_MESSAGE);
+    }
+
+    /** Re-check a signed-in account before account-bound work, picking up role changes. */
+    async function accountStillValid(): Promise<boolean> {
+      if (!userResolved || closed) return !closed;
+      const role = await revalidateWebchatUser(db, clientId, tenantId, credentialHash);
+      if (!role) {
+        closeForAccount(WEBCHAT_ACCOUNT_INVALID_MESSAGE);
+        return false;
+      }
+      if (role !== clientRole) {
+        clientRole = role;
+        const meta = clients.get(socket);
+        if (meta) clients.set(socket, { ...meta, role });
+      }
+      return true;
+    }
+
+    /**
+     * Last check before a queued turn runs: the socket must still be open and
+     * its account valid. Throws to skip the turn; a failed lookup closes the
+     * socket without passing database details to the client.
+     */
+    async function admitQueuedTurn(signal: AbortSignal): Promise<void> {
+      let valid: boolean;
       try {
-        msg = JSON.parse(typeof raw === 'string' ? raw : raw.toString()) as Record<string, unknown>;
-      } catch {
-        safeSend({ type: 'error', message: 'Invalid JSON' });
+        valid = await accountStillValid();
+      } catch (err) {
+        failClosed(err);
+        throw new Error(WEBCHAT_TEMPORARY_FAILURE_MESSAGE);
+      }
+      // Re-read after the await: teardown may have happened meanwhile.
+      if (!valid || closed || signal.aborted || socket.readyState !== 1) {
+        throw new Error(WEBCHAT_CONNECTION_CLOSED_MESSAGE);
+      }
+    }
+
+    /** Switch the conversation this connection sends to (chat.select). */
+    async function handleSelect(msg: Record<string, unknown>, seq: number, requestId: string): Promise<void> {
+      const selectionId = typeof msg.selectionId === 'string' ? msg.selectionId : null;
+      selectsConversations = true;
+      let result: Awaited<ReturnType<typeof resolveWebSelection>>;
+      try {
+        result = await resolveWebSelection(sessionRepo, {
+          tenantId, clientId, clientRole, sessionKey: msg.sessionKey, sessionId: msg.sessionId,
+        });
+      } catch (err) {
+        log.error({ err: err instanceof Error ? err.message : String(err), requestId }, 'WebChat selection failed');
+        result = { ok: false, message: WEBCHAT_TEMPORARY_FAILURE_MESSAGE };
+      }
+      // A newer selection or a close while we looked it up wins.
+      if (seq !== selectSeq || closed) return;
+      if (!result.ok) {
+        safeSend({ type: 'chat.select.error', selectionId, message: result.message, requestId });
         return;
       }
+      viewReadOnly = !result.writable;
+      boundSessionKey = result.writable ? result.sessionKey : null;
+      // Read-only views receive no run events; an empty routing key matches nothing.
+      const routingKey = result.writable ? `${clientId}:${result.sessionKey}` : '';
+      clients.set(socket, { sessionKey: routingKey, clientId, role: clientRole });
+      safeSend({
+        type: 'chat.selected',
+        selectionId,
+        sessionKey: result.sessionKey,
+        sessionId: result.sessionId,
+        writable: result.writable,
+        requestId,
+      });
+    }
 
-      // Auth message — resolve user identity from API key
-      if (msg.type === 'auth') {
-        if (authenticated && userResolved) {
-          safeSend({ type: 'auth.ok' });
-          return;
-        }
-        authAttempts++;
-        if (authAttempts > 5) {
-          safeSend({ type: 'auth.error', message: 'Too many auth attempts' });
-          socket.close(1008, 'Too many auth attempts');
-          return;
-        }
-        const token = msg.token as string | undefined;
-        // Check against gateway token first
-        let authValid = authenticated || safeTokenCompare(token, gatewayToken);
-        // Always try to resolve user from API key — sets stable UUID for scoping
-        if (token) {
-          const user = await findUserByApiKey<{ id: string; active: number; role: string; api_key_hash?: string | null }>(db, token);
-          if (user) {
-            if (!user.active) {
-              safeSend({ type: 'auth.error', message: 'Account deactivated' });
-              return;
-            }
-            authValid = true;
-            clientId = user.id;
-            clientRole = user.role === 'admin' ? 'admin' : 'user';
-            userResolved = true;
-          }
-        }
-        if (authValid) {
-          authenticated = true;
-          clients.set(socket, { sessionKey: 'main', clientId, role: clientRole });
-          safeSend({ type: 'auth.ok' });
-          log.info({ clientId, clientRole }, 'WebChat client authenticated');
-        } else {
-          safeSend({ type: 'auth.error', message: 'Invalid token' });
-        }
+    /** Send a conversation's stored messages (chat.history). */
+    async function handleHistory(msg: Record<string, unknown>, historyId: string | undefined, requestId: string): Promise<void> {
+      const sessionKey = (msg.sessionKey as string) || 'main';
+      const sessionId = typeof msg.sessionId === 'string' ? msg.sessionId : undefined;
+      // Keyed lookups (indexed) — by ID first, then by the user-scoped
+      // chatId. The previous 500-session scan missed sessions past the cap
+      // and returned empty history for them (#186).
+      let session = sessionId
+        ? await sessionRepo.getById(sessionId, tenantId)
+        : await sessionRepo.findByChat(tenantId, 'web', webChatId(clientId, sessionKey));
+      // Also try matching by session ID passed as sessionKey (older
+      // clients only: a selecting client names the exact session it wants).
+      if (!session && !selectsConversations) {
+        session = await sessionRepo.getById(sessionKey, tenantId);
+      }
+      // Restrict to web sessions (the old code filtered channel === 'web').
+      if (session && session.channel !== 'web') session = undefined;
+      // Ownership check: only return a session this client actually owns.
+      // Applied uniformly so a missing session and a forbidden session are
+      // indistinguishable (no existence oracle), and null-owner sessions
+      // are scoped by chatId namespace rather than treated as public.
+      if (!session || !ownsWebSession(session, clientId, clientRole)) {
+        // Missing and forbidden look the same; `found: false` lets the
+        // browser tell a new chat from one that is gone.
+        safeSend({ type: 'chat.history.result', sessionKey, historyId, found: false, messages: [], requestId });
         return;
       }
+      const limit = (msg.limit as number) || 50;
+      const rows = await messageRepo.listBySession(session.id);
+      // Display projection (see webchat-history.ts): reloaded history
+      // matches what was shown live, including attachment-only replies.
+      const messages = visibleHistory(rows, limit).map((m) => ({
+        role: m.role,
+        content: m.content?.slice(0, 5000),
+        metadata: m.metadata ?? undefined,
+      }));
+      safeSend({ type: 'chat.history.result', sessionKey, sessionId: session.id, historyId, messages, requestId });
+    }
 
+    // ── Message handler ──────────────────────────
+    /** Resolve the key in an auth frame. The first success fixes the account. */
+    async function handleAuth(msg: Record<string, unknown>): Promise<void> {
+      if (closed) return;
+      authAttempts++;
+      if (authAttempts > 5) {
+        safeSend({ type: 'auth.error', message: 'Too many auth attempts' });
+        socket.close(WS_CLOSE_POLICY_VIOLATION, 'Too many auth attempts');
+        return;
+      }
+      const token = typeof msg.token === 'string' ? msg.token : undefined;
+      const key = token ? await resolveWebchatKey(db, token, tenantId) : { kind: 'unknown' as const };
+      if (identityFixed) {
+        confirmSameAccount(key, token);
+        return;
+      }
+      if (key.kind === 'inactive') {
+        refuseKey('Account deactivated');
+        return;
+      }
+      if (key.kind === 'user') {
+        clientId = key.id;
+        clientRole = key.role;
+        credentialHash = key.credentialHash;
+        userResolved = true;
+      } else if (!anonymousCredentialValid(token)) {
+        refuseKey('Invalid token');
+        return;
+      }
+      if (closed) return;
+      authenticated = true;
+      identityFixed = true;
+      clients.set(socket, { sessionKey: 'main', clientId, role: clientRole });
+      safeSend({ type: 'auth.ok', limits: WEBCHAT_LIMITS });
+      log.info({ clientId, clientRole }, 'WebChat client authenticated');
+      return;
+    }
+
+    /** Any non-auth frame, once the auth frames in front of it have settled. */
+    async function handleFrame(msg: Record<string, unknown>, frameSelectSeq: number): Promise<void> {
+      if (closed) return;
       // Not authenticated and not an auth message
       if (!authenticated) {
         safeSend({ type: 'error', message: 'Not authenticated. Send { type: "auth", token: "..." }' });
         return;
       }
+      if (msg.type !== 'ping' && !(await accountStillValid())) return;
 
       await withTraceIdAsync(async () => {
       const requestId = getTraceId()!;
@@ -336,22 +494,26 @@ export const webchatPlugin: FastifyPluginAsync<WebchatPluginOptions> = async (ap
             // is being prepared must not mix two users' access in one turn.
             const senderId = clientId;
             const senderSignedIn = userResolved;
-            // Echoed on this send's ack and pre-run refusals so the client can match them.
-            const correlation = clientMsgIdField(msg.clientMsgId);
+            // Echoed on the acknowledgement and on any refusal, so the browser
+            // can settle exactly this message (restore its draft, unlock).
+            const { clientMsgId } = clientMsgIdField(msg.clientMsgId);
+            const refuse = (message: string, key?: string): void => {
+              safeSend({ type: 'chat.error', ...(key ? { sessionKey: key } : {}), clientMsgId, message, requestId });
+            };
             // Rate limit: max 30 chat messages per minute per connection
             const now = Date.now();
             while (chatTimestamps.length > 0 && chatTimestamps[0] < now - CHAT_RATE_WINDOW) {
               chatTimestamps.shift();
             }
             if (chatTimestamps.length >= CHAT_RATE_LIMIT) {
-              safeSend({ type: 'error', message: 'Rate limit exceeded — max 30 messages per minute', ...correlation });
+              refuse('Rate limit exceeded — max 30 messages per minute');
               return;
             }
             chatTimestamps.push(now);
 
             const sessionKey = (msg.sessionKey as string) || 'main';
             if (typeof sessionKey !== 'string' || !isValidSessionKey(sessionKey)) {
-              safeSend({ type: 'error', message: 'Invalid session key', ...correlation });
+              refuse('Invalid session key');
               return;
             }
 
@@ -362,33 +524,73 @@ export const webchatPlugin: FastifyPluginAsync<WebchatPluginOptions> = async (ap
             const scopedKey = `${senderId}:${sessionKey}`;
 
             // Bind this connection to the first sessionKey it uses
+            if (viewReadOnly) {
+              refuse(WEB_SELECTION_READ_ONLY_MESSAGE, sessionKey);
+              return;
+            }
             if (!boundSessionKey) {
               boundSessionKey = sessionKey;
             } else if (boundSessionKey !== sessionKey) {
-              safeSend({ type: 'error', message: 'Session key mismatch — reconnect to switch sessions', ...correlation });
+              refuse(WEB_SELECTION_MISMATCH_MESSAGE, sessionKey);
               return;
             }
             // Always refresh the broadcast-routing key from the LIVE clientId so
             // it can't go stale (e.g. after a mid-connection API-key re-auth that
             // upgrades the client identity).
-            clients.set(socket, { sessionKey: scopedKey, clientId: senderId, role: clientRole });
+            if (!closed) clients.set(socket, { sessionKey: scopedKey, clientId: senderId, role: clientRole });
             const rawText = typeof msg.text === 'string' ? msg.text.trim() : '';
-            if (!rawText) {
-              safeSend({ type: 'error', message: 'Empty message', ...correlation });
+            const hasFiles = Array.isArray(msg.files) && msg.files.length > 0;
+            if (!rawText && !hasFiles) {
+              refuse('Empty message', sessionKey);
               return;
             }
-            if (rawText.length > 100_000) {
-              safeSend({ type: 'error', message: 'Message too long (max 100KB)', ...correlation });
+            // Refused rather than cut, so what runs is what the user wrote. The
+            // bound applies after cleanup (normalization can lengthen text);
+            // the raw check keeps that cleanup cheap.
+            const tooLong = `Message too long (max ${INPUT_MAX_LENGTH.toLocaleString('en-US')} characters)`;
+            if (rawText.length > INPUT_MAX_LENGTH * 2) {
+              refuse(tooLong, sessionKey);
+              return;
+            }
+            const cleanText = rawText ? sanitizeInput(rawText, Number.MAX_SAFE_INTEGER).trim() : '';
+            if (cleanText.length > INPUT_MAX_LENGTH) {
+              refuse(tooLong, sessionKey);
+              return;
+            }
+            if (!cleanText && !hasFiles) {
+              refuse('Empty message', sessionKey);
               return;
             }
 
-            // Screen the user's text together with attachment previews: both are model input.
-            const turn = await prepareScreenedWebTurn(config.agent.workspace, senderSignedIn ? senderId : null, sanitizeInput(rawText), msg.images, msg.files);
+            // Load the sender's media and screen the user's text together with
+            // attachment previews: both are model input. A files-only message
+            // asks the model to look at them (no caption is shown).
+            let turn: Awaited<ReturnType<typeof prepareScreenedWebTurn>>;
+            try {
+              turn = await prepareScreenedWebTurn(
+                config.agent.workspace, senderSignedIn ? senderId : null,
+                cleanText || WEBCHAT_FILE_ONLY_PROMPT, msg.images, msg.files,
+              );
+            } catch (err) {
+              log.error({ err: err instanceof Error ? err.message : String(err), requestId }, 'WebChat attachment preparation failed');
+              refuse('Could not read the attached files', sessionKey);
+              return;
+            }
+            // Browsers that name their messages get every unusable file named
+            // back and nothing runs; older callers keep the inline notices.
+            if (clientMsgId && turn.rejected.length > 0) {
+              safeSend({
+                type: 'chat.error', sessionKey, clientMsgId, requestId,
+                message: WEBCHAT_FILES_REJECTED_MESSAGE,
+                rejected: turn.rejected,
+              });
+              return;
+            }
             if (turn.injection.suspicious) {
               log.warn({ patterns: turn.injection.patterns, severity: turn.injection.maxSeverity, requestId }, 'Prompt injection patterns detected (webchat)');
             }
             if (turn.blocked) {
-              safeSend({ type: 'error', error: WEBCHAT_INPUT_REJECTED, ...correlation });
+              refuse(WEBCHAT_INPUT_REJECTED, sessionKey);
               return;
             }
 
@@ -402,10 +604,13 @@ export const webchatPlugin: FastifyPluginAsync<WebchatPluginOptions> = async (ap
               ...(turn.images.length > 0 ? { images: turn.images } : {}),
             };
 
+            // The socket may have closed while the message was prepared; its
+            // close handler has already cancelled runs, so start none.
+            if (closed) return;
             const runId = crypto.randomUUID().slice(0, 8);
             const abort = new AbortController();
             activeRuns.set(runId, abort);
-            safeSend({ type: 'chat.ack', runId, requestId, ...correlation });
+            safeSend({ type: 'chat.ack', runId, sessionKey, clientMsgId, requestId });
 
             // Broadcast typing only to THIS client's connections on the
             // scoped session — never to another user sharing a sessionKey name.
@@ -415,8 +620,10 @@ export const webchatPlugin: FastifyPluginAsync<WebchatPluginOptions> = async (ap
               const showThinking = config.agent?.thinking?.showThinking?.web ?? true;
               // Serialize per SCOPED session (#178): two different users sharing
               // a sessionKey name (e.g. 'main') must not queue behind each other.
-              const result = await queue.enqueue(scopedKey, () =>
-                runner(inbound, {
+              const result = await queue.enqueue(scopedKey, async () => {
+                // Re-check at dequeue: the account may have changed while queued.
+                await admitQueuedTurn(abort.signal);
+                return runner(inbound, {
                   signal: abort.signal,
                   onDelta: (delta: string) => {
                     safeSend({
@@ -458,8 +665,8 @@ export const webchatPlugin: FastifyPluginAsync<WebchatPluginOptions> = async (ap
                       requestId,
                     });
                   },
-                }),
-              );
+                });
+              });
 
               safeSend({
                 type: 'chat.done',
@@ -467,6 +674,7 @@ export const webchatPlugin: FastifyPluginAsync<WebchatPluginOptions> = async (ap
                 sessionKey,
                 text: result.text || '',
                 usage: result.usage,
+                ...(result.sessionId ? { sessionId: result.sessionId } : {}),
                 ...(result.aborted ? { aborted: true } : {}),
                 ...(result.media && result.media.length > 0 ? { media: result.media.map((a: any) => ({ type: a.type, fileName: a.fileName, mimeType: a.mimeType, caption: a.caption })) } : {}),
                 ...(shouldShowModelIndicator(config.agent?.showModelIndicator?.web, result.userRole) && result.model
@@ -480,12 +688,19 @@ export const webchatPlugin: FastifyPluginAsync<WebchatPluginOptions> = async (ap
               safeSend({
                 type: 'chat.error',
                 runId,
+                sessionKey,
                 message: errMsg,
                 requestId,
               });
             } finally {
               activeRuns.delete(runId);
             }
+            break;
+          }
+
+          // ── Switch conversation ──────────────
+          case 'chat.select': {
+            await handleSelect(msg, frameSelectSeq, requestId);
             break;
           }
 
@@ -506,38 +721,13 @@ export const webchatPlugin: FastifyPluginAsync<WebchatPluginOptions> = async (ap
 
           // ── Chat history ─────────────────────
           case 'chat.history': {
-            const sessionKey = (msg.sessionKey as string) || 'main';
-            const sessionId = msg.sessionId as string | undefined;
-            // Keyed lookups (indexed) — by ID first, then by the user-scoped
-            // chatId. The previous 500-session scan missed sessions past the cap
-            // and returned empty history for them (#186).
-            let session = sessionId
-              ? await sessionRepo.getById(sessionId, tenantId)
-              : await sessionRepo.findByChat(tenantId, 'web', webChatId(clientId, sessionKey));
-            // Also try matching by session ID passed as sessionKey
-            if (!session) {
-              session = await sessionRepo.getById(sessionKey, tenantId);
+            const historyId = typeof msg.historyId === 'string' ? msg.historyId : undefined;
+            try {
+              await handleHistory(msg, historyId, requestId);
+            } catch (err) {
+              log.error({ err: err instanceof Error ? err.message : String(err), requestId }, 'WebChat history failed');
+              safeSend({ type: 'chat.history.result', sessionKey: msg.sessionKey, historyId, failed: true, messages: [], requestId });
             }
-            // Restrict to web sessions (the old code filtered channel === 'web').
-            if (session && session.channel !== 'web') session = undefined;
-            // Ownership check: only return a session this client actually owns.
-            // Applied uniformly so a missing session and a forbidden session are
-            // indistinguishable (no existence oracle), and null-owner sessions
-            // are scoped by chatId namespace rather than treated as public.
-            if (!session || !ownsWebSession(session, clientId, clientRole)) {
-              safeSend({ type: 'chat.history.result', sessionKey, messages: [], requestId });
-              break;
-            }
-            const limit = (msg.limit as number) || 50;
-            const rows = await messageRepo.listBySession(session.id);
-            // Display projection (see webchat-history.ts): reloaded history
-            // matches what was shown live, including attachment-only replies.
-            const messages = visibleHistory(rows, limit).map((m) => ({
-              role: m.role,
-              content: m.content?.slice(0, 5000),
-              metadata: m.metadata ?? undefined,
-            }));
-            safeSend({ type: 'chat.history.result', sessionKey, sessionId: session.id, messages, requestId });
             break;
           }
 
@@ -602,14 +792,34 @@ export const webchatPlugin: FastifyPluginAsync<WebchatPluginOptions> = async (ap
         log.error({ err: errMsg, type: msg.type, requestId }, 'WebChat message handler error');
         // Failures after chat.ack are reported as chat.error inside the run, so a
         // chat.send failure here is still pre-run and belongs to that send.
-        const correlation = msg.type === 'chat.send' ? clientMsgIdField(msg.clientMsgId) : {};
-        safeSend({ type: 'error', message: 'Internal server error', requestId, ...correlation });
+        // Sent as a refusal of that send, so the browser restores its draft.
+        if (msg.type === 'chat.send') {
+          safeSend({ type: 'chat.error', message: 'Internal server error', requestId, ...clientMsgIdField(msg.clientMsgId) });
+        } else {
+          safeSend({ type: 'error', message: 'Internal server error', requestId });
+        }
       }
       }); // withTraceIdAsync
+    }
+
+    socket.on('message', (raw: Buffer | string) => {
+      lastActivity = Date.now();
+      const msg = parseFrame(raw);
+      if (!msg) {
+        safeSend({ type: 'error', message: 'Invalid JSON' });
+        return;
+      }
+      if (msg.type === 'auth') {
+        authChain = authChain.then(() => handleAuth(msg)).catch(failClosed);
+        return;
+      }
+      const frameSelectSeq = msg.type === 'chat.select' ? ++selectSeq : selectSeq;
+      void authChain.then(() => handleFrame(msg, frameSelectSeq)).catch(failClosed);
     });
 
     // ── Cleanup ──────────────────────────────────
     socket.on('close', () => {
+      closed = true;
       clearInterval(keepalive);
       clients.delete(socket);
       // Cancel any in-flight runs so a disconnect doesn't keep burning tokens (#181).
@@ -625,8 +835,10 @@ export const webchatPlugin: FastifyPluginAsync<WebchatPluginOptions> = async (ap
 
     // ── Initial greeting ─────────────────────────
     if (authenticated) {
+      // Open mode: usable now, but a client holding a key should still send it
+      // and wait for the reply, which carries its account.
       clients.set(socket, { sessionKey: 'main', clientId, role: clientRole });
-      safeSend({ type: 'auth.ok' });
+      safeSend({ type: 'auth.ok', greeting: true, limits: WEBCHAT_LIMITS });
     } else {
       safeSend({ type: 'auth.required' });
     }
