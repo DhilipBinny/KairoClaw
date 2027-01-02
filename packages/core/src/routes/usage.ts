@@ -4,6 +4,9 @@ import { requireRole } from '../auth/middleware.js';
 import { getConfig, getDb, getTenantId } from './utils.js';
 import type { AuditService } from '../security/audit.js';
 import { priceUnpricedUsage } from '../usage/repricing.js';
+import { getDailyImageUsage, type DailyImageUsage } from '../image-generation/daily-usage.js';
+import type { DatabaseAdapter } from '../db/index.js';
+import type { GatewayConfig } from '@agw/types';
 import { createModuleLogger } from '../observability/logger.js';
 
 const log = createModuleLogger('usage');
@@ -14,6 +17,18 @@ export function usageDays(query: unknown): number {
   const raw = (query as Record<string, unknown> | undefined)?.days;
   const days = typeof raw === 'string' && /^\d+$/.test(raw) ? Number(raw) : USAGE_DAYS_DEFAULT;
   return days >= 1 && days <= USAGE_DAYS_MAX ? days : USAGE_DAYS_DEFAULT;
+}
+
+/** Today's image count for the account, or null (field omitted) if it cannot be read. */
+async function readImagesToday(
+  db: DatabaseAdapter, tenantId: string, userId: string, config: GatewayConfig,
+): Promise<DailyImageUsage | null> {
+  try {
+    return await getDailyImageUsage(db, tenantId, userId, config);
+  } catch (e: unknown) {
+    log.error({ err: e instanceof Error ? e.message : String(e) }, 'Failed to read today\'s image usage');
+    return null;
+  }
 }
 
 export const registerUsageRoutes: FastifyPluginAsync<{ auditService?: AuditService }> = async (app, opts) => {
@@ -55,7 +70,10 @@ export const registerUsageRoutes: FastifyPluginAsync<{ auditService?: AuditServi
       unpricedRequests: 0, byOperation: [], byModel: [], byDay: [],
     };
     const days = usageDays(request.query);
-    const repo = new UsageRepository(db);
-    return await repo.summarizeByUser(tenantId, userId, days);
+    const [summary, imagesToday] = await Promise.all([
+      new UsageRepository(db).summarizeByUser(tenantId, userId, days),
+      readImagesToday(db, tenantId, userId, getConfig(request)),
+    ]);
+    return imagesToday ? { ...summary, imagesToday } : summary;
   });
 };
