@@ -92,7 +92,7 @@ The core of KairoClaw — a multi-round agent that calls LLMs, executes tools, a
 | `/new` / `/reset` | Clear session messages |
 | `/status` | Show session stats (turns, tokens, model, compaction) |
 | `/compact` | Force context compaction |
-| `/model [provider/model \| auto]` | Show or switch this chat's model (`auto` returns it to routing or the primary). A linked account can change its own private chat; in a group only a linked admin can. An administrator force model overrides every choice |
+| `/model [provider/model \| auto]` | Show or switch this chat's model (`auto` returns it to routing or the primary). A linked account can change its own private chat; in a group only a linked admin can. The Model Choice setting decides which roles may choose at all (default: admins only). An administrator force model overrides every choice |
 | `/sessions` | In a private chat with a linked account: list your own recent sessions with channel, last activity and first message (up to 20; admins see everyone's on the Sessions page) |
 | `/help` | List commands |
 | `/stop` | Stop the reply running in this conversation, on every channel (it does not wait behind the reply) |
@@ -151,7 +151,7 @@ Built from workspace persona files, automatically loaded:
 
 ### Limitations
 - Smart model routing: rule-based + optional LLM classifier routes messages to fast/standard/powerful tiers
-- Model switching per chat with `/model` or the web chat's model picker; a switch applies from the next message
+- Model switching per chat with `/model` or the web chat's model picker; a switch applies from the next message. Admins decide who may switch (nobody, admins only, or admins and users)
 - Anthropic/OpenAI model APIs don't expose capabilities — relies on hardcoded + user overrides
 - No Google Gemini, Mistral, or other providers yet
 

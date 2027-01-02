@@ -11,32 +11,56 @@ import { ROUTING_TIER_MEMORY_MAX, ROUTING_TIER_MEMORY_TTL_MS } from '../constant
 interface Entry {
   tier: RoutingTier;
   at: number;
+  /** The tier was asked for inline (`@opus`), not chosen by routing rules. */
+  explicit: boolean;
 }
 
 export class RoutingTierMemory {
   private readonly entries = new Map<string, Entry>();
+  /** Bumped by `clearAll`, so a turn that started before it cannot store its tier after it. */
+  private currentGeneration = 0;
 
   constructor(
     private readonly maxEntries = ROUTING_TIER_MEMORY_MAX,
     private readonly ttlMs = ROUTING_TIER_MEMORY_TTL_MS,
   ) {}
 
-  /** Tier of the session's last completed turn, if recent enough. */
-  get(key: string, now = Date.now()): RoutingTier | undefined {
+  /** Stamp to pass to `set` from a turn, taken before the turn's routing. */
+  get generation(): number {
+    return this.currentGeneration;
+  }
+
+  /**
+   * Tier of the session's last completed turn, if recent enough. A tier asked
+   * for inline is only returned when `allowExplicit` (the sender may choose a
+   * model now), so it never carries on for someone who may not choose one.
+   */
+  get(key: string, now = Date.now(), opts: { allowExplicit?: boolean } = {}): RoutingTier | undefined {
     const entry = this.entries.get(key);
     if (!entry) return undefined;
     if (now - entry.at > this.ttlMs) {
       this.entries.delete(key);
       return undefined;
     }
+    if (entry.explicit && opts.allowExplicit === false) return undefined;
     return entry.tier;
   }
 
-  /** Remember a completed turn's tier. A forced model is never a task tier, so it clears the entry. */
-  set(key: string, tier: RoutingTier, now = Date.now()): void {
+  /** Whether the session's remembered tier was asked for inline (see `set`). */
+  isExplicit(key: string): boolean {
+    return this.entries.get(key)?.explicit ?? false;
+  }
+
+  /**
+   * Remember a completed turn's tier. A forced model is never a task tier, so
+   * it clears the entry. A turn stamped with an older `generation` (it started
+   * before `clearAll`) stores nothing.
+   */
+  set(key: string, tier: RoutingTier, now = Date.now(), opts: { explicit?: boolean; generation?: number } = {}): void {
+    if (opts.generation !== undefined && opts.generation !== this.currentGeneration) return;
     this.entries.delete(key);
     if (tier === 'forced') return;
-    this.entries.set(key, { tier, at: now });
+    this.entries.set(key, { tier, at: now, explicit: !!opts.explicit });
     if (this.entries.size > this.maxEntries) {
       // Maps iterate in insertion order and set() re-inserts, so the first key is the stalest.
       this.entries.delete(this.entries.keys().next().value!);
@@ -46,6 +70,12 @@ export class RoutingTierMemory {
   /** Forget a session's tier (conversation reset, or a turn that was not routed). */
   clear(key: string): void {
     this.entries.delete(key);
+  }
+
+  /** Forget every session's tier (who may choose a model changed, so an earlier explicit tier must not carry on). */
+  clearAll(): void {
+    this.entries.clear();
+    this.currentGeneration += 1;
   }
 
   get size(): number {

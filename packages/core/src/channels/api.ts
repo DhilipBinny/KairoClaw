@@ -8,14 +8,14 @@
  */
 
 import type { FastifyPluginAsync, FastifyRequest, FastifyReply } from 'fastify';
-import type { InboundMessage, ChatRequest, ChatResponse, MediaAttachment, AgentCallbacks, AgentResult } from '@agw/types';
+import type { InboundMessage, ChatRequest, ChatResponse, MediaAttachment, AgentCallbacks, AgentResult, GatewayConfig } from '@agw/types';
 import type { AuthUser } from '../auth/middleware.js';
 import type { AgentRunner } from './types.js';
 import { createModuleLogger, withTraceIdAsync, getTraceId } from '../observability/logger.js';
 import { sanitizeInput, detectPromptInjection, prefixInjectionWarning, INPUT_MAX_LENGTH } from '@agw/security';
 import { AgentQueue } from '../queue/index.js';
 import { API_MODEL_MAX_LENGTH, defaultApiChatId, resolveApiChatId } from './session-key.js';
-import { isStopCommand, NOTHING_TO_STOP_TEXT, STOP_REQUESTED_TEXT } from '@agw/agent-core';
+import { forcedModel, isStopCommand, MODEL_CHOICE_MANAGED_TEXT, NOTHING_TO_STOP_TEXT, roleMayChooseModel, STOP_REQUESTED_TEXT } from '@agw/agent-core';
 import { ActiveTurns, TurnCancellation } from './active-turns.js';
 
 const log = createModuleLogger('system');
@@ -106,6 +106,13 @@ export interface ChatApiOptions {
    * provider reachable). Without it, requests naming a model are refused.
    */
   isModelAvailable?: (model: string) => Promise<boolean>;
+  /**
+   * Why this account may not name `model` (see `modelChoiceRefusal`), with
+   * its current role, or null. Checked when the request reaches the front of
+   * its conversation's queue (so it keeps its place), before a stream opens or
+   * the agent runs. Without it, requests naming a model are refused.
+   */
+  checkModelChoice?: (user: AuthUser, model: string) => Promise<Refusal | null>;
   /** Running replies shared with other channels, so a typed /stop reaches them. */
   activeTurns?: ActiveTurns;
 }
@@ -121,8 +128,31 @@ interface ApiTurn {
   user: AuthUser;
 }
 
+/** Reply to a request naming a model the workspace's model choice setting does not let this account choose. */
+const MODEL_CHOICE_REFUSAL: Refusal = { status: 403, error: MODEL_CHOICE_MANAGED_TEXT };
+/** Reply to a request naming a model other than the administrator's fixed one. */
+const MODEL_FIXED_REFUSAL: Refusal = { status: 400, error: 'The administrator has fixed the model; a different one cannot be requested' };
+
+/**
+ * Why an account with `role` may not name `model` in a request: a different
+ * model than the administrator's fixed one (naming that one is fine), or a
+ * role the model choice setting does not allow. Null when it may.
+ */
+export function modelChoiceRefusal(config: GatewayConfig, role: string | undefined, model: string): Refusal | null {
+  const forced = forcedModel(config);
+  if (forced) return model === forced ? null : MODEL_FIXED_REFUSAL;
+  return roleMayChooseModel(config, role) ? null : MODEL_CHOICE_REFUSAL;
+}
+
+/** Why this request may not name its model, or null (also when it names none). */
+async function checkModelChoice(turn: ApiTurn, opts: ChatApiOptions): Promise<Refusal | null> {
+  const model = turn.inbound.requestedModel;
+  if (!model) return null;
+  return opts.checkModelChoice ? opts.checkModelChoice(turn.user, model) : MODEL_CHOICE_REFUSAL;
+}
+
 /** Why a queued request was refused when it reached the front. */
-interface Refusal {
+export interface Refusal {
   status: number;
   error: string;
 }
@@ -201,8 +231,11 @@ async function admitQueuedTurn(turn: ApiTurn, opts: ChatApiOptions): Promise<Ref
     return { status: 401, error: 'Unauthorized' };
   }
   const model = turn.inbound.requestedModel;
-  if (model && !(opts.isModelAvailable && await opts.isModelAvailable(model))) {
-    return { status: 400, error: 'Model not available' };
+  if (model) {
+    // The setting or the account's role may have changed while it waited.
+    const choice = await checkModelChoice(turn, opts);
+    if (choice) return choice;
+    if (!(opts.isModelAvailable && await opts.isModelAvailable(model))) return { status: 400, error: 'Model not available' };
   }
   return null;
 }

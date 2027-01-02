@@ -42,7 +42,7 @@ import { ProgressBus, ResultBudget, LoopDetector, ResultStorage } from '@agw/too
 import { backgroundTaskRegistry } from './agent/background-task-registry.js';
 import { SessionRepository } from './db/repositories/session.js';
 import { ensureScopeDir, migrateScopesToUserUUID, migrateToSharedDir, setTokenEstimatorLogger } from '@agw/memory-engine';
-import { setMessagesLogger, setPromptLogger, isModelUsable } from '@agw/agent-core';
+import { setMessagesLogger, setPromptLogger, isModelUsable, roleMayChooseModel } from '@agw/agent-core';
 import { CronScheduler } from './cron/scheduler.js';
 import { loadCronOutputHistory, saveCronOutput, createRecordThemeTool } from './cron/output-history.js';
 import { ALERT_TYPES } from '@agw/types';
@@ -90,6 +90,9 @@ import { registerBackgroundTaskRoutes } from './routes/background-tasks.js';
 import { registerAuditRoutes } from './routes/audit.js';
 import { registerMCPRoutes } from './routes/mcp.js';
 import { chatRoutes } from './routes/chat.js';
+import { modelChoiceRefusal } from './channels/api.js';
+import { routingTierMemory } from './agent/routing-memory.js';
+import { explicitModelChoiceRefusal } from './agent/private-actor.js';
 import { registerSandboxRoutes } from './routes/sandbox.js';
 import { registerDesktopRoutes } from './routes/desktop.js';
 import { registerWorkspaceRoutes } from './routes/workspace.js';
@@ -105,7 +108,7 @@ import { webchatPlugin } from './channels/webchat.js';
 import { ActiveTurns } from './channels/active-turns.js';
 import { checkExpectedModel, withModelChoice } from './channels/webchat-model.js';
 import { AuditService } from './security/audit.js';
-import { API_ACCOUNT_UNAVAILABLE_TEXT, WEBCHAT_MODEL_CHANGED_MESSAGE, CRON_CHAT_PREFIX, DAILY_INTERVAL_MS, IMAGE_GEN_TOOL_NAME, SQLITE_BACKUP_RETENTION, SQLITE_BACKUP_STARTUP_DELAY_MS } from './constants.js';
+import { API_ACCOUNT_UNAVAILABLE_TEXT, MODEL_CHOICE_CONFIG_PATH, WEBCHAT_MODEL_CHANGED_MESSAGE, CRON_CHAT_PREFIX, DAILY_INTERVAL_MS, IMAGE_GEN_TOOL_NAME, SQLITE_BACKUP_RETENTION, SQLITE_BACKUP_STARTUP_DELAY_MS } from './constants.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const monorepoRoot = path.resolve(__dirname, '..', '..', '..');
@@ -505,6 +508,16 @@ async function main(): Promise<void> {
       return { text: API_ACCOUNT_UNAVAILABLE_TEXT, error: true };
     }
 
+    // A model choice the sender may not make is refused before a session is
+    // created or an expired one's memory extraction starts (runAgent checks
+    // again for other callers).
+    const choicePrincipal = resolvePrincipal(inbound.channel, inbound.userId ? String(inbound.userId) : undefined, resolvedUser);
+    const choiceRefusal = explicitModelChoiceRefusal(config, { userId: validUserId, user: choicePrincipal ?? undefined }, inbound);
+    if (choiceRefusal) {
+      _agentLog.info({ channel: inbound.channel, category: 'routing' }, 'Model choice not allowed for this sender; turn refused');
+      return { text: choiceRefusal, error: true };
+    }
+
     // Derive scope key for memory isolation:
     // - Group chats → group scope (shared group memory)
     // - Individual chats → user scope (personal memory by UUID)
@@ -541,7 +554,9 @@ async function main(): Promise<void> {
     // Web turns run only on the model the sender's picker showed (changed in
     // another tab, or lost with an expired session, means refuse before spending).
     const expectation = checkExpectedModel(
-      inbound.expectedModel, sessionRow ?? null, validUserId, config, (prefix) => providerRegistry.hasProviderSync(prefix),
+      inbound.expectedModel, sessionRow ?? null,
+      { id: validUserId, mayChoose: roleMayChooseModel(config, resolvedUser?.role) },
+      config, (prefix) => providerRegistry.hasProviderSync(prefix),
     );
     if (!expectation.ok) {
       _agentLog.info({ channel: inbound.channel, category: 'routing' }, 'Refusing a turn whose shown model no longer matches the chat');
@@ -808,6 +823,8 @@ async function main(): Promise<void> {
   await server.register(registerSessionRoutes, { progressBus });
   // Config change handler — hot-reload channels when toggled via Settings UI
   const onConfigChange = async (dotPath: string, value: unknown) => {
+    // A short follow-up ("yes") must not inherit a tier someone may no longer choose.
+    if (dotPath === MODEL_CHOICE_CONFIG_PATH || dotPath === '*') routingTierMemory.clearAll();
     if (dotPath === 'channels.whatsapp.enabled') {
       if (value && !channelRegistry.whatsapp) {
         const waChannel = createWhatsAppChannel(config, db, tenantId, activeTurns);
@@ -977,6 +994,11 @@ async function main(): Promise<void> {
     isModelAvailable: async (model) => {
       await providerRegistry.ready();
       return isModelUsable(model, config, (prefix) => providerRegistry.hasProviderSync(prefix));
+    },
+    // The account's current role: it may have changed since the key was checked.
+    checkModelChoice: async (user, model) => {
+      const row = await db.get<{ role: string }>('SELECT role FROM users WHERE id = ?', [user.id]);
+      return modelChoiceRefusal(config, row?.role, model);
     },
   });
   await server.register(registerWorkspaceRoutes);

@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import type { GatewayConfig } from '@agw/types';
 import { IMAGE_PROVIDER_IDS, parseImageModelRef } from '@agw/provider-bridge';
+import { DEFAULT_MODEL_CHOICE, MODEL_CHOICE_MODES } from '@agw/agent-core';
 import {
   ALERT_GROUP_WAIT_MS, ALERT_COOLDOWN_CRITICAL_MS, ALERT_COOLDOWN_WARNING_MS,
   ALERT_REPEAT_CRITICAL_MS, ALERT_REPEAT_WARNING_MS, ALERT_RESOLUTION_DELAY_MS,
@@ -346,6 +347,8 @@ const agentSchema = z.object({
   contextInjection: withObjectDefault(contextInjectionSchema),
   routing: withObjectDefault(routingSchema),
   showModelIndicator: withObjectDefault(modelIndicatorSchema),
+  /** Who may choose a chat's model (see ModelChoiceMode in @agw/types). */
+  modelChoice: z.enum(MODEL_CHOICE_MODES).default(DEFAULT_MODEL_CHOICE),
   maxBackgroundTasks: z.number().int().min(1).default(10),
   budget: withObjectDefault(budgetSchema),
   piiRedaction: z.boolean().default(false),
@@ -606,6 +609,7 @@ export const configDefaults: GatewayConfig = {
       showThinking: { web: true, telegram: false, whatsapp: false },
     },
     showModelIndicator: { telegram: 'off', whatsapp: 'off', web: 'off' },
+    modelChoice: DEFAULT_MODEL_CHOICE,
     debug: { recordPrompt: false },
   },
   models: {

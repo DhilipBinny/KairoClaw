@@ -48,6 +48,17 @@ export const composerTooLongMessage = (max: number): string => `Message is too l
 
 /** Picker value meaning "no per-chat choice": routing or the primary model decides. */
 export const CHAT_MODEL_AUTO = 'auto';
+
+/** Setting path: who may choose a chat's model. */
+export const MODEL_CHOICE_PATH = 'agent.modelChoice';
+/** Its value when unset (matches the server default). */
+export const MODEL_CHOICE_DEFAULT = 'admin_only';
+/** Its choices, as the admin settings page lists them. */
+export const MODEL_CHOICE_OPTIONS: ReadonlyArray<{ value: string; label: string }> = [
+  { value: 'off', label: 'Nobody' },
+  { value: 'admin_only', label: 'Admins only' },
+  { value: 'all', label: 'Admins and users' },
+];
 /** Shown when a model change could not be sent. */
 export const CHAT_MODEL_NOT_SENT_MESSAGE = 'Could not change the model: not connected.';
 /** A model read unanswered this long stops holding back sending (the message then carries no model check). */

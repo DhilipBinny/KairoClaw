@@ -77,6 +77,10 @@ export interface SlashCommandContext {
    * it to the owner of a private chat and to a linked admin in a group.
    */
   canChangeModel?: boolean;
+  /** Whether the model choice setting lets this caller choose (see `roleMayChooseModel`). */
+  modelChoiceAllowed?: boolean;
+  /** Whether the setting still lets this chat's stored choice count. Default true. */
+  modelPinApplies?: boolean;
 }
 
 /** Result of a slash command. */
@@ -151,7 +155,7 @@ export async function handleSlashCommand(
     try {
       const result = context.compact
         ? await context.compact()
-        : await checkAndCompact(session.id, baseModel(selectModel(config, session.metadata, context.isProviderAvailable), config), messageStore, undefined, config, context.callLLM, context.tenantId);
+        : await checkAndCompact(session.id, baseModel(selectModel(config, session.metadata, context.isProviderAvailable, context.modelPinApplies ?? true), config), messageStore, undefined, config, context.callLLM, context.tenantId);
       if (result.compacted) {
         const methodLabel = result.method === 'soft-clean' ? 'Soft clean' : 'Compacted';
         return {
@@ -176,6 +180,8 @@ export async function handleSlashCommand(
       mutateMetadata: (id, mutate, opts) => sessionStore.mutateMetadata(id, mutate, opts),
       isProviderAvailable: context.isProviderAvailable,
       canChangeModel: context.canChangeModel,
+      choiceAllowed: context.modelChoiceAllowed,
+      pinApplies: context.modelPinApplies,
     });
   }
 
@@ -235,7 +241,7 @@ async function formatStatus(context: SlashCommandContext): Promise<string> {
   const { messageStore, config, session } = context;
   const messages = await messageStore.listBySession(session.id);
   const tokenEst = estimateMessageTokens(messages);
-  const selection = selectModel(config, session.metadata, context.isProviderAvailable);
+  const selection = selectModel(config, session.metadata, context.isProviderAvailable, context.modelPinApplies ?? true);
   const compaction = await needsCompaction(session.id, baseModel(selection, config), messageStore, config);
   const images = await readImageUsage(context);
   return (

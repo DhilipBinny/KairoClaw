@@ -56,6 +56,7 @@ async function startApp(validator: ((u: unknown) => Promise<boolean>) | null): P
     runner, tenantId: 'test-tenant', activeTurns: sharedTurns,
     ...(validator ? { isCredentialCurrent: validator } : {}),
     isModelAvailable: async () => true,
+    checkModelChoice: async () => null,
   });
   await instance.listen({ port: 0, host: '127.0.0.1' });
   return { app: instance, port: (instance.server.address() as AddressInfo).port };

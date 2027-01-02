@@ -4,6 +4,7 @@
   import type { ToolMeta, SandboxStatus } from '$lib/api';
   import { logout } from '$lib/stores/auth.svelte';
   import { goto } from '$app/navigation';
+  import { MODEL_CHOICE_DEFAULT, MODEL_CHOICE_OPTIONS, MODEL_CHOICE_PATH } from '$lib/constants';
   import { getTheme, setTheme } from '$lib/stores/theme.svelte';
   import type { Theme } from '$lib/stores/theme.svelte';
 
@@ -777,6 +778,48 @@
           </div>
         </div>
         {/each}
+      </div>
+    </div>
+
+    <!-- Model Choice -->
+    <div class="section">
+      <h2 class="section-title">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="color: var(--text-muted)">
+          <polyline points="6 9 12 15 18 9"></polyline>
+        </svg>
+        Model Choice
+      </h2>
+      <div class="card settings-card">
+        <div class="field-row">
+          <div class="field-info">
+            <label class="field-label" for="model-choice">Who can choose a chat's model?</label>
+            <span class="field-hint">
+              Covers the chat's model picker, <code>/model</code>, inline tiers such as <code>@opus</code> and the REST API's <code>model</code> field.
+              The choices are the configured primary model, fallback models and routing (fast and powerful) models; viewers and unlinked senders can never choose.
+              Chats of people who may not choose run on Auto (routing or the primary model), except a group whose model a linked admin set
+              and a model the administrator fixed in routing. Tightening this pauses choices already saved; loosening it again restores them.
+              Auto and fallback can still use any configured model, and budgets always apply.
+            </span>
+          </div>
+          <div class="field-control">
+            <select
+              id="model-choice"
+              class="select-input"
+              disabled={!!saving[MODEL_CHOICE_PATH]}
+              value={getVal(MODEL_CHOICE_PATH) || MODEL_CHOICE_DEFAULT}
+              onchange={(e) => saveField(MODEL_CHOICE_PATH, (e.target as HTMLSelectElement).value)}
+            >
+              {#each MODEL_CHOICE_OPTIONS as option (option.value)}
+                <option value={option.value}>{option.label}</option>
+              {/each}
+            </select>
+            {#if feedback[MODEL_CHOICE_PATH]?.msg}
+              <span class="field-feedback" class:ok={feedback[MODEL_CHOICE_PATH].ok} class:err={!feedback[MODEL_CHOICE_PATH].ok}>
+                {feedback[MODEL_CHOICE_PATH].msg}
+              </span>
+            {/if}
+          </div>
+        </div>
       </div>
     </div>
 

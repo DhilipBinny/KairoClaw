@@ -50,6 +50,8 @@ export {
   isProviderConfigured,
   selectModel,
   baseModel,
+  modelChoiceMode,
+  roleMayChooseModel,
 } from './model-selection.js';
 export { runModelCommand, describeSelection, type ModelCommandContext, type ModelCommandResult } from './model-command.js';
 export type { ModelSelection, ProviderAvailability } from './model-selection.js';
@@ -89,3 +91,4 @@ export type {
   AgentToolCallRecorder,
 } from './stores.js';
 export { COMPACTION_STOPPED_TEXT, NOTHING_TO_STOP_TEXT, SESSION_MODEL_OVERRIDE_KEY, STOP_REQUESTED_TEXT } from './constants.js';
+export { DEFAULT_MODEL_CHOICE, MODEL_CHOICE_MANAGED_TEXT, MODEL_CHOICE_MODES } from './constants.js';
