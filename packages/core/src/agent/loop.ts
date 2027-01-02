@@ -41,12 +41,13 @@ import {
   rowToMessage,
   selectModel,
   forcedModel,
+  isModelUsable,
   hasModelOverridePrefix,
 } from '@agw/agent-core';
 import { checkAndCompact, compactSession, type CompactionResult } from './compaction.js';
 import { handleSlashCommand } from './slash-commands.js';
 import { derivePrivateActor, isForeignPrivateSession, mayChangeSessionModel } from './private-actor.js';
-import { IMAGE_GEN_TOOL_NAME, MAX_TOOL_RESULT_CHARS, MAX_TOTAL_TOOL_RESULTS, TOOL_LOOP_THRESHOLD, SESSION_RESET_INCOMPLETE_TEXT } from '../constants.js';
+import { IMAGE_GEN_TOOL_NAME, MAX_TOOL_RESULT_CHARS, MAX_TOTAL_TOOL_RESULTS, TOOL_LOOP_THRESHOLD, SESSION_RESET_INCOMPLETE_TEXT, REQUESTED_MODEL_UNAVAILABLE_TEXT } from '../constants.js';
 import { SubAgentRegistry } from './subagent-registry.js';
 import { authorizeAttachment } from '../media/reply-attachment.js';
 import { addHistoryMediaNotes, generatedMediaRef, mediaNote, saveUploadedImages, type MediaRef, type MediaScope } from './media-refs.js';
@@ -265,6 +266,12 @@ async function resolveModel(
     log.warn({ model: selection.staleOverride, category: 'routing' }, 'Chosen model unavailable; using Auto');
   }
   const routingOn = !!context.config.agent?.routing?.enabled;
+  // A model the API request named outranks inline tiers and the chat's choice
+  // (runAgent already refused the turn if it is no longer usable).
+  if (inbound.requestedModel) {
+    const text = routingOn && hasModelOverridePrefix(inbound.text) ? stripModelOverride(inbound.text) : inbound.text;
+    return { model: inbound.requestedModel, inbound: { ...inbound, text } };
+  }
   // An inline tier (@opus) outranks the chat's choice for this one message.
   if (selection.source === 'session' && !(routingOn && hasModelOverridePrefix(inbound.text))) {
     return { model: selection.model, inbound };
@@ -995,6 +1002,14 @@ export async function runAgent(
   const slash = await runSlashCommand(inboundParam, context, sessionRepo, baseLog);
   if (slash) return slash;
   if (!inboundParam.text.trim()) return { text: null };
+
+  // A model the API request named may have become unusable while it waited.
+  // Refuse rather than let routing or a stored choice pick a different (maybe costlier) one.
+  const requested = inboundParam.requestedModel;
+  if (requested && !context.model && !forcedModel(config) && !isModelUsable(requested, config, context.isProviderAvailable)) {
+    baseLog.warn({ model: requested, category: 'routing' }, 'Requested model no longer available; turn refused');
+    return { text: REQUESTED_MODEL_UNAVAILABLE_TEXT, error: true };
+  }
 
   // ── Model routing ───────────────────────────────────────
   const routing = await resolveModel(inboundParam, context);

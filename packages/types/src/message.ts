@@ -105,6 +105,12 @@ export interface InboundMessage {
    * one account's file content never enters another account's turn.
    */
   attachmentScope?: string;
+  /**
+   * Model the caller asked for on this one message. Set only by the REST API
+   * after checking it; the runner checks it again when the turn runs, and an
+   * administrator's force model still wins.
+   */
+  requestedModel?: string;
 }
 
 /** A quoted message attached to an inbound message. */

@@ -11,8 +11,15 @@ import { registerChatRoutes } from '../channels/api.js';
 export interface ChatRoutesOptions {
   runner: ChatApiOptions['runner'];
   tenantId: ChatApiOptions['tenantId'];
+  isCredentialCurrent?: ChatApiOptions['isCredentialCurrent'];
+  isModelAvailable?: ChatApiOptions['isModelAvailable'];
 }
 
 export const chatRoutes: FastifyPluginAsync<ChatRoutesOptions> = async (app, opts) => {
-  await app.register(registerChatRoutes, { runner: opts.runner, tenantId: opts.tenantId });
+  await app.register(registerChatRoutes, {
+    runner: opts.runner,
+    tenantId: opts.tenantId,
+    isCredentialCurrent: opts.isCredentialCurrent,
+    isModelAvailable: opts.isModelAvailable,
+  });
 };
