@@ -665,6 +665,10 @@ async function main(): Promise<void> {
     const turnCallLLM = createRecordingCaller(usageRecording, { ...turnUsage, defaultPurpose: 'chat' });
     const subagentCallLLM = createRecordingCaller(usageRecording, { ...turnUsage, defaultPurpose: 'subagent' });
 
+    // Model choice checks providers synchronously; wait for a complete list
+    // (first use, or a reinit after a settings change).
+    await providerRegistry.ready();
+
     try {
     const result = await runAgent(inbound, callbacks || {}, {
       db,

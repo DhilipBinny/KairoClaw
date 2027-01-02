@@ -92,7 +92,7 @@ The core of KairoClaw — a multi-round agent that calls LLMs, executes tools, a
 | `/new` / `/reset` | Clear session messages |
 | `/status` | Show session stats (turns, tokens, model, compaction) |
 | `/compact` | Force context compaction |
-| `/model provider/model` | Switch active model |
+| `/model [provider/model \| auto]` | Show or switch this chat's model (`auto` returns it to routing or the primary). A linked account can change its own private chat; in a group only a linked admin can. An administrator force model overrides every choice |
 | `/sessions` | In a private chat with a linked account: list your own recent sessions with channel, last activity and first message (up to 20; admins see everyone's on the Sessions page) |
 | `/help` | List commands |
 | `/stop` | Acknowledge stop (generation continues server-side) |

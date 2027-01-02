@@ -71,6 +71,6 @@ describe('/status daily image count', () => {
 
     const text = await runStatus({ userId: OWNER.id, user: OWNER }, inbound('telegram', 'telegram:111'));
 
-    expect([text?.includes('Images today'), text?.includes('- Model: test/model')]).toEqual([false, true]);
+    expect([text?.includes('Images today'), text?.includes('- Model: Auto (`test/model`)')]).toEqual([false, true]);
   });
 });

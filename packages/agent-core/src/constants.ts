@@ -16,3 +16,16 @@ export const SESSION_CHANNEL_LABELS: Readonly<Record<string, string>> = {
 
 /** Timezone used for `/sessions` dates when none is configured or it is invalid. */
 export const SESSION_LIST_FALLBACK_TIMEZONE = 'UTC';
+
+/** Session metadata field holding the model a conversation chose with `/model`. */
+export const SESSION_MODEL_OVERRIDE_KEY = 'model_override';
+
+/** `/model` argument that clears a conversation's choice and returns it to routing or the primary. */
+export const MODEL_AUTO_ARGUMENT = 'auto';
+
+/** Reply to a `/model` change from a caller the host does not let change this conversation's model. */
+export const MODEL_CHANGE_NOT_ALLOWED_TEXT =
+  'Only the chat owner can change the model here. In a group, only a linked admin account can.';
+
+/** Reply when a `/model` change could not be stored because the chat changed meanwhile. */
+export const MODEL_CHANGE_FAILED_TEXT = 'This chat changed while the model was being switched. Nothing was changed; try again.';
