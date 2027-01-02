@@ -24,6 +24,12 @@ export interface SessionLister {
   mutateMetadata(id: string, mutate: (meta: Record<string, unknown>) => void, opts?: { touch?: boolean }): Promise<unknown>;
 }
 
+/** Images charged to an account today (UTC), including calls in flight, and its daily limit. */
+export interface DailyImageCount {
+  count: number;
+  limit: number;
+}
+
 /** Context needed by slash command handlers. */
 /** One row of a `/sessions` reply, already limited to what the caller may see. */
 export interface SessionListEntry {
@@ -48,6 +54,12 @@ export interface SlashCommandContext {
    * tenant and the caller's account. Absent means `/sessions` is refused.
    */
   listVisibleSessions?: () => Promise<SessionListEntry[]>;
+  /**
+   * The verified private caller's image count today (UTC) against their daily
+   * limit, bound by the host. Absent (groups, scheduled and unlinked callers)
+   * or failing means `/status` leaves the line out.
+   */
+  imageUsageToday?: () => Promise<DailyImageCount | null>;
   /**
    * Host-provided compaction for `/compact`, carrying the database, memory
    * scope and session-memory coverage. Without it `/compact` runs a bare
@@ -99,23 +111,7 @@ export async function handleSlashCommand(
   }
 
   if (action === 'status') {
-    const messages = await messageStore.listBySession(session.id);
-    const tokenEst = estimateMessageTokens(messages);
-    const modelName = config.model?.primary || 'default';
-    const compaction = await needsCompaction(session.id, modelName, messageStore, config);
-    return {
-      text:
-        `**Session Status**\n` +
-        `- Key: ${session.channel}:${session.chat_id ?? 'main'}\n` +
-        `- Session: ${session.id.slice(0, 8)}\n` +
-        `- Turns: ${session.turns}\n` +
-        `- Messages: ${messages.length}\n` +
-        `- Tokens (est): ${tokenEst.toLocaleString()}\n` +
-        `- Tokens: ${(session.input_tokens || 0).toLocaleString()} in / ${(session.output_tokens || 0).toLocaleString()} out\n` +
-        `- Model: ${modelName}\n` +
-        `- Compaction: ${compaction.needed ? 'needed' : 'ok'}\n` +
-        `- Updated: ${session.updated_at}`,
-    };
+    return { text: await formatStatus(context) };
   }
 
   if (action === 'stop') {
@@ -220,5 +216,38 @@ function sessionDateFormat(timezone: string | undefined): Intl.DateTimeFormat {
     return new Intl.DateTimeFormat('en-GB', { ...options, timeZone: timezone || SESSION_LIST_FALLBACK_TIMEZONE });
   } catch {
     return new Intl.DateTimeFormat('en-GB', { ...options, timeZone: SESSION_LIST_FALLBACK_TIMEZONE });
+  }
+}
+
+/** Render the `/status` reply; the image line appears only when the host can read it. */
+async function formatStatus(context: SlashCommandContext): Promise<string> {
+  const { messageStore, config, session } = context;
+  const messages = await messageStore.listBySession(session.id);
+  const tokenEst = estimateMessageTokens(messages);
+  const modelName = config.model?.primary || 'default';
+  const compaction = await needsCompaction(session.id, modelName, messageStore, config);
+  const images = await readImageUsage(context);
+  return (
+    `**Session Status**\n` +
+    `- Key: ${session.channel}:${session.chat_id ?? 'main'}\n` +
+    `- Session: ${session.id.slice(0, 8)}\n` +
+    `- Turns: ${session.turns}\n` +
+    `- Messages: ${messages.length}\n` +
+    `- Tokens (est): ${tokenEst.toLocaleString()}\n` +
+    `- Tokens: ${(session.input_tokens || 0).toLocaleString()} in / ${(session.output_tokens || 0).toLocaleString()} out\n` +
+    `- Model: ${modelName}\n` +
+    `- Compaction: ${compaction.needed ? 'needed' : 'ok'}\n` +
+    (images ? `- Images today: ${images.count}/${images.limit} (UTC)\n` : '') +
+    `- Updated: ${session.updated_at}`
+  );
+}
+
+/** The host's image count, or null if it is not offered or the read fails (the host logs the cause). */
+async function readImageUsage(context: SlashCommandContext): Promise<DailyImageCount | null> {
+  if (!context.imageUsageToday) return null;
+  try {
+    return await context.imageUsageToday();
+  } catch {
+    return null;
   }
 }

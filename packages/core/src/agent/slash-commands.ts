@@ -14,6 +14,8 @@ import { MessageRepository } from '../db/repositories/message.js';
 import { SESSION_COMMAND_LIST_MAX, SESSION_COMMAND_TITLE_MAX_CHARS } from '../constants.js';
 import { sessionTitle } from './session-title.js';
 import { compactOnRequest } from './compaction.js';
+import { getDailyImageUsage } from '../image-generation/daily-usage.js';
+import { createModuleLogger } from '../observability/logger.js';
 import { invalidateSessionNotes, withSessionExtraction } from './session-memory.js';
 import {
   handleSlashCommand as _handleSlashCommand,
@@ -21,10 +23,13 @@ import {
   type CallLLMFn,
   type MessageStore,
   type SessionLister,
+  type DailyImageCount,
   type SessionListEntry,
 } from '@agw/agent-core';
 
 export type { CallLLMFn } from '@agw/agent-core';
+
+const log = createModuleLogger('system');
 
 /** Context needed by slash command handlers (backward-compatible). */
 export interface SlashCommandContext {
@@ -87,6 +92,23 @@ function boundSessionList(db: DatabaseAdapter, tenantId: string, actor: SessionA
 }
 
 /**
+ * Today's image count for the verified private caller only; undefined (line
+ * omitted) for groups, scheduled and unlinked callers. A failed read is logged
+ * and omitted so the rest of `/status` still renders.
+ */
+function boundImageUsage(db: DatabaseAdapter, tenantId: string, config: GatewayConfig, actor: SessionActor | null | undefined) {
+  if (!actor) return undefined;
+  return async (): Promise<DailyImageCount | null> => {
+    try {
+      return await getDailyImageUsage(db, tenantId, actor.id, config);
+    } catch (e: unknown) {
+      log.error({ err: e instanceof Error ? e.message : String(e) }, 'Failed to read today\'s image usage for /status');
+      return null;
+    }
+  };
+}
+
+/**
  * Parse and execute a slash command.
  *
  * @returns The command result, or `null` if the text is not a slash command.
@@ -106,6 +128,7 @@ export async function handleSlashCommand(
     userId,
     callLLM,
     listVisibleSessions: boundSessionList(db, tenantId, actor),
+    imageUsageToday: boundImageUsage(db, tenantId, config, actor),
     compact: () => compactOnRequest(session.id, config.model.primary, db, config, callLLM, tenantId, scopeKey),
   });
 }

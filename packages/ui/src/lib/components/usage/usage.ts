@@ -18,6 +18,17 @@ export interface UsageSummary {
   byOperation: OperationUsage[];
   byModel: ModelUsage[];
   byDay: DayUsage[];
+  /** Personal usage only: images charged today (UTC) against the daily limit. Absent from older servers. */
+  imagesToday?: ImagesToday;
+}
+
+/** Same count the image tool's daily limit enforces, including images still being generated. */
+export interface ImagesToday { count: number; limit: number }
+
+/** "3/10" for the daily image line, or null when the server did not send the count. */
+export function formatImagesToday(usage: Pick<UsageSummary, 'imagesToday'> | null): string | null {
+  const today = usage?.imagesToday;
+  return today ? `${today.count.toLocaleString()}/${today.limit.toLocaleString()}` : null;
 }
 
 export interface RepricingResult { priced: number; remaining: number; modelsNeedingPrice: string[]; withoutTokens: number }
