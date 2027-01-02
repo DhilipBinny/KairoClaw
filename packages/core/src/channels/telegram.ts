@@ -6,10 +6,9 @@
  * per-session request queuing.
  */
 
-import fs from 'node:fs';
 import path from 'node:path';
 import { Bot, InputFile } from 'grammy';
-import { PENDING_SEEN_CAP, PENDING_PENDING_CAP, REPLY_TEXT_CHUNK_MAX_CHARS } from '../constants.js';
+import { PENDING_SEEN_CAP, PENDING_PENDING_CAP, REPLY_TEXT_CHUNK_MAX_CHARS, TELEGRAM_IMAGE_DOCUMENT_EXTENSIONS } from '../constants.js';
 
 /** Telegram sendPhoto limit — images above this are sent as documents. */
 const PHOTO_SIZE_LIMIT = 10 * 1024 * 1024;
@@ -31,7 +30,32 @@ import { AgentQueue } from '../queue/index.js';
 import { splitMessage, appendModelIndicator, shouldShowModelIndicator, readBodyWithin } from './utils.js';
 import { markdownToTelegramHtml, thinkingToTelegramHtml } from './markdown.js';
 import { createModuleLogger, withTraceIdAsync } from '../observability/logger.js';
+import { resolveConversationScope } from '../agent/conversation-scope.js';
+import { safeInboundExtension, saveInboundMedia, type SavedAttachment } from '../media/scoped-dir.js';
 import { sanitizeInput, detectPromptInjection, prefixInjectionWarning } from '@agw/security';
+
+/** A message that passed the sender, group and mention checks, with the IDs its turn will carry. */
+interface AdmittedChat {
+  chatType: 'private' | 'group';
+  /** Prefixed chat ID, e.g. `telegram:-100123`. */
+  chatId: string;
+  senderId: string;
+  senderName: string;
+  /** Scope the message's file was saved in, when its text refers to a saved file. */
+  attachmentScope?: string;
+}
+
+/** An album image waiting to be fetched once the album is admitted. */
+interface PendingAlbumImage {
+  fileId: string;
+  mimeType: string;
+  filename?: string;
+}
+
+/** The admitted chat, carrying the scope of the file its text refers to when one was saved. */
+function withAttachment(chat: AdmittedChat, saved: SavedAttachment | null): AdmittedChat {
+  return saved ? { ...chat, attachmentScope: saved.scopeKey } : chat;
+}
 
 const log = createModuleLogger('channel.telegram');
 
@@ -136,7 +160,7 @@ class TelegramChannel implements Channel {
   // Media group buffering: Telegram sends album photos as separate events.
   // We buffer them by media_group_id and flush after a debounce window.
   private mediaGroupBuffer = new Map<string, {
-    images: Array<{ data: string; mimeType: string; filename?: string }>;
+    images: PendingAlbumImage[];
     caption: string;
     ctx: Context;
     /** The album item that replies to a message, if any; any item may carry it. */
@@ -154,16 +178,20 @@ class TelegramChannel implements Channel {
   }
 
   /**
-   * Buffer an image for a media group (album). When the debounce timer
-   * fires, all images are flushed as a single handleMessage call.
+   * Buffer an image for a media group (album) without fetching it. When the
+   * debounce timer fires, the album is admitted and its images fetched and
+   * handled as a single message.
    */
   private bufferMediaGroupImage(
     mediaGroupId: string,
     ctx: Context,
-    image: { data: string; mimeType: string; filename?: string },
+    image: PendingAlbumImage,
     caption: string,
   ): void {
-    const existing = this.mediaGroupBuffer.get(mediaGroupId);
+    // media_group_id is unique only within a chat, so an album is one sender's batch in one chat.
+    if (ctx.chat?.id === undefined || ctx.from?.id === undefined) return;
+    const key = `${ctx.chat.id}:${ctx.from.id}:${mediaGroupId}`;
+    const existing = this.mediaGroupBuffer.get(key);
     const replyMessage = ctx.message?.reply_to_message ? ctx.message : undefined;
     if (existing) {
       existing.images.push(image);
@@ -174,22 +202,38 @@ class TelegramChannel implements Channel {
       }
       existing.replyMessage ??= replyMessage;
       clearTimeout(existing.timer);
-      existing.timer = setTimeout(() => this.flushMediaGroup(mediaGroupId), TelegramChannel.MEDIA_GROUP_DEBOUNCE_MS);
+      existing.timer = setTimeout(() => this.flushMediaGroup(key), TelegramChannel.MEDIA_GROUP_DEBOUNCE_MS);
     } else {
-      const timer = setTimeout(() => this.flushMediaGroup(mediaGroupId), TelegramChannel.MEDIA_GROUP_DEBOUNCE_MS);
-      this.mediaGroupBuffer.set(mediaGroupId, { images: [image], caption, ctx, replyMessage, timer });
+      const timer = setTimeout(() => this.flushMediaGroup(key), TelegramChannel.MEDIA_GROUP_DEBOUNCE_MS);
+      this.mediaGroupBuffer.set(key, { images: [image], caption, ctx, replyMessage, timer });
     }
   }
 
-  private flushMediaGroup(mediaGroupId: string): void {
-    const group = this.mediaGroupBuffer.get(mediaGroupId);
+  /** Flush one buffered album, keyed by chat, sender and media group. */
+  private flushMediaGroup(key: string): void {
+    const group = this.mediaGroupBuffer.get(key);
     if (!group) return;
-    this.mediaGroupBuffer.delete(mediaGroupId);
-
-    const text = group.caption || `What's in ${group.images.length === 1 ? 'this image' : `these ${group.images.length} images`}?`;
-    this.handleMessage(group.ctx, text, group.images, group.replyMessage).catch((e) => {
-      log.error({ err: e instanceof Error ? e.message : String(e), mediaGroupId }, 'Failed to handle media group');
+    this.mediaGroupBuffer.delete(key);
+    this.handleMediaGroup(group).catch((e) => {
+      log.error({ err: e instanceof Error ? e.message : String(e) }, 'Failed to handle media group');
     });
+  }
+
+  /** Admit an album through its captioned item and reply, then fetch its images and handle it. */
+  private async handleMediaGroup(group: { images: PendingAlbumImage[]; caption: string; ctx: Context; replyMessage?: Message }): Promise<void> {
+    const chat = await this.admitChat(group.ctx, group.replyMessage);
+    if (!chat) return;
+    const images: Array<{ data: string; mimeType: string; filename?: string }> = [];
+    for (const item of group.images) {
+      const data = await this.downloadFileAsBase64(item.fileId);
+      if (data) images.push({ data, mimeType: item.mimeType, ...(item.filename ? { filename: item.filename } : {}) });
+    }
+    if (images.length === 0) {
+      await this.handleMessage(group.ctx, group.caption || '[Photo received but download failed]', undefined, group.replyMessage, chat);
+      return;
+    }
+    const text = group.caption || `What's in ${images.length === 1 ? 'this image' : `these ${images.length} images`}?`;
+    await this.handleMessage(group.ctx, text, images, group.replyMessage, chat);
   }
 
   async start(runner: AgentRunner): Promise<void> {
@@ -281,109 +325,10 @@ class TelegramChannel implements Channel {
     // ── Text messages ────────────────────────────
     this.bot.on('message:text', (ctx) => this.handleMessage(ctx));
 
-    // ── Photo messages ───────────────────────────
-    this.bot.on('message:photo', async (ctx) => {
-      const photo = ctx.message.photo;
-      if (!photo || photo.length === 0) return;
-      const largest = photo[photo.length - 1]!;
-      const imageData = await this.downloadFileAsBase64(largest.file_id);
-      const caption = ctx.message.caption || '';
-
-      if (imageData) {
-        const mediaGroupId = (ctx.message as { media_group_id?: string }).media_group_id;
-        if (mediaGroupId) {
-          this.bufferMediaGroupImage(mediaGroupId, ctx, { data: imageData, mimeType: 'image/jpeg' }, caption);
-          return;
-        }
-        const text = caption || "What's in this image?";
-        await this.handleMessage(ctx, text, [{ data: imageData, mimeType: 'image/jpeg' }]);
-      } else {
-        const localPath = await this.downloadFile(largest.file_id, 'photo.jpg', ctx.from?.id ? String(ctx.from.id) : undefined);
-        const workspace = this.config.agent.workspace;
-        const text = localPath
-          ? `[Image saved to ${path.relative(workspace, localPath)}] ${caption}`.trim()
-          : caption || '[Photo received but download failed]';
-        await this.handleMessage(ctx, text);
-      }
-    });
-
-    // ── Document messages ────────────────────────
-    this.bot.on('message:document', async (ctx) => {
-      const doc = ctx.message.document;
-      if (!doc) return;
-
-      // Check if the document is an image
-      const imageExts = ['.jpg', '.jpeg', '.png', '.gif', '.webp'];
-      const fileName = doc.file_name || '';
-      const ext = path.extname(fileName).toLowerCase();
-      const isImage = imageExts.includes(ext) || doc.mime_type?.startsWith('image/');
-
-      if (isImage) {
-        const imageData = await this.downloadFileAsBase64(doc.file_id);
-        const caption = ctx.message.caption || '';
-        if (imageData) {
-          const mimeType = doc.mime_type || `image/${ext.slice(1) || 'jpeg'}`;
-          const mediaGroupId = (ctx.message as { media_group_id?: string }).media_group_id;
-          if (mediaGroupId) {
-            this.bufferMediaGroupImage(mediaGroupId, ctx, { data: imageData, mimeType, filename: fileName }, caption);
-            return;
-          }
-          const text = caption || "What's in this image?";
-          await this.handleMessage(ctx, text, [{ data: imageData, mimeType, filename: fileName }]);
-          return;
-        }
-      }
-
-      // Non-image document or image download failed: save to disk
-      const localPath = await this.downloadFile(doc.file_id, doc.file_name || 'document', ctx.from?.id ? String(ctx.from.id) : undefined);
-      const caption = ctx.message.caption || '';
-      const workspace = this.config.agent.workspace;
-
-      if (!localPath) {
-        await this.handleMessage(ctx, caption || '[Document received but download failed]');
-        return;
-      }
-
-      // Generate smart file preview — small files inline, large files get metadata + sample
-      try {
-        const { generateFilePreview } = await import('../media/file-preview.js');
-        const preview = await generateFilePreview(localPath, doc.file_name || 'document');
-        const text = caption ? `${preview}\n\nUser message: ${caption}` : preview;
-        await this.handleMessage(ctx, text);
-      } catch {
-        const text = `[Document "${doc.file_name}" saved to ${path.relative(workspace, localPath)}] ${caption}`.trim();
-        await this.handleMessage(ctx, text);
-      }
-    });
-
-    // ── Voice messages ───────────────────────────
-    this.bot.on('message:voice', async (ctx) => {
-      const voice = ctx.message.voice;
-      if (!voice) return;
-      const localPath = await this.downloadFile(voice.file_id, 'voice.ogg', ctx.from?.id ? String(ctx.from.id) : undefined);
-      if (!localPath) {
-        await this.handleMessage(ctx, '[Voice message received but download failed]');
-        return;
-      }
-
-      // Try transcription first, fall back to file path with explanation
-      const txConfig = this.config.tools?.transcription;
-      if (txConfig?.enabled && txConfig?.baseUrl) {
-        const { transcribeAudio } = await import('../media/transcribe.js');
-        const transcribed = await transcribeAudio(localPath, txConfig);
-        if (transcribed) {
-          await this.handleMessage(ctx, `[Voice message] ${transcribed}`);
-          return;
-        }
-        // Transcription configured but failed — tell the agent
-        const workspace = this.config.agent.workspace;
-        await this.handleMessage(ctx, `[Voice message — transcription failed, audio saved to ${path.relative(workspace, localPath)}. Tell the user you couldn't process their voice message and ask them to type instead.]`);
-        return;
-      }
-
-      const workspace = this.config.agent.workspace;
-      await this.handleMessage(ctx, `[Voice message saved to ${path.relative(workspace, localPath)}]`);
-    });
+    // ── Photo, document and voice messages ───────
+    this.bot.on('message:photo', (ctx) => this.onPhoto(ctx));
+    this.bot.on('message:document', (ctx) => this.onDocument(ctx));
+    this.bot.on('message:voice', (ctx) => this.onVoice(ctx));
 
     // ── Error handler ────────────────────────────
     this.bot.catch((err) => {
@@ -412,21 +357,118 @@ class TelegramChannel implements Channel {
     }
   }
 
+  // ── Attachments ──────────────────────────────────────
+  // Nothing is fetched before the message is admitted; album items are
+  // buffered as file IDs and admitted together through the captioned item.
+
+  private async onPhoto(ctx: Context): Promise<void> {
+    const photo = ctx.message?.photo;
+    if (!photo || photo.length === 0) return;
+    const largest = photo[photo.length - 1]!;
+    const caption = ctx.message?.caption || '';
+    const mediaGroupId = ctx.message?.media_group_id;
+    if (mediaGroupId) {
+      this.bufferMediaGroupImage(mediaGroupId, ctx, { fileId: largest.file_id, mimeType: 'image/jpeg' }, caption);
+      return;
+    }
+    const chat = await this.admitChat(ctx);
+    if (!chat) return;
+    const imageData = await this.downloadFileAsBase64(largest.file_id);
+    if (imageData) {
+      await this.handleMessage(ctx, caption || "What's in this image?", [{ data: imageData, mimeType: 'image/jpeg' }], undefined, chat);
+      return;
+    }
+    const saved = await this.downloadFile(largest.file_id, 'photo.jpg', chat);
+    const text = saved
+      ? `[Image saved to ${this.workspacePath(saved.path)}] ${caption}`.trim()
+      : caption || '[Photo received but download failed]';
+    await this.handleMessage(ctx, text, undefined, undefined, withAttachment(chat, saved));
+  }
+
+  private async onDocument(ctx: Context): Promise<void> {
+    const doc = ctx.message?.document;
+    if (!doc) return;
+    const fileName = doc.file_name || '';
+    const caption = ctx.message?.caption || '';
+    const ext = path.extname(fileName).toLowerCase();
+    const isImage = TELEGRAM_IMAGE_DOCUMENT_EXTENSIONS.includes(ext) || doc.mime_type?.startsWith('image/');
+    const mimeType = doc.mime_type || `image/${ext.slice(1) || 'jpeg'}`;
+    const mediaGroupId = ctx.message?.media_group_id;
+    if (isImage && mediaGroupId) {
+      this.bufferMediaGroupImage(mediaGroupId, ctx, { fileId: doc.file_id, mimeType, filename: fileName }, caption);
+      return;
+    }
+    const chat = await this.admitChat(ctx);
+    if (!chat) return;
+    if (isImage) {
+      const imageData = await this.downloadFileAsBase64(doc.file_id);
+      if (imageData) {
+        await this.handleMessage(ctx, caption || "What's in this image?", [{ data: imageData, mimeType, filename: fileName }], undefined, chat);
+        return;
+      }
+    }
+    await this.saveDocument(ctx, doc.file_id, doc.file_name || 'document', caption, chat);
+  }
+
+  /** Save a document (or an image that could not be read inline) and hand its preview to the agent. */
+  private async saveDocument(ctx: Context, fileId: string, fileName: string, caption: string, chat: AdmittedChat): Promise<void> {
+    const saved = await this.downloadFile(fileId, fileName, chat);
+    if (!saved) {
+      await this.handleMessage(ctx, caption || '[Document received but download failed]', undefined, undefined, chat);
+      return;
+    }
+    const admitted = withAttachment(chat, saved);
+    // Generate smart file preview — small files inline, large files get metadata + sample
+    try {
+      const { generateFilePreview } = await import('../media/file-preview.js');
+      const preview = await generateFilePreview(saved.path, fileName, this.workspacePath(saved.path));
+      const text = caption ? `${preview}\n\nUser message: ${caption}` : preview;
+      await this.handleMessage(ctx, text, undefined, undefined, admitted);
+    } catch {
+      const text = `[Document "${fileName}" saved to ${this.workspacePath(saved.path)}] ${caption}`.trim();
+      await this.handleMessage(ctx, text, undefined, undefined, admitted);
+    }
+  }
+
+  private async onVoice(ctx: Context): Promise<void> {
+    const voice = ctx.message?.voice;
+    if (!voice) return;
+    const chat = await this.admitChat(ctx);
+    if (!chat) return;
+    const saved = await this.downloadFile(voice.file_id, 'voice.ogg', chat);
+    if (!saved) {
+      await this.handleMessage(ctx, '[Voice message received but download failed]', undefined, undefined, chat);
+      return;
+    }
+    const admitted = withAttachment(chat, saved);
+    const relPath = this.workspacePath(saved.path);
+    // Try transcription first, fall back to file path with explanation
+    const txConfig = this.config.tools?.transcription;
+    if (txConfig?.enabled && txConfig?.baseUrl) {
+      const { transcribeAudio } = await import('../media/transcribe.js');
+      const transcribed = await transcribeAudio(saved.path, txConfig);
+      const text = transcribed
+        ? `[Voice message] ${transcribed}`
+        : `[Voice message — transcription failed, audio saved to ${relPath}. Tell the user you couldn't process their voice message and ask them to type instead.]`;
+      await this.handleMessage(ctx, text, undefined, undefined, admitted);
+      return;
+    }
+    await this.handleMessage(ctx, `[Voice message saved to ${relPath}]`, undefined, undefined, admitted);
+  }
+
+  private workspacePath(filePath: string): string {
+    return path.relative(this.config.agent.workspace, filePath);
+  }
+
   // ── Message handling ─────────────────────────────────────
 
-  private async handleMessage(
-    ctx: Context,
-    overrideText?: string,
-    images?: Array<{ data: string; mimeType: string; filename?: string }>,
-    replyMessage?: Message,
-  ): Promise<void> {
-    return withTraceIdAsync(async () => {
-    if (!ctx.from || !ctx.chat || !ctx.message) return;
-    if (!this.runner) return;
-
-    // Track last active chat for send_message tool
-    this.lastActiveChatId = String(ctx.chat.id);
-
+  /**
+   * Sender, group and mention checks for an incoming message. Returns the
+   * admitted conversation, or null when the message must be ignored. Runs
+   * before any attachment is downloaded.
+   */
+  private async admitChat(ctx: Context, replyMessage?: Message): Promise<AdmittedChat | null> {
+    if (!ctx.from || !ctx.chat || !ctx.message) return null;
     const senderId = String(ctx.from.id);
     const chatId = String(ctx.chat.id);
     const chatType = ctx.chat.type === 'private' ? 'private' as const : 'group' as const;
@@ -434,7 +476,6 @@ class TelegramChannel implements Channel {
 
     // Allowlist check — compare as strings to handle mixed types
     const allowSet = cfg.allowFrom?.length > 0 ? new Set(cfg.allowFrom.map(String)) : null;
-    const groupAllowSet = cfg.groupAllowFrom?.length > 0 ? new Set(cfg.groupAllowFrom.map(String)) : null;
     const senderName = [ctx.from.first_name, ctx.from.last_name].filter(Boolean).join(' ') || 'Unknown';
     if (allowSet) {
       if (!allowSet.has(senderId)) {
@@ -444,51 +485,80 @@ class TelegramChannel implements Channel {
           await this.pendingSenders.evictOverCap('telegram', 'pending', PENDING_PENDING_CAP);
           await this.pendingSenders.upsert('telegram', senderId, senderName, 'pending');
         } catch { /* non-critical */ }
-        return;
+        return null;
       }
     }
     // 'seen' recording handled by middleware (runs for commands + messages)
 
-    // Group handling
-    if (chatType === 'group') {
-      if (!cfg.groupsEnabled) return;
+    if (chatType === 'group' && !(await this.admitGroupMessage(ctx, allowSet, replyMessage))) return null;
 
-      // Record group for admin discovery
-      const groupName = ctx.chat?.title || `Group ${chatId}`;
-      try {
-        const status = groupAllowSet ? 'pending' : 'seen';
-        const cap = status === 'seen' ? PENDING_SEEN_CAP : PENDING_PENDING_CAP;
-        await this.pendingSenders.recordWithResolutionCheck('telegram', chatId, groupName, status, cap);
-      } catch { /* non-critical */ }
+    return { chatType, chatId: `telegram:${chatId}`, senderId, senderName };
+  }
 
-      // Group allowlist (if set, only listed group IDs are allowed)
-      if (groupAllowSet) {
-        if (!groupAllowSet.has(chatId)) {
-          log.debug({ chatId }, 'Telegram: group not in groupAllowFrom — ignored');
-          return;
-        }
-      }
+  /** Group checks: groups enabled, group allowlist, mention, and per-sender allowlist. */
+  private async admitGroupMessage(ctx: Context, allowSet: Set<string> | null, replyMessage?: Message): Promise<boolean> {
+    if (!ctx.from || !ctx.chat || !ctx.message) return false;
+    const senderId = String(ctx.from.id);
+    const chatId = String(ctx.chat.id);
+    const cfg = this.config.channels.telegram;
+    const groupAllowSet = cfg.groupAllowFrom?.length > 0 ? new Set(cfg.groupAllowFrom.map(String)) : null;
+    if (!cfg.groupsEnabled) return false;
 
-      if (cfg.groupRequireMention && this.bot) {
-        if (!isAddressedToBot(ctx.message, replyMessage, this.bot.botInfo)) return;
-      }
+    // Record group for admin discovery
+    const groupName = ctx.chat?.title || `Group ${chatId}`;
+    try {
+      const status = groupAllowSet ? 'pending' : 'seen';
+      const cap = status === 'seen' ? PENDING_SEEN_CAP : PENDING_PENDING_CAP;
+      await this.pendingSenders.recordWithResolutionCheck('telegram', chatId, groupName, status, cap);
+    } catch { /* non-critical */ }
 
-      // Per-user check inside groups: sender must be in allowFrom
-      if (cfg.groupRequireAllowFrom && allowSet) {
-        if (!allowSet.has(senderId)) {
-          log.debug({ senderId, chatId }, 'Telegram: group sender not in allowFrom — ignored');
-          // Record as pending for admin approval
-          try {
-            const senderName = [ctx.from.first_name, ctx.from.last_name].filter(Boolean).join(' ') || 'Unknown';
-            const resolved = await this.pendingSenders.findBySenderId('telegram', senderId, ['approved', 'rejected']);
-            if (!resolved) {
-              await this.pendingSenders.upsert('telegram', senderId, senderName, 'pending');
-            }
-          } catch { /* non-critical */ }
-          return;
-        }
+    // Group allowlist (if set, only listed group IDs are allowed)
+    if (groupAllowSet) {
+      if (!groupAllowSet.has(chatId)) {
+        log.debug({ chatId }, 'Telegram: group not in groupAllowFrom — ignored');
+        return false;
       }
     }
+
+    if (cfg.groupRequireMention && this.bot) {
+      if (!isAddressedToBot(ctx.message, replyMessage, this.bot.botInfo)) return false;
+    }
+
+    // Per-user check inside groups: sender must be in allowFrom
+    if (cfg.groupRequireAllowFrom && allowSet) {
+      if (!allowSet.has(senderId)) {
+        log.debug({ senderId, chatId }, 'Telegram: group sender not in allowFrom — ignored');
+        // Record as pending for admin approval
+        try {
+          const senderName = [ctx.from.first_name, ctx.from.last_name].filter(Boolean).join(' ') || 'Unknown';
+          const resolved = await this.pendingSenders.findBySenderId('telegram', senderId, ['approved', 'rejected']);
+          if (!resolved) {
+            await this.pendingSenders.upsert('telegram', senderId, senderName, 'pending');
+          }
+        } catch { /* non-critical */ }
+        return false;
+      }
+    }
+    return true;
+  }
+
+  private async handleMessage(
+    ctx: Context,
+    overrideText?: string,
+    images?: Array<{ data: string; mimeType: string; filename?: string }>,
+    replyMessage?: Message,
+    admitted?: AdmittedChat,
+  ): Promise<void> {
+    return withTraceIdAsync(async () => {
+    if (!ctx.from || !ctx.chat || !ctx.message) return;
+    if (!this.runner) return;
+
+    // Track last active chat for send_message tool
+    this.lastActiveChatId = String(ctx.chat.id);
+
+    const chat = admitted ?? await this.admitChat(ctx, replyMessage);
+    if (!chat) return;
+    const { senderId, chatType } = chat;
 
     const rawText = overrideText || ctx.message.text || '';
     let msgText = sanitizeInput(rawText);
@@ -510,18 +580,19 @@ class TelegramChannel implements Channel {
     const inbound: InboundMessage = {
       text: msgText,
       channel: 'telegram',
-      chatId: `telegram:${chatId}`,
+      chatId: chat.chatId,
       chatType,
       userId: senderId,
       senderName:
         [ctx.from.first_name, ctx.from.last_name].filter(Boolean).join(' ') || 'Unknown',
       ...(images && images.length > 0 ? { images } : {}),
       ...(replyContext ? { replyContext } : {}),
+      ...(chat.attachmentScope ? { attachmentScope: chat.attachmentScope } : {}),
     };
 
     log.info(
       {
-        sender: inbound.senderName, chat: chatType, text: inbound.text.slice(0, 80),
+        sender: inbound.senderName, chat: chatType, textChars: inbound.text.length, attachment: !!inbound.attachmentScope,
         ...(replyContext ? { replyTo: replyContext.fromAssistant ? 'assistant' : 'other', replyImage: !!replyContext.images } : {}),
       },
       'Telegram message',
@@ -538,7 +609,7 @@ class TelegramChannel implements Channel {
       // Typing indicator is non-critical
     }
 
-    const sessionKey = `telegram:${chatId}`;
+    const sessionKey = chat.chatId;
 
     try {
       const showThinking = this.config.agent?.thinking?.showThinking?.telegram ?? false;
@@ -631,17 +702,20 @@ class TelegramChannel implements Channel {
 
   // ── File download ──────────────────────────────────────
 
-  private async downloadFile(fileId: string, filename: string, senderId?: string): Promise<string | null> {
+  /**
+   * Download a Telegram file into the admitted conversation's scope (the
+   * group's in a group chat). Returns null when the file has no safe scope or
+   * cannot be fetched or saved; nothing is ever written to a shared folder.
+   */
+  private async downloadFile(fileId: string, filename: string, chat: AdmittedChat): Promise<SavedAttachment | null> {
     if (!this.bot) return null;
     try {
-      // Save to sender's scoped media dir if linked, otherwise shared/media
-      let mediaDir: string;
-      if (senderId) {
-        const { getScopedMediaDir } = await import('../media/scoped-dir.js');
-        mediaDir = await getScopedMediaDir(this.config.agent.workspace, 'telegram', senderId, this.db, this.tenantId);
-      } else {
-        mediaDir = path.join(this.config.agent.workspace, 'shared', 'media');
-        fs.mkdirSync(mediaDir, { recursive: true });
+      const scopeKey = await resolveConversationScope(this.db, this.tenantId, {
+        channel: 'telegram', chatId: chat.chatId, senderId: chat.senderId, isGroup: chat.chatType === 'group',
+      });
+      if (!scopeKey) {
+        log.warn({ chatType: chat.chatType }, 'Telegram file not saved: no usable conversation scope');
+        return null;
       }
 
       const file = await this.bot.api.getFile(fileId);
@@ -653,15 +727,12 @@ class TelegramChannel implements Channel {
       const res = await fetch(url, { signal: AbortSignal.timeout(30_000) });
       if (!res.ok) return null;
 
-      const buffer = Buffer.from(await res.arrayBuffer());
-      const ext = path.extname(filePath) || path.extname(filename || '') || '';
-      const finalPath = ext
-        ? path.join(mediaDir, `${Date.now()}${ext}`)
-        : path.join(mediaDir, `${Date.now()}-${filename || 'file'}.bin`);
-
-      await fs.promises.writeFile(finalPath, new Uint8Array(buffer));
-      log.info({ path: finalPath, size: buffer.length }, 'Telegram file downloaded');
-      return finalPath;
+      const buffer = new Uint8Array(await res.arrayBuffer());
+      const sender = { name: chat.senderName, channel: 'telegram', userId: chat.senderId };
+      const finalPath = await saveInboundMedia(this.config.agent.workspace, scopeKey, buffer, safeInboundExtension(filePath, filename), sender);
+      if (!finalPath) return null;
+      log.info({ size: buffer.length }, 'Telegram file downloaded');
+      return { path: finalPath, scopeKey };
     } catch (e: unknown) {
       const errMsg = e instanceof Error ? e.message : String(e);
       log.error({ err: errMsg }, 'Failed to download Telegram file');

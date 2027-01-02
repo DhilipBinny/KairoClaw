@@ -45,6 +45,8 @@ import { prepareReplyMedia, sendPreparedReply, type ReplyTransport } from './rep
 import { resolveWaWebVersion } from './whatsapp-version.js';
 import { buildWhatsAppReplyContext, isAssistantJid, lidMappingOf, quotedContextOf, unwrapMessage, type WhatsAppIdentity } from './whatsapp-reply.js';
 import { createModuleLogger, withTraceIdAsync } from '../observability/logger.js';
+import { resolveConversationScope, type ChannelConversation } from '../agent/conversation-scope.js';
+import { safeInboundExtension, saveInboundMedia, type SavedAttachment } from '../media/scoped-dir.js';
 import { sanitizeInput, detectPromptInjection, prefixInjectionWarning } from '@agw/security';
 
 const log = createModuleLogger('channel.whatsapp');
@@ -384,6 +386,26 @@ class WhatsAppChannel implements Channel {
 
     log.debug({ jid, isGroup, senderPhone }, 'WhatsApp: message received');
 
+    // For private chats, use the resolved phone JID (not raw LID) so that
+    // session chat_id is a deliverable address (e.g. "6590890177@s.whatsapp.net")
+    // rather than an internal LID (e.g. "145256465039448@lid"). Saved files
+    // use the same conversation as the turn.
+    const resolvedChatJid = (!isGroup && senderPhone && jid.includes('@lid'))
+      ? `${senderPhone}@s.whatsapp.net`
+      : jid;
+
+    const conversation: ChannelConversation = {
+      channel: 'whatsapp', chatId: `whatsapp:${resolvedChatJid}`, senderId: senderPhone, isGroup,
+      senderName: msg.pushName || senderPhone || 'Unknown',
+    };
+    // Scope of the file this message's text refers to, when one is saved.
+    let attachmentScope: string | undefined;
+    const saveToDisk = async (name: string): Promise<string | null> => {
+      const saved = await this.downloadMediaToDisk(msg, name, conversation);
+      if (saved) attachmentScope = saved.scopeKey;
+      return saved?.path ?? null;
+    };
+
     // Build allowlist Sets once for O(1) lookups
     const allowSet = cfg.allowFrom?.length > 0 ? new Set(cfg.allowFrom.map(String)) : null;
     const groupAllowSet = cfg.groupAllowFrom?.length > 0 ? new Set(cfg.groupAllowFrom.map(String)) : null;
@@ -535,7 +557,7 @@ class WhatsAppChannel implements Channel {
         return;
       } catch (_e: unknown) {
         // Fallback: save to disk
-        const localPath = await this.downloadMediaToDisk(msg, 'image.jpg', senderPhone);
+        const localPath = await saveToDisk('image.jpg');
         const workspace = this.config.agent.workspace;
         msgText = localPath
           ? `[Image saved to ${path.relative(workspace, localPath)}] ${caption}`.trim()
@@ -561,14 +583,14 @@ class WhatsAppChannel implements Channel {
           msgText = caption || "What's in this image?";
           images = [{ data: base64, mimeType, filename: fileName }];
         } catch {
-          const localPath = await this.downloadMediaToDisk(msg, fileName, senderPhone);
+          const localPath = await saveToDisk(fileName);
           const workspace = this.config.agent.workspace;
           msgText = localPath
             ? `[Document "${fileName}" saved to ${path.relative(workspace, localPath)}] ${caption}`.trim()
             : caption || '[Document received but download failed]';
         }
       } else {
-        const localPath = await this.downloadMediaToDisk(msg, fileName, senderPhone);
+        const localPath = await saveToDisk(fileName);
         const workspace = this.config.agent.workspace;
 
         if (!localPath) {
@@ -577,7 +599,7 @@ class WhatsAppChannel implements Channel {
           // Generate smart file preview — small files inline, large files get metadata + sample
           try {
             const { generateFilePreview } = await import('../media/file-preview.js');
-            const preview = await generateFilePreview(localPath, fileName);
+            const preview = await generateFilePreview(localPath, fileName, path.relative(this.config.agent.workspace, localPath));
             msgText = caption ? `${preview}\n\nUser message: ${caption}` : preview;
           } catch {
             msgText = `[Document "${fileName}" saved to ${path.relative(workspace, localPath)}] ${caption}`.trim();
@@ -586,7 +608,7 @@ class WhatsAppChannel implements Channel {
       }
     } else if (contentType === 'audioMessage') {
       const ext = 'ogg';
-      const localPath = await this.downloadMediaToDisk(msg, `voice.${ext}`, senderPhone);
+      const localPath = await saveToDisk(`voice.${ext}`);
       if (!localPath) {
         msgText = '[Voice message received but download failed]';
       } else {
@@ -609,7 +631,7 @@ class WhatsAppChannel implements Channel {
       }
     } else if (contentType === 'videoMessage') {
       const videoMsg = content.videoMessage!;
-      const localPath = await this.downloadMediaToDisk(msg, 'video.mp4', senderPhone);
+      const localPath = await saveToDisk('video.mp4');
       const workspace = this.config.agent.workspace;
       const caption = videoMsg.caption || '';
       msgText = localPath
@@ -640,27 +662,21 @@ class WhatsAppChannel implements Channel {
     // Built only now, after the sender was admitted and their own text screened.
     const replyContext = await this.replyContextFor(replyMessage ?? msg, senderJid, senderName);
 
-    // For private chats, use the resolved phone JID (not raw LID) so that
-    // session chat_id is a deliverable address (e.g. "6590890177@s.whatsapp.net")
-    // rather than an internal LID (e.g. "145256465039448@lid").
-    const resolvedChatJid = (!isGroup && senderPhone && jid.includes('@lid'))
-      ? `${senderPhone}@s.whatsapp.net`
-      : jid;
-
     const inbound: InboundMessage = {
       text: msgText,
       channel: 'whatsapp',
-      chatId: `whatsapp:${resolvedChatJid}`,
+      chatId: conversation.chatId,
       chatType: isGroup ? 'group' : 'private',
       userId: senderPhone,
       senderName,
       ...(images && images.length > 0 ? { images } : {}),
       ...(replyContext ? { replyContext } : {}),
+      ...(attachmentScope ? { attachmentScope } : {}),
     };
 
     log.info(
       {
-        sender: inbound.senderName, chat: isGroup ? 'group' : 'private', text: inbound.text.slice(0, 80),
+        sender: inbound.senderName, chat: isGroup ? 'group' : 'private', textChars: inbound.text.length, attachment: !!inbound.attachmentScope,
         ...(replyContext ? { replyTo: replyContext.fromAssistant ? 'assistant' : 'other', replyImage: !!replyContext.images } : {}),
       },
       'WhatsApp message',
@@ -755,17 +771,18 @@ class WhatsAppChannel implements Channel {
 
   // ── Media download ──────────────────────────────────────
 
-  private async downloadMediaToDisk(msg: WAMessage, filename: string, senderPhone?: string): Promise<string | null> {
+  /**
+   * Download a WhatsApp attachment into the conversation's scope (the group's
+   * in a group chat). Returns null when the file has no safe scope or cannot be
+   * fetched or saved; nothing is ever written to a shared folder.
+   */
+  private async downloadMediaToDisk(msg: WAMessage, filename: string, conversation: ChannelConversation): Promise<SavedAttachment | null> {
     if (!this.sock) return null;
     try {
-      // Save to sender's scoped media dir if linked, otherwise shared/media
-      let mediaDir: string;
-      if (senderPhone) {
-        const { getScopedMediaDir } = await import('../media/scoped-dir.js');
-        mediaDir = await getScopedMediaDir(this.config.agent.workspace, 'whatsapp', senderPhone, this.db, this.tenantId);
-      } else {
-        mediaDir = path.join(this.config.agent.workspace, 'shared', 'media');
-        fs.mkdirSync(mediaDir, { recursive: true });
+      const scopeKey = await resolveConversationScope(this.db, this.tenantId, conversation);
+      if (!scopeKey) {
+        log.warn({ isGroup: conversation.isGroup }, 'WhatsApp file not saved: no usable conversation scope');
+        return null;
       }
 
       const buffer = await downloadMediaMessage(msg, 'buffer', {}, {
@@ -773,11 +790,12 @@ class WhatsAppChannel implements Channel {
         reuploadRequest: this.sock.updateMediaMessage,
       });
 
-      const ext = path.extname(filename) || '.bin';
-      const finalPath = path.join(mediaDir, `${Date.now()}${ext}`);
-      await fs.promises.writeFile(finalPath, new Uint8Array(buffer));
-      log.info({ path: finalPath, size: buffer.length }, 'WhatsApp file downloaded');
-      return finalPath;
+      const data = new Uint8Array(buffer);
+      const sender = { name: conversation.senderName, channel: 'whatsapp', userId: conversation.senderId };
+      const finalPath = await saveInboundMedia(this.config.agent.workspace, scopeKey, data, safeInboundExtension(filename), sender);
+      if (!finalPath) return null;
+      log.info({ size: data.length }, 'WhatsApp file downloaded');
+      return { path: finalPath, scopeKey };
     } catch (e: unknown) {
       const errMsg = e instanceof Error ? e.message : String(e);
       log.error({ err: errMsg }, 'Failed to download WhatsApp media');

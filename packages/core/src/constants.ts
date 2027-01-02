@@ -130,6 +130,18 @@ export const CHAT_IMAGE_EXTENSIONS: Readonly<Record<string, string>> = {
   'image/png': 'png', 'image/jpeg': 'jpg', 'image/webp': 'webp', 'image/gif': 'gif',
 };
 export const DEFAULT_CHAT_IMAGE_MIME = 'image/jpeg';
+/** Extension (with its dot) an inbound channel file may keep in its server-generated name. */
+export const INBOUND_MEDIA_EXTENSION = /^\.[a-z0-9]{1,10}$/;
+/** Extension for an inbound file whose own extension is missing or unsafe. */
+export const INBOUND_MEDIA_FALLBACK_EXTENSION = '.bin';
+/** Saved inbound files are readable by the server user only. */
+export const INBOUND_MEDIA_FILE_MODE = 0o600;
+/** Workspace-relative paths shown to the agent in file previews are limited to these characters (scope keys use `:` and `@`). */
+export const PREVIEW_SAFE_REL_PATH = /^[\w\-./:@]+$/;
+/** File extensions of a Telegram document that is read as an image. */
+export const TELEGRAM_IMAGE_DOCUMENT_EXTENSIONS: readonly string[] = ['.jpg', '.jpeg', '.png', '.gif', '.webp'];
+/** Reply when a turn's saved file belongs to a scope the conversation no longer resolves to. */
+export const ATTACHMENT_SCOPE_CHANGED_REPLY = 'Your file could not be processed because your account link changed. Please send it again.';
 /** Most earlier images the agent is reminded of (with their saved paths) when history is loaded. */
 export const HISTORY_MEDIA_NOTES_MAX = 10;
 /** Most images from the previous turn shown to the model again on the next message. */
@@ -221,6 +233,12 @@ export const WEBCHAT_IMAGES_MAX = 5;
 export const WEBCHAT_IMAGE_BYTES_TOTAL_MAX = 15_000_000;
 /** Largest upload read back for a text preview (same as the upload limit). */
 export const WEBCHAT_ATTACHMENT_MAX_BYTES = 20 * 1024 * 1024;
+/** Separator between file previews, notices and the user's text in one web chat turn. */
+export const WEBCHAT_NOTE_SEPARATOR = '\n\n';
+/** Reply to a web chat turn whose text or attachment previews match a blocking injection pattern. */
+export const WEBCHAT_INPUT_REJECTED = 'Message rejected: suspicious input pattern detected';
+/** Shape of the client's correlation id for one web chat send, echoed on its ack and pre-run refusals. */
+export const WEBCHAT_CLIENT_MSG_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
 
 /** Longest handoff from an automatically expired session shown in the next session's first prompt. */
 export const SESSION_HANDOFF_MAX_CHARS = 4_000;
